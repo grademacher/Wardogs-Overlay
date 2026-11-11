@@ -1,0 +1,9 @@
+# Normalize text files to LF in the repository; check out per core.autocrlf.
+* text=auto
+
+# Never normalize binary payloads.
+*.dll binary
+*.lib binary
+*.db binary
+*.png binary
+*.exe binary

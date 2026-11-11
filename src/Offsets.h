@@ -1,0 +1,54 @@
+#pragma once
+#include <cstdint>
+// Wardogs build 516586. Native pose layouts remain runtime-validated.
+namespace Wardogs::Offsets {
+    inline constexpr std::uint64_t PlayerInventory=0x758;
+    inline constexpr std::uint64_t InventoryHeldItem=0x8E0;
+    inline constexpr std::uint64_t HeldItemId=0x328; // ABHItem.ItemId, SDK 516586
+
+    // Replicated FString on AWDPlayerState, alongside OnRep_PublicName.
+    inline constexpr std::uint64_t PlayerPublicName = 0x0430;
+    inline constexpr std::uint64_t PlayerName = 0x0350; // SDK 516586: APlayerState.PlayerNamePrivate (FString)
+    inline constexpr std::uint64_t PlayerStateLifeTag = 0x674; // AWDPlayerStateSession.VitalityStateTag
+    inline constexpr bool CurrentHealthVerified = false; // SDK exposes getters, not a current-health member
+    inline constexpr std::uint64_t GNames = 0x0D050CB0; // SDK 516586: Basic.hpp / GObjects-Dump.txt, build 516586
+    inline constexpr std::uint64_t GWorld = 0x0D2AFC08; // SDK 516586: Basic.hpp / GObjects-Dump.txt, build 516586
+    inline constexpr std::uint64_t GEngine = 0x0D2B2EC0;       // Updated from 0x0D0E4150
+    inline constexpr std::uint64_t ActorRootComponent = 0x01C0; // SDK 516586: AActor.RootComponent (CppSDK\SDK\Engine_classes.hpp:496)
+    inline constexpr std::uint64_t SceneRelativeLocation = 0x168;
+    inline constexpr std::uint64_t MoverMesh = 0x03A0; // SDK 516586: ABHMoverPawn.CharacterMeshComponent (CppSDK\SDK\BHMover_classes.hpp:392)
+    inline constexpr std::uint64_t VitalityComponent = 0x0748; // SDK 516586: AWDMoverCharacter.VitalityComponent (CppSDK\SDK\WDGame_classes.hpp:13986)
+    inline constexpr std::uint64_t PawnVitalityState = 0x0804; // SDK 516586: AWDMoverCharacter.CurrentDeathState (CppSDK\SDK\WDGame_classes.hpp:13986)
+    inline constexpr std::uint64_t BleedoutState = 0x820;              // Updated from 0x810
+    inline constexpr std::uint64_t PlayerStateFactionComponent = 0x05A0; // SDK 516586: AWDPlayerStateSession.FactionComponent (CppSDK\SDK\WDGame_classes.hpp:15948)
+    inline constexpr std::uint64_t PlayerStateSquad = 0x05A8; // SDK 516586: AWDPlayerStateSession.SquadComponent (CppSDK\SDK\WDGame_classes.hpp:15948)
+    inline constexpr std::uint64_t FactionData = 0x02D0; // SDK 516586: AWDFaction.FactionData (CppSDK\SDK\WDGame_classes.hpp:40578)
+    inline constexpr std::uint64_t SquadId = 0x0140; // SDK 516586: UWDSquadComponent.SquadId (CppSDK\SDK\WDGame_classes.hpp:36013)
+    inline constexpr std::uint64_t VitalityCurrent = 0; // Disabled until a current-health offset is verified
+    inline constexpr std::uint64_t VitalityMax = 0x0134; // SDK 516586: UWDVitalityComponent.MaxHealth (CppSDK\SDK\WDGame_classes.hpp:3128)
+    inline constexpr std::uint64_t VitalityStateBleedoutByte = 0x001C; // SDK 516586: FWDCharacterVitalityState.CurrentBleedoutState (CppSDK\SDK\WDGame_structs.hpp:8431)
+    inline constexpr std::uint64_t PawnLifeTag = 0x80C;                // Updated from 0x7FC
+    inline constexpr std::uint64_t FactionComponentFaction = 0x0128; // SDK 516586: UWDFactionComponent.CachedFaction (CppSDK\SDK\WDGame_classes.hpp:2436)
+    inline constexpr std::uint64_t FactionComponentTag = 0x0110; // SDK 516586: UWDFactionComponent.FactionTag (CppSDK\SDK\WDGame_classes.hpp:2436)
+    inline constexpr std::uint64_t FactionComponentTagAlt = 0x0100; // SDK 516586: UWDFactionComponent.DefaultFactionTag (CppSDK\SDK\WDGame_classes.hpp:2436)
+    inline constexpr std::uint64_t FactionTag = 0x0030; // SDK 516586: UWDFactionData.FactionTag (CppSDK\SDK\WDGame_classes.hpp:40470)
+    inline constexpr std::uint64_t GenericTeamId = 0x0108; // SDK 516586: UWDFactionData.GenericTeamId (CppSDK\SDK\WDGame_classes.hpp:40470)
+    inline constexpr std::uint64_t CameraManager = 0x0370; // SDK 516586: APlayerController.PlayerCameraManager (CppSDK\SDK\Engine_classes.hpp:28037)
+    inline constexpr std::uint64_t CurrentCameraCache = 0x1560; // SDK 516586: APlayerCameraManager.CameraCachePrivate (CppSDK\SDK\Engine_classes.hpp:38475)
+    inline constexpr std::uint64_t GameInstance = 0x0228; // SDK 516586: UWorld.OwningGameInstance (CppSDK\SDK\Engine_classes.hpp:12753)
+    inline constexpr std::uint64_t GameInstanceAlt = 0x12C8;
+    inline constexpr std::uint64_t WorldGameState = 0x01B0; // SDK 516586: UWorld.GameState (CppSDK\SDK\Engine_classes.hpp:12753)
+    inline constexpr std::uint64_t GameStatePlayerArray = 0x02D0; // SDK 516586: AGameStateBase.PlayerArray (CppSDK\SDK\Engine_classes.hpp:33337)
+    inline constexpr std::uint64_t UObjectClass = 0x10;
+    inline constexpr std::uint64_t PawnPlayerState = 0x02D8; // SDK 516586: APawn.PlayerState (CppSDK\SDK\Engine_classes.hpp:27833)
+    inline constexpr std::uint64_t ControllerPawn = 0x02F8; // SDK 516586: AController.Pawn (CppSDK\SDK\Engine_classes.hpp:14042)
+    inline constexpr std::uint64_t PlayerStatePawn = 0x0330; // SDK 516586: APlayerState.PawnPrivate (CppSDK\SDK\Engine_classes.hpp:38648)
+    inline constexpr std::uint64_t ControllerPawnCurrent = 0x0360; // SDK 516586: APlayerController.AcknowledgedPawn (CppSDK\SDK\Engine_classes.hpp:28037)
+    inline constexpr std::uint64_t ControllerPawnAlt = 0x0308; // SDK 516586: AController.Character (CppSDK\SDK\Engine_classes.hpp:14042)
+    inline constexpr std::uint64_t ControllerPlayerState = 0x02C0; // SDK 516586: AController.PlayerState (CppSDK\SDK\Engine_classes.hpp:14042)
+    inline constexpr std::uint64_t LocalPlayers = 0x0038; // SDK 516586: UGameInstance.LocalPlayers (CppSDK\SDK\Engine_classes.hpp:33075)
+    inline constexpr std::uint64_t LocalPlayerController = 0x0030; // SDK 516586: UPlayer.PlayerController (CppSDK\SDK\Engine_classes.hpp:2237)
+    inline constexpr std::uint64_t SkinnedAsset = 0x05B0; // SDK 516586: USkinnedMeshComponent.SkinnedAsset (CppSDK\SDK\Engine_classes.hpp:2722)
+    inline constexpr std::uint64_t RawRefBoneInfo = 0x2E0;
+    inline constexpr std::uint64_t NamePoolBlocks = 0x20; // SDK 516586: Basic.hpp / GObjects-Dump.txt, build 516586
+}

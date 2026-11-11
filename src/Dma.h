@@ -1,0 +1,153 @@
+#pragma once
+#include <Windows.h>
+#include <winternl.h>
+#include <memory>
+#include <vmmdll.h>
+#include <map>
+#include <mutex>
+#include <atomic>
+#include <thread>
+#include <condition_variable>
+#include "Reader.h"
+namespace Dma {
+inline VMM_HANDLE vmm{};
+inline DWORD pid{};
+inline std::mutex transferMutex;
+inline std::condition_variable transferReady;
+inline std::atomic<unsigned> motionWaiting{};
+template<class Fn> void Transfer(bool motion,Fn&& fn) {
+    if(motion)motionWaiting.fetch_add(1);
+    std::unique_lock lock(transferMutex);
+    if(!motion)transferReady.wait(lock,[]{return motionWaiting.load()==0;});
+    struct Release {
+        bool motion;std::unique_lock<std::mutex>& lock;
+        ~Release(){if(motion)motionWaiting.fetch_sub(1);lock.unlock();transferReady.notify_all();}
+    } release{motion,lock};
+    fn();
+}
+	// Per-frame page cache batches known actor fields through one scatter transfer.
+	// Pages are discarded every frame; failed/partial transfers are never reused.
+	class FrameMemory {
+		struct Page { std::array<std::uint8_t, 4096> bytes{}; DWORD read{}; };
+		VMMDLL_SCATTER_HANDLE handle = VMMDLL_Scatter_Initialize(vmm,pid,VMMDLL_FLAG_NOCACHE);
+		std::unordered_map<std::uint64_t, std::unique_ptr<Page>> pages;
+	public:
+		~FrameMemory() { if (handle) VMMDLL_Scatter_CloseHandle(handle); }
+		void Clear() { pages.clear(); }
+
+		void Prefetch(const std::vector<Wardogs::Reader::Range>& ranges) {
+			if (!handle) return;
+			bool prepared = false;
+			int batchPages = 0;
+			auto flush = [&] {
+				if (prepared) Transfer(false, [&] { VMMDLL_Scatter_ExecuteRead(handle); });
+				// The local page cache is scoped to this capture. VMMDLL's cache
+				// must not carry dynamic actor data into the next capture.
+				VMMDLL_Scatter_Clear(handle, pid, VMMDLL_FLAG_NOCACHE);
+				prepared = false;
+				batchPages = 0;
+			};
+			for (auto range : ranges) {
+				if (!Wardogs::Pointer(range.address) || range.size == 0 || range.size > 1024 * 1024) continue;
+				auto last = (range.address + range.size - 1) & ~0xFFFULL;
+				for (auto address = range.address & ~0xFFFULL; address <= last; address += 4096) {
+					if (pages.contains(address)) continue;
+					auto page = std::make_unique<Page>();
+					if (VMMDLL_Scatter_PrepareEx(handle, address, 4096, page->bytes.data(), &page->read)) prepared = true;
+					pages.emplace(address, std::move(page));
+					// Bound each discovery transfer so waiting motion can run between batches.
+					if (++batchPages >= 16) flush();
+				}
+			}
+			flush();
+		}
+
+		bool Read(std::uint64_t address, void* destination, std::size_t length) {
+			if (!Wardogs::Pointer(address) || length == 0 || length > 1024 * 1024) return false;
+			Prefetch({{address, length}});
+			auto* output = static_cast<std::uint8_t*>(destination);
+			std::size_t copied = 0;
+			while (copied < length) {
+				auto current = address + copied, base = current & ~0xFFFULL;
+				auto it = pages.find(base);
+				auto amount = std::min(length - copied, std::size_t(4096 - (current - base)));
+				// A page that was not prepared or did not fill completely is a
+				// soft miss. Return false instead of issuing a blocking
+				// synchronous DMA read on a possibly saturated device; the caller
+				// already marked this actor unread and will retry next frame.
+				if (it == pages.end() || it->second->read != 4096) {
+					return false;
+				}
+				std::memcpy(output + copied, it->second->bytes.data() + (current - base), amount);
+				copied += amount;
+			}
+			return true;
+		}
+	};
+	class MotionMemory {
+		struct Block { std::vector<std::uint8_t> bytes; DWORD read{}; };
+		VMMDLL_SCATTER_HANDLE handle = VMMDLL_Scatter_Initialize(vmm,pid,VMMDLL_FLAG_NOCACHE);
+		std::map<std::uint64_t, std::unique_ptr<Block>> blocks;
+	public:
+		int batches{}, failures{}, requests{}, descriptors{}, transferFailures{};
+        double waitMs{},transferMs{};
+		std::size_t bytes{};
+		~MotionMemory() { if (handle) VMMDLL_Scatter_CloseHandle(handle); }
+		void Clear() { blocks.clear(); batches = failures = requests = descriptors = transferFailures = 0; bytes = 0; waitMs=transferMs=0; }
+
+		void Prefetch(std::vector<Wardogs::Reader::Range> ranges) {
+			if (!handle) { ++failures; ++transferFailures; return; }
+			requests += static_cast<int>(ranges.size());
+			std::sort(ranges.begin(), ranges.end(), [](auto a, auto b) { return a.address < b.address; });
+			std::vector<Wardogs::Reader::Range> merged;
+			for (auto range : ranges) {
+				if (!Wardogs::Pointer(range.address) || !range.size || range.size > 1024 * 1024) continue;
+				const auto previousEnd = merged.empty() ? 0 : merged.back().address + merged.back().size;
+				const bool overlaps = !merged.empty() && range.address <= previousEnd;
+				const bool nearby = !merged.empty() && range.address > previousEnd && range.address - previousEnd <= 192 &&
+					(range.address >> 12) == (merged.back().address >> 12) && range.address + range.size - merged.back().address <= 4096;
+				if (overlaps || nearby) {
+					auto& last = merged.back();
+					last.size = std::max(last.address + last.size, range.address + range.size) - last.address;
+				} else {
+					merged.push_back(range);
+				}
+			}
+			descriptors += static_cast<int>(merged.size());
+			bool prepared = false;
+			for (auto range : merged) {
+				auto block = std::make_unique<Block>();
+				block->bytes.resize(range.size);
+				if (VMMDLL_Scatter_PrepareEx(handle, range.address, DWORD(range.size), block->bytes.data(), &block->read)) prepared = true;
+				else ++failures;
+				bytes += range.size;
+				blocks[range.address] = std::move(block);
+			}
+			if (prepared) {
+                ++batches;
+                const auto waiting=std::chrono::steady_clock::now();
+                Transfer(true,[&] {
+                    const auto begin=std::chrono::steady_clock::now();
+                    waitMs+=std::chrono::duration<double,std::milli>(begin-waiting).count();
+                    if(!VMMDLL_Scatter_ExecuteRead(handle)){++failures;++transferFailures;}
+                    transferMs+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
+                });
+            }
+			// A stable page address does not mean stable contents: transforms,
+			// camera and vitality tags must be fresh on every scatter phase.
+			VMMDLL_Scatter_Clear(handle, pid, VMMDLL_FLAG_NOCACHE);
+		}
+
+		bool Read(std::uint64_t address, void* destination, std::size_t size) {
+			auto it = blocks.upper_bound(address);
+			if (it == blocks.begin()) { ++failures; return false; }
+			--it;
+			const auto& block = *it->second;
+			const auto offset = address - it->first;
+			if (offset > block.bytes.size() || size > block.bytes.size() - offset || block.read != block.bytes.size()) { ++failures; return false; }
+			std::memcpy(destination, block.bytes.data() + offset, size);
+			return true;
+		}
+	};
+
+}

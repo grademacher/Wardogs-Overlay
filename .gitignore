@@ -1,0 +1,11 @@
+# Generated application and local settings; retain bundled dependencies.
+/bin/WardogsLite.exe
+/bin/WardogsLite.ini
+/bin/*.pdb
+/bin/*.ilk
+/.vs/
+*.vcxproj.user
+*.obj
+*.tlog/
+/build/
+/.test-output/
