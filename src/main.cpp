@@ -724,6 +724,19 @@ int main(int argc,char** argv){
             Log("%s: desktop outside menu clickable; menu hit-testing correct",clickThrough&&menuHit?"PASS":"FAIL");
             captureOk=captureOk&&transparent&&menuCorrect;
             Log("%s: desktop background matches selected mode=%d, menu %s=%d",transparent&&menuCorrect?"PASS":"FAIL",transparent,menu?"visible":"hidden",menuCorrect);
+            if(!transparent||!menuCorrect){
+                // GetPixel reads the composed desktop: any unrelated topmost window
+                // over the sample points, or composition lag, falsifies this check.
+                // Record actual values and the occluding window so a failed run
+                // identifies its environment instead of looking like a render defect.
+                Log("Pixels: outside=%08lX inside=%08lX expected background=%08lX (COLORREF 0xBBGGRR)",
+                    static_cast<unsigned long>(outside),static_cast<unsigned long>(inside),static_cast<unsigned long>(expectedBackground));
+                if(const HWND top=WindowFromPoint(outsidePoint)){
+                    wchar_t title[128]{},cls[64]{};GetWindowTextW(top,title,128);GetClassNameW(top,cls,64);
+                    Log("Topmost window at outside point: '%ls' [%ls]%s",title,cls,
+                        top==window?" (this overlay)":top==backdrop?" (test backdrop)":" (unrelated window)");
+                }
+            }
         }
         if(test&&++frames>=60)running=false;
         std::this_thread::sleep_until(start+std::chrono::duration<double>(1./120));
