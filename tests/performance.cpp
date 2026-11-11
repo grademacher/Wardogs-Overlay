@@ -6,6 +6,7 @@
 #include <random>
 #include <limits>
 #include "OptimizationChecks.h"
+#include "DiscoveryChecks.h"
 
 using namespace Wardogs;
 static void Require(bool ok,const char* message){if(!ok)throw std::runtime_error(message);}
@@ -125,6 +126,7 @@ template<class History> static double Benchmark(int mode){
 int main(){
     try{
         Differential();RadarChecks();OptimizationTests::ProjectionChecks();OptimizationTests::BufferChecks();OptimizationTests::ProjectionBenchmark();
+        OptimizationTests::LifeChecks();OptimizationTests::RelationChecks();OptimizationTests::Utf8Checks();OptimizationTests::DiscoveryChecks();
         for(int mode=0;mode<4;++mode)for(int trial=0;trial<3;++trial){
             std::cout<<"\nmode="<<mode<<" trial="<<trial;
             double oldMs{},newMs{};
