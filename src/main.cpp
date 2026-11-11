@@ -131,7 +131,7 @@ static void Pause(std::chrono::milliseconds time){
     while(running&&Clock::now()<end)std::this_thread::sleep_for(std::chrono::milliseconds(10));
 }
 static void Discover(std::uint64_t base,std::stop_token stop) {
-    double lastWeaponReport=-15;
+    double lastWeaponReport=Seconds();
     Dma::FrameMemory memory;
     Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},[&](const auto& ranges){memory.Prefetch(ranges);});
     while(running&&!stop.stop_requested()){
@@ -206,7 +206,7 @@ static void Worker() {
             Dma::MotionMemory memory;
             Wardogs::MotionReader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},[&](const auto& r){memory.Prefetch(r);});
             Wardogs::VisualMotion motion;double last=Seconds(),lastReport=0,lastProcessCheck=last,lastRescan=0,lastGoodRead=last,lastStallReport=0;
-            int processMisses=0;std::string motionStatus;
+            int processMisses=0;std::string motionStatus;double readHzEma=0;
             while(running){
                 auto start=Clock::now();auto opts=GetSettings();std::shared_ptr<const Wardogs::Frame> seed;double age{},cost{};
                 // Successful world/controller reads already validate the process.
@@ -222,7 +222,7 @@ static void Worker() {
                     if(processMisses>=2){Log("Game process ended or changed; releasing scatter handles and waiting to reconnect.");break;}
                 }
                 {std::lock_guard lock(stateMutex);seed=discovery;age=Seconds()-discoveryAt;cost=discoveryMs;}
-                if(!opts.esp&&!opts.radar){motion.Clear();{std::lock_guard lock(stateMutex);history.Clear();readHz=0;}Pause(std::chrono::milliseconds(100));continue;}
+                if(!opts.esp&&!opts.radar){motion.Clear();readHzEma=0;{std::lock_guard lock(stateMutex);history.Clear();readHz=0;}Pause(std::chrono::milliseconds(100));continue;}
                 memory.Clear();Wardogs::Frame frame;
                 // A roster is metadata, not a positional sample. MotionReader checks
                 // current world, pawn identities, life tags and positions each capture.
@@ -238,10 +238,13 @@ static void Worker() {
                 const auto namedCount=report?std::count_if(frame.players.begin(),frame.players.end(),[](const auto& p){return !p.name.empty();}):0;
                 const auto healthCount=report?std::count_if(frame.players.begin(),frame.players.end(),[](const auto& p){return p.health>=0;}):0;
                 motion.Push(std::move(frame),now);
-                {std::lock_guard lock(stateMutex);history=motion;readHz=fresh?float(1/std::max(.001,now-last)):0;}
+                // Publish a smoothed successful-capture rate: one failed frame
+                // must not zero the display, and cycle time includes cooldown.
+                if(fresh){const double inst=std::min(60.,1/std::max(.001,now-last));readHzEma=readHzEma>0?readHzEma*.8+inst*.2:inst;}
+                {std::lock_guard lock(stateMutex);history=motion;readHz=float(readHzEma);}
                 if(report){
                     Log("Reader: %.1f Hz | fresh players %zu | discovery %.0f ms | scatter batches %d / descriptors %d / bytes %zu / misses %d",
-                        fresh?1/std::max(.001,now-last):0,count,cost,memory.batches,memory.descriptors,memory.bytes,memory.failures);
+                        readHzEma,count,cost,memory.batches,memory.descriptors,memory.bytes,memory.failures);
                     Log("Metadata: names %zu/%zu | verified health %zu/%zu",std::size_t(namedCount),count,std::size_t(healthCount),count);
                     lastReport=now;
                 }
@@ -326,7 +329,6 @@ static LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM w,LPARAM l){
     if(message==WM_SIZE&&swap&&w!=SIZE_MINIMIZED){context->OMSetRenderTargets(0,nullptr,nullptr);target.Reset();
         if(GraphicsError(swap->ResizeBuffers(0,LOWORD(l),HIWORD(l),DXGI_FORMAT_UNKNOWN,0),"Resize")||!CreateTarget())running=false;return 0;}
     if(message==WM_ERASEBKGND)return 1;
-    if(message==WM_NCHITTEST&&!menu)return HTTRANSPARENT;
     if(message==WM_DESTROY){running=false;PostQuitMessage(0);return 0;}
     return DefWindowProcW(window,message,w,l);
 }
@@ -640,7 +642,7 @@ int main(int argc,char** argv){
         ShowWindow(backdrop,SW_SHOWNOACTIVATE);UpdateWindow(backdrop);
     }
     HWND window=CreateWindowExW(OverlayStyle|WS_EX_TRANSPARENT,wc.lpszClassName,L"Wardogs Lite",WS_POPUP,0,0,width,height,nullptr,nullptr,wc.hInstance,nullptr);
-    if(!window){Log("ERROR: overlay window creation failed, Windows error %lu",GetLastError());return 1;}
+    if(!window){Log("ERROR: overlay window creation failed, Windows error %lu",GetLastError());timeEndPeriod(1);CoUninitialize();return 1;}
     if(!CreateGraphics(window,width,height)||!CreateTarget()){
         MessageBoxW(window,L"Graphics initialization failed. See the console for details.",L"Wardogs Lite",MB_ICONERROR);
         DestroyWindow(window);timeEndPeriod(1);CoUninitialize();return 1;

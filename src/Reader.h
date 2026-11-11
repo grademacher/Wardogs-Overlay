@@ -335,8 +335,7 @@ public:
         if(!Read(base_+Offsets::GWorld,world)){frame.status="World read unavailable";return frame;}
         if(world&&!Pointer(world)){frame.status="World pointer invalid";return frame;}
         frame.world=world;
-        if(world!=world_) {lifeTags_={};finalDeaths_.clear();previousPlayers_.clear();previousLocal_={};}
-        if(world!=world_) {names_.clear();maps_.clear();world_=world;}
+        if(world!=world_) {lifeTags_={};finalDeaths_.clear();previousPlayers_.clear();previousLocal_={};names_.clear();maps_.clear();world_=world;}
         if(!world) return frame;
 
         auto controller=Controller(world);
