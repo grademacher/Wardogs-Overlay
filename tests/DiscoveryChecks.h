@@ -62,6 +62,30 @@ inline void Utf8Checks() {
     std::cout<<"PASS: Utf8 surrogate pairs, invalid surrogates and control characters\n";
 }
 
+inline void WeaponChecks() {
+    const std::pair<std::string_view,WeaponKind> expected[]{
+        {"A91",WeaponKind::Assault},{"AK47M",WeaponKind::Assault},{"Fal",WeaponKind::Assault},{"Galil",WeaponKind::Assault},
+        {"KH2002",WeaponKind::Assault},{"M4",WeaponKind::Assault},{"TAR21",WeaponKind::Assault},{"WEPN_037",WeaponKind::Assault},
+        {"RFB",WeaponKind::Marksman},{"SKS",WeaponKind::Marksman},{"SVDM",WeaponKind::Marksman},{"WEPN_034",WeaponKind::Marksman},
+        {"LMG_02",WeaponKind::LMG},{"M249",WeaponKind::LMG},{"WEPN_036",WeaponKind::LMG},
+        {"AT4",WeaponKind::Launcher},{"CGM4",WeaponKind::Launcher},
+        {"Deagle",WeaponKind::Pistol},{"G60",WeaponKind::Pistol},{"Judge",WeaponKind::Pistol},{"M1911",WeaponKind::Pistol},
+        {"MP5",WeaponKind::SMG},{"MP7",WeaponKind::SMG},{"SMG3",WeaponKind::SMG},{"Vector",WeaponKind::SMG},{"WEPN_031",WeaponKind::SMG},
+        {"M12G",WeaponKind::Shotgun},
+        {"MRAD",WeaponKind::Sniper},{"Mosin",WeaponKind::Sniper},{"SV98",WeaponKind::Sniper},{"WEPN_035",WeaponKind::Sniper}
+    };
+    for(const auto& [name,kind]:expected)Check(ClassifyWeapon(name)==kind,"weapon misclassified");
+    Check(ClassifyWeapon("")==WeaponKind::Other,"empty model classified");
+    Check(ClassifyWeapon("m4")==WeaponKind::Other,"classification must stay case-sensitive");
+    Check(ClassifyWeapon("M4A1")==WeaponKind::Other,"prefix must not match");
+    Check(ClassifyWeapon("AK47")==WeaponKind::Other,"truncated name must not match");
+    Check(WeaponLabel("Item.Weapon.M4")=="M4","weapon label not extracted");
+    Check(WeaponLabel("Item.Armor.Helmet").empty(),"non-weapon tag accepted");
+    Check(WeaponLabel("Item.Weapon.").empty(),"empty weapon tag accepted");
+    Check(WeaponLabel(std::string("Item.Weapon.")+std::string(200,'x')).empty(),"oversize tag accepted");
+    std::cout<<"PASS: weapon classification table and label extraction\n";
+}
+
 namespace Discovery {
 inline constexpr std::uint64_t base=0x10000000,world=0x20000000,gameInstance=0x21000000,
     localPlayersData=0x21100000,localPlayer=0x21200000,controller=0x30000000,cameraManager=0x31000000,

@@ -28,7 +28,7 @@ static const char* colorLabels[ColorCount]={"Box","Skeleton","Distance","Player 
 static const wchar_t* colorKeys[ColorCount]={L"Box",L"Skeleton",L"Distance",L"Names",L"Indicator",L"Downed",L"HealthHigh",L"HealthMid",L"HealthLow",L"Outline",L"PlayerValue",L"WeaponOther",L"WeaponSMG",L"WeaponPistol",L"WeaponSniper",L"WeaponMarksman",L"WeaponAssault",L"WeaponLMG",L"WeaponShotgun",L"WeaponLauncher",L"MapLonestar",L"MapValkyra",L"MapManticore",L"MapUnknown"};
 struct Settings {
     bool esp=true,box=true,skeleton=true,distance=true,team=true,downed=false,indicator=true,health=true;
-    bool names=true,weapon=false,playerValue=false,blackBackground=true,map=false;
+    bool names=true,weapon=false,playerValue=false,blackBackground=true,map=false,compactLabels=false;
     bool radar=true,radarSmoothing=true,radarDowned=false;
     int radarRange=200,radarSize=240;
     int range=1000,indicatorRange=300,mapRange=1000;
@@ -42,7 +42,7 @@ static Settings settings;
 static std::filesystem::path configPath;
 static std::mutex stateMutex;
 static std::atomic<bool> running{true},rescan{false},processReady{false};
-static Wardogs::VisualMotion history;
+static std::shared_ptr<const Wardogs::VisualMotion> history=std::make_shared<const Wardogs::VisualMotion>();
 static Wardogs::MapOverlay::View mapView;
 static std::string mapStatus="Disabled";
 static std::atomic<bool> mapRescan{false};
@@ -108,7 +108,7 @@ static void SettingsFile(bool save) {
     boolean(L"MMap",settings.map);boolean(L"BlackBackground",settings.blackBackground);boolean(L"Enabled",settings.esp);boolean(L"Box",settings.box);boolean(L"Skeleton",settings.skeleton);
     boolean(L"Distance",settings.distance);boolean(L"TeamCheck",settings.team);boolean(L"ShowDowned",settings.downed);
     boolean(L"Indicator",settings.indicator);boolean(L"HealthBar",settings.health);boolean(L"PlayerNames",settings.names);boolean(L"CurrentWeapon",settings.weapon);boolean(L"PlayerValue",settings.playerValue);
-    boolean(L"Radar",settings.radar);boolean(L"RadarSmoothing",settings.radarSmoothing);boolean(L"RadarDowned",settings.radarDowned);
+    boolean(L"Radar",settings.radar);boolean(L"RadarSmoothing",settings.radarSmoothing);boolean(L"RadarDowned",settings.radarDowned);boolean(L"CompactLabels",settings.compactLabels);
     for(int i=0;i<ColorCount;++i){
         wchar_t value[32];swprintf_s(value,L"%08X",ImGui::ColorConvertFloat4ToU32(settings.colors[i]));
         if(save)WritePrivateProfileStringW(L"Colors",colorKeys[i],value,configPath.c_str());
@@ -194,7 +194,7 @@ static void Worker() {
             base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
         if(!base){Status("Waiting for Wardogs process / readable module");Pause(std::chrono::milliseconds(2000));continue;}
         Dma::pid=pid;processReady=true;
-        {std::lock_guard lock(stateMutex);discovery.reset();history.Clear();discoveryAt=discoveryMs=0;readHz=0;}
+        {std::lock_guard lock(stateMutex);discovery.reset();history=std::make_shared<const Wardogs::VisualMotion>();discoveryAt=discoveryMs=0;readHz=0;}
         Log("Game found: PID %lu, module 0x%llX. Waiting for a readable match...",pid,static_cast<unsigned long long>(base));
         std::jthread mapThread([base](std::stop_token stop){
             try{MapWorker(base,stop);}catch(const std::exception& e){Log("Map reader stopped: %s",e.what());std::lock_guard lock(stateMutex);mapView={};mapStatus="Map reader error";}
@@ -222,7 +222,7 @@ static void Worker() {
                     if(processMisses>=2){Log("Game process ended or changed; releasing scatter handles and waiting to reconnect.");break;}
                 }
                 {std::lock_guard lock(stateMutex);seed=discovery;age=Seconds()-discoveryAt;cost=discoveryMs;}
-                if(!opts.esp&&!opts.radar){motion.Clear();readHzEma=0;{std::lock_guard lock(stateMutex);history.Clear();readHz=0;}Pause(std::chrono::milliseconds(100));continue;}
+                if(!opts.esp&&!opts.radar){motion.Clear();readHzEma=0;{std::lock_guard lock(stateMutex);history=std::make_shared<const Wardogs::VisualMotion>();readHz=0;}Pause(std::chrono::milliseconds(100));continue;}
                 memory.Clear();Wardogs::Frame frame;
                 // A roster is metadata, not a positional sample. MotionReader checks
                 // current world, pawn identities, life tags and positions each capture.
@@ -241,7 +241,8 @@ static void Worker() {
                 // Publish a smoothed successful-capture rate: one failed frame
                 // must not zero the display, and cycle time includes cooldown.
                 if(fresh){const double inst=std::min(60.,1/std::max(.001,now-last));readHzEma=readHzEma>0?readHzEma*.8+inst*.2:inst;}
-                {std::lock_guard lock(stateMutex);history=motion;readHz=float(readHzEma);}
+                // Publish one immutable snapshot; the render loop copies only the pointer.
+                {std::lock_guard lock(stateMutex);history=std::make_shared<const Wardogs::VisualMotion>(motion);readHz=float(readHzEma);}
                 if(report){
                     Log("Reader: %.1f Hz | fresh players %zu | discovery %.0f ms | scatter batches %d / descriptors %d / bytes %zu / misses %d",
                         readHzEma,count,cost,memory.batches,memory.descriptors,memory.bytes,memory.failures);
@@ -266,7 +267,7 @@ static void Worker() {
             }
         }
         processReady=false;mapThread.request_stop();slow.request_stop();mapThread.join();slow.join();
-        {std::lock_guard lock(stateMutex);discovery.reset();history.Clear();readHz=0;}
+        {std::lock_guard lock(stateMutex);discovery.reset();history=std::make_shared<const Wardogs::VisualMotion>();readHz=0;}
         Dma::pid=0;
     }
 }
@@ -342,9 +343,15 @@ static ImU32 PackedColor(ImVec4 color){
     return packed;
 }
 static ImVec4 Blend(ImVec4 a,ImVec4 b,float t){return {a.x+(b.x-a.x)*t,a.y+(b.y-a.y)*t,a.z+(b.z-a.z)*t,a.w+(b.w-a.w)*t};}
-static void ClearLabel(ImDrawList* draw,ImVec2 centerTop,const char* text,ImU32 foreground,ImU32 outline,float size){
+static void ClearLabel(ImDrawList* draw,ImVec2 centerTop,const char* text,ImU32 foreground,ImU32 outline,float size,bool compact=false){
     auto font=ImGui::GetFont();const auto extent=font->CalcTextSizeA(size,FLT_MAX,0,text);
     const ImVec2 origin{std::round(centerTop.x-extent.x*.5f),std::round(centerTop.y)};
+    // Compact style: one background rectangle plus a single text pass instead
+    // of eight outline passes — much cheaper with many labels on screen.
+    if(compact){
+        draw->AddRectFilled({origin.x-3,origin.y-1},{origin.x+extent.x+3,origin.y+extent.y+1},outline);
+        draw->AddText(font,size,origin,foreground,text);return;
+    }
     const ImVec2 offsets[]={{-1,0},{1,0},{0,-1},{0,1},{-1,-1},{1,-1},{-1,1},{1,1}};
     for(auto offset:offsets)draw->AddText(font,size,{origin.x+offset.x,origin.y+offset.y},outline,text);
     draw->AddText(font,size,origin,foreground,text);
@@ -395,7 +402,7 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
             draw->AddTriangle(tip,baseA,baseB,outline,2.f*scale);
             char label[24];std::snprintf(label,sizeof(label),"%.0f m",meters);
             const float labelY=std::min({tip.y,baseA.y,baseB.y})-labelSize-7.f*scale;
-            ClearLabel(draw,{c.x,labelY},label,color(DistanceColor),outline,labelSize);
+            ClearLabel(draw,{c.x,labelY},label,color(DistanceColor),outline,labelSize,opts.compactLabels);
         }
         if(meters>opts.range)continue;
         if(opts.skeleton)for(auto& edge:edges){
@@ -422,13 +429,13 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
         const float below=std::min(end+5*scale,height-2*labelSize-10*scale);
         const float above=std::max(y-labelSize-5*scale,labelSize+5*scale);
         if(opts.box){draw->AddRect({left,y},{right,end},outline,0,0,3);draw->AddRect({left,y},{right,end},color(BoxColor),0,0,1);}
-        if(opts.distance){char label[24];std::snprintf(label,sizeof(label),"%.0f m",meters);ClearLabel(draw,{top.x,below},label,color(DistanceColor),outline,labelSize);}
+        if(opts.distance){char label[24];std::snprintf(label,sizeof(label),"%.0f m",meters);ClearLabel(draw,{top.x,below},label,color(DistanceColor),outline,labelSize,opts.compactLabels);}
         const bool hasWeapon=opts.weapon&&!p.weapon.empty();
-        if(opts.names&&!p.name.empty())ClearLabel(draw,{top.x,above-(hasWeapon?labelSize+3*scale:0)},p.name.c_str(),color(NameColor),outline,labelSize);
-        if(hasWeapon)ClearLabel(draw,{top.x,above},p.weapon.c_str(),PackedColor(opts.colors[WeaponOther+int(p.weaponKind)]),outline,labelSize);
+        if(opts.names&&!p.name.empty())ClearLabel(draw,{top.x,above-(hasWeapon?labelSize+3*scale:0)},p.name.c_str(),color(NameColor),outline,labelSize,opts.compactLabels);
+        if(hasWeapon)ClearLabel(draw,{top.x,above},p.weapon.c_str(),PackedColor(opts.colors[WeaponOther+int(p.weaponKind)]),outline,labelSize,opts.compactLabels);
         if(opts.playerValue&&std::isfinite(p.playerValue)&&p.playerValue>=0){
             char value[48];std::snprintf(value,sizeof(value),"$%.0f",p.playerValue);
-            ClearLabel(draw,{top.x,below+(opts.distance?labelSize+3*scale:0)},value,color(ValueColor),outline,labelSize);
+            ClearLabel(draw,{top.x,below+(opts.distance?labelSize+3*scale:0)},value,color(ValueColor),outline,labelSize,opts.compactLabels);
         }
         if(opts.health&&p.health>=0){
             const float hp=std::clamp(p.health/100.f,0.f,1.f);const ImU32 hc=PackedColor(hp>.5f?Blend(opts.colors[HealthMid],opts.colors[HealthHigh],(hp-.5f)*2):Blend(opts.colors[HealthLow],opts.colors[HealthMid],hp*2));
@@ -488,6 +495,7 @@ static bool Menu(const std::string& message,float hz){
     changed|=ImGui::Checkbox("Box",&edit.box);ImGui::SameLine(215);changed|=ImGui::Checkbox("Skeleton",&edit.skeleton);
     changed|=ImGui::Checkbox("Distance",&edit.distance);ImGui::SameLine(215);changed|=ImGui::Checkbox("Team check",&edit.team);
     changed|=ImGui::Checkbox("Player names",&edit.names);
+    changed|=ImGui::Checkbox("Compact labels (faster)",&edit.compactLabels);
     changed|=ImGui::Checkbox("Current weapon",&edit.weapon);
     changed|=ImGui::Checkbox("M map markers (experimental)",&edit.map);
     if(edit.map){
@@ -659,6 +667,7 @@ int main(int argc,char** argv){
     ShowWindow(window,test&&!overlayTest?SW_HIDE:SW_SHOWNOACTIVATE);
     Log("Overlay running. Use borderless/windowed mode on the display containing this overlay.");
     Wardogs::PlaybackClock playback;double dirtyAt{},testStart=Seconds();int frames=0;bool captureOk=true;int backgroundMode=-1;
+    Wardogs::Frame frame; // reused across rendered frames so SampleInto retains vector capacity
     while(running){
         auto start=Clock::now();MSG msg;while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageW(&msg);if(msg.message==WM_QUIT)running=false;}
         static bool deleteHeld=false,endHeld=false;
@@ -675,16 +684,16 @@ int main(int argc,char** argv){
         UpdateMousePassthrough(window);
         if(!running||!target)break;
         ImGui_ImplDX11_NewFrame();ImGui_ImplWin32_NewFrame();ImGui::NewFrame();
-        Wardogs::VisualMotion snapshots;std::string message;float hz{};
+        std::shared_ptr<const Wardogs::VisualMotion> snapshots;std::string message;float hz{};
         {std::lock_guard lock(stateMutex);snapshots=history;message=status;hz=readHz;}
         const auto renderSettings=GetSettings();
         const double renderNow=Seconds();
-        Wardogs::Frame frame;
         if(test){frame=TestFrame(Seconds()-testStart);message="Self-test: 100 synthetic players";hz=3.33f;}
         else {
-            auto [world,pawn]=snapshots.Identity();
-            const auto targetTime=playback.Advance(renderNow,snapshots.Delay(.025,true),world,pawn);
-            if(renderSettings.esp||(renderSettings.radar&&renderSettings.radarSmoothing))frame=snapshots.SampleAt(renderNow,.025,true,targetTime);
+            frame.valid=false; // SampleInto overwrites fully; keep capacity when idle
+            auto [world,pawn]=snapshots->Identity();
+            const auto targetTime=playback.Advance(renderNow,snapshots->Delay(.025,true),world,pawn);
+            if(renderSettings.esp||(renderSettings.radar&&renderSettings.radarSmoothing))snapshots->SampleInto(frame,renderNow,.025,true,targetTime);
         }
         if(radarTest){
             frame.players.resize(8);frame.camera.rotation.y=45.;
@@ -695,7 +704,7 @@ int main(int argc,char** argv){
             }
         }
         Draw(frame,renderSettings,io.DisplaySize.x,io.DisplaySize.y);
-        const auto* radarFrame=(test||renderSettings.radarSmoothing)?&frame:snapshots.Latest(renderNow);
+        const auto* radarFrame=(test||renderSettings.radarSmoothing)?&frame:snapshots->Latest(renderNow);
         DrawRadar(radarFrame,renderSettings,io.DisplaySize.x,io.DisplaySize.y);
         if(Menu(message,hz)&&!test)dirtyAt=Seconds();
         if(!test&&dirtyAt&&Seconds()-dirtyAt>1){std::lock_guard lock(stateMutex);SettingsFile(true);dirtyAt=0;}

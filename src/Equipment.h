@@ -1,41 +1,28 @@
 #pragma once
 #include <string>
 #include <string_view>
+#include <algorithm>
+#include <utility>
 namespace Wardogs {
 enum class WeaponKind { Other, SMG, Pistol, Sniper, Marksman, Assault, LMG, Shotgun, Launcher, Count };
+// Sorted table + binary search instead of a 31-branch compare chain.
+// Exact, case-sensitive model names only; prefixes must not match.
 inline WeaponKind ClassifyWeapon(std::string_view model) {
-    if(model=="A91")return WeaponKind::Assault;
-    if(model=="AK47M")return WeaponKind::Assault;
-    if(model=="Fal")return WeaponKind::Assault;
-    if(model=="Galil")return WeaponKind::Assault;
-    if(model=="KH2002")return WeaponKind::Assault;
-    if(model=="M4")return WeaponKind::Assault;
-    if(model=="TAR21")return WeaponKind::Assault;
-    if(model=="WEPN_037")return WeaponKind::Assault;
-    if(model=="RFB")return WeaponKind::Marksman;
-    if(model=="SKS")return WeaponKind::Marksman;
-    if(model=="SVDM")return WeaponKind::Marksman;
-    if(model=="WEPN_034")return WeaponKind::Marksman;
-    if(model=="LMG_02")return WeaponKind::LMG;
-    if(model=="M249")return WeaponKind::LMG;
-    if(model=="WEPN_036")return WeaponKind::LMG;
-    if(model=="AT4")return WeaponKind::Launcher;
-    if(model=="CGM4")return WeaponKind::Launcher;
-    if(model=="Deagle")return WeaponKind::Pistol;
-    if(model=="G60")return WeaponKind::Pistol;
-    if(model=="Judge")return WeaponKind::Pistol;
-    if(model=="M1911")return WeaponKind::Pistol;
-    if(model=="MP5")return WeaponKind::SMG;
-    if(model=="MP7")return WeaponKind::SMG;
-    if(model=="SMG3")return WeaponKind::SMG;
-    if(model=="Vector")return WeaponKind::SMG;
-    if(model=="WEPN_031")return WeaponKind::SMG;
-    if(model=="M12G")return WeaponKind::Shotgun;
-    if(model=="MRAD")return WeaponKind::Sniper;
-    if(model=="Mosin")return WeaponKind::Sniper;
-    if(model=="SV98")return WeaponKind::Sniper;
-    if(model=="WEPN_035")return WeaponKind::Sniper;
-    return WeaponKind::Other;
+    static constexpr std::pair<std::string_view,WeaponKind> table[]{
+        {"A91",WeaponKind::Assault},{"AK47M",WeaponKind::Assault},{"AT4",WeaponKind::Launcher},{"CGM4",WeaponKind::Launcher},
+        {"Deagle",WeaponKind::Pistol},{"Fal",WeaponKind::Assault},{"G60",WeaponKind::Pistol},{"Galil",WeaponKind::Assault},
+        {"Judge",WeaponKind::Pistol},{"KH2002",WeaponKind::Assault},{"LMG_02",WeaponKind::LMG},{"M12G",WeaponKind::Shotgun},
+        {"M1911",WeaponKind::Pistol},{"M249",WeaponKind::LMG},{"M4",WeaponKind::Assault},{"MP5",WeaponKind::SMG},
+        {"MP7",WeaponKind::SMG},{"MRAD",WeaponKind::Sniper},{"Mosin",WeaponKind::Sniper},{"RFB",WeaponKind::Marksman},
+        {"SKS",WeaponKind::Marksman},{"SMG3",WeaponKind::SMG},{"SV98",WeaponKind::Sniper},{"SVDM",WeaponKind::Marksman},
+        {"TAR21",WeaponKind::Assault},{"Vector",WeaponKind::SMG},{"WEPN_031",WeaponKind::SMG},{"WEPN_034",WeaponKind::Marksman},
+        {"WEPN_035",WeaponKind::Sniper},{"WEPN_036",WeaponKind::LMG},{"WEPN_037",WeaponKind::Assault}
+    };
+    static_assert(std::is_sorted(std::begin(table),std::end(table),
+        [](const auto& a,const auto& b){return a.first<b.first;}),"weapon table must stay sorted");
+    const auto it=std::lower_bound(std::begin(table),std::end(table),model,
+        [](const auto& entry,std::string_view name){return entry.first<name;});
+    return it!=std::end(table)&&it->first==model?it->second:WeaponKind::Other;
 }
 inline std::string WeaponLabel(std::string_view tag) {
     constexpr std::string_view prefix="Item.Weapon.";

@@ -110,6 +110,30 @@ static void RadarChecks(){
     Require(!history.Latest(11),"reset left raw radar data");
     std::cout<<"PASS: radar rotation, range, filtering, smoothing selection and freshness checks\n";
 }
+// SampleInto must produce identical output to the frozen baseline while the
+// caller-owned frame retains its capacity across hundreds of reuses.
+static void ReuseChecks(){
+    BaselineVisualMotion baseline;VisualMotion current;double time=10;Frame out;
+    for(int tick=0;tick<400;++tick){
+        time+=(1+tick%50)/1000.+.02;
+        auto frame=MakeFrame(tick,1+tick%100,tick%4);
+        baseline.Push(frame,time);current.Push(frame,time);
+        for(double offset:{-.05,0.,.1,.5}){
+            current.SampleInto(out,time+offset,.025,true);
+            EqualFrame(baseline.SampleAt(time+offset,.025,true),out);
+        }
+    }
+    size_t capacity=0;
+    for(int tick=400;tick<600;++tick){
+        time+=.033;auto frame=MakeFrame(tick,100,0);
+        baseline.Push(frame,time);current.Push(frame,time);
+        current.SampleInto(out,time,.025,true);
+        if(!capacity)capacity=out.players.capacity();
+        else Require(out.players.capacity()==capacity,"reused frame lost or regrew capacity");
+        EqualFrame(baseline.SampleAt(time,.025,true),out);
+    }
+    std::cout<<"PASS: reusable SampleInto output matches baseline and retains capacity\n";
+}
 template<class History> static double Benchmark(int mode){
     History history;double checksum=0;
     const auto begin=std::chrono::steady_clock::now();
@@ -123,10 +147,24 @@ template<class History> static double Benchmark(int mode){
     std::cout<<" checksum="<<checksum;
     return ms;
 }
+static void ReuseBenchmark(){
+    VisualMotion history;
+    for(int tick=0;tick<600;++tick)history.Push(MakeFrame(tick,100,tick%4),10+tick/30.);
+    const double now=10+600/30.;
+    double checksum=0;
+    auto begin=std::chrono::steady_clock::now();
+    for(int i=0;i<2400;++i){const auto f=history.SampleAt(now,.025,true,now-history.Delay(.025,true));if(!f.players.empty())checksum+=f.players[0].position.y;}
+    const auto fresh=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
+    Frame out;begin=std::chrono::steady_clock::now();
+    for(int i=0;i<2400;++i){history.SampleInto(out,now,.025,true,now-history.Delay(.025,true));if(!out.players.empty())checksum+=out.players[0].position.y;}
+    const auto reused=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
+    std::cout<<"reuse benchmark: fresh_frame_ms="<<fresh<<" reused_frame_ms="<<reused<<" checksum="<<checksum<<"\n";
+}
 int main(){
     try{
         Differential();RadarChecks();OptimizationTests::ProjectionChecks();OptimizationTests::BufferChecks();OptimizationTests::ProjectionBenchmark();
-        OptimizationTests::LifeChecks();OptimizationTests::RelationChecks();OptimizationTests::Utf8Checks();OptimizationTests::DiscoveryChecks();
+        OptimizationTests::LifeChecks();OptimizationTests::RelationChecks();OptimizationTests::Utf8Checks();OptimizationTests::WeaponChecks();OptimizationTests::DiscoveryChecks();
+        ReuseChecks();ReuseBenchmark();
         for(int mode=0;mode<4;++mode)for(int trial=0;trial<3;++trial){
             std::cout<<"\nmode="<<mode<<" trial="<<trial;
             double oldMs{},newMs{};

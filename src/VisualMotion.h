@@ -89,12 +89,16 @@ public:
     std::pair<std::uint64_t,std::uint64_t> Identity() const {
         return samples_.empty()?std::pair<std::uint64_t,std::uint64_t>{}:std::pair{samples_.back()->frame.world,samples_.back()->frame.local.pawn};
     }
-    Frame SampleAt(double now,double delay,bool adaptive=false,double playbackTime=-1) const {
+    // Reusable-output variant for the render loop: assigning into a caller-owned
+    // frame retains roster/bone vector capacity across frames instead of
+    // allocating a fresh ~100-player frame every rendered frame. Every path
+    // fully overwrites 'out'; the expiry path matches Frame{} exactly.
+    void SampleInto(Frame& out,double now,double delay,bool adaptive=false,double playbackTime=-1) const {
         // Increased expiry: when DMA stalls for a short moment we still want
         // to show the last known positions rather than blanking ESP entirely.
         const double expiry=adaptive?std::clamp(Interval()*4,.35,.75):.20;
-        if(samples_.empty()||now-samples_.back()->time>expiry) return {};
-        Frame result=samples_.back()->frame;
+        if(samples_.empty()||now-samples_.back()->time>expiry){out=Frame{};return;}
+        out=samples_.back()->frame;
         const auto& latest=*samples_.back();
         // Repair explicit per-actor read failures from ORIGINAL samples only.
         // A successful frame omitting an actor is a removal, not a read failure.
@@ -104,7 +108,7 @@ public:
                 auto found=(*i)->index.find(missing.pawn);
                 if(found!=(*i)->index.end()) {
                     const auto& old=(*i)->frame.players[found->second];
-                    if(Same(old,missing)&&SameSource(old.motion,missing.motion))result.players.push_back(old);
+                    if(Same(old,missing)&&SameSource(old.motion,missing.motion))out.players.push_back(old);
                     break;
                 }
                 if(std::none_of((*i)->frame.unreadPlayers.begin(),(*i)->frame.unreadPlayers.end(),[&](const Player& p){return p.pawn==missing.pawn&&p.state==missing.state&&p.mesh==missing.mesh;}))break;
@@ -114,7 +118,7 @@ public:
         // Repair transient bone misses on currently present, fresh actors.
         // Extended search window .08->.18: when DMA stalls briefly we can
         // back-fill missing bones from slightly older samples.
-        for(auto& player:result.players) if(!std::all_of(player.boneValid.begin(),player.boneValid.end(),[](bool b){return b;})) {
+        for(auto& player:out.players) if(!std::all_of(player.boneValid.begin(),player.boneValid.end(),[](bool b){return b;})) {
             for(auto i=samples_.rbegin();i!=samples_.rend();++i) {
                 if(now-(*i)->time>(adaptive?std::clamp(Interval()*1.5,.18,.35):.18)) break;
                 auto old=(*i)->Find(player);
@@ -129,7 +133,7 @@ public:
             player.hasBones=player.boneValid[0]&&player.boneValid[1]&&player.boneValid[2]&&player.boneValid[5];
         }
         delay=Delay(delay,adaptive);
-        if(delay<=0||samples_.size()<2) return result;
+        if(delay<=0||samples_.size()<2) return;
         const double target=playbackTime>=0?playbackTime:now-delay;
         auto beforeIt=samples_.begin(),afterIt=std::prev(samples_.end());
         for(auto it=samples_.begin();it!=samples_.end();++it) {
@@ -138,23 +142,23 @@ public:
         }
         const Sample* before=beforeIt->get();const Sample* after=afterIt->get();
         const double dt=after->time-before->time;
-        if(dt<=0||dt>(adaptive?.5:.1)) return result;
+        if(dt<=0||dt>(adaptive?.5:.1)) return;
         const auto& a=before->frame;const auto& b=after->frame;
         // Teleports and camera cuts must snap rather than streak across the screen.
         if((b.camera.location-a.camera.location).Length()>1000 ||
             std::abs(std::remainder(b.camera.rotation.y-a.camera.rotation.y,360.0))>45 ||
-            std::abs(b.camera.rotation.x-a.camera.rotation.x)>45 || std::abs(b.camera.fov-a.camera.fov)>20) return result;
+            std::abs(b.camera.rotation.x-a.camera.rotation.x)>45 || std::abs(b.camera.fov-a.camera.fov)>20) return;
         const double t=std::clamp((target-before->time)/dt,0.0,1.0);
         // Camera and actors must share the playback timestamp. Combining a
         // stepped latest camera with interpolated actors makes projected ESP
         // jump on every capture even when world-space motion is smooth.
         {
-            result.camera.location=Lerp(a.camera.location,b.camera.location,t);
-            result.camera.rotation={Angle(a.camera.rotation.x,b.camera.rotation.x,t),Angle(a.camera.rotation.y,b.camera.rotation.y,t),Angle(a.camera.rotation.z,b.camera.rotation.z,t)};
-            result.camera.fov=float(a.camera.fov+(b.camera.fov-a.camera.fov)*t);
-            result.local.position=Lerp(a.local.position,b.local.position,t);
+            out.camera.location=Lerp(a.camera.location,b.camera.location,t);
+            out.camera.rotation={Angle(a.camera.rotation.x,b.camera.rotation.x,t),Angle(a.camera.rotation.y,b.camera.rotation.y,t),Angle(a.camera.rotation.z,b.camera.rotation.z,t)};
+            out.camera.fov=float(a.camera.fov+(b.camera.fov-a.camera.fov)*t);
+            out.local.position=Lerp(a.local.position,b.local.position,t);
         }
-        for(auto& player:result.players) {
+        for(auto& player:out.players) {
             // A single actor's failed sample must not bypass interpolation and
             // jump straight to its latest position. Bridge explicit read misses
             // only; removals and identity/life changes remain hard boundaries.
@@ -185,7 +189,9 @@ public:
             }
             player.position=root;
         }
-        return result;
+    }
+    Frame SampleAt(double now,double delay,bool adaptive=false,double playbackTime=-1) const {
+        Frame out;SampleInto(out,now,delay,adaptive,playbackTime);return out;
     }
 };
 }

@@ -40,10 +40,12 @@ template<class Fn> void Transfer(bool motion,Fn&& fn) {
 			bool prepared = false;
 			int batchPages = 0;
 			auto flush = [&] {
-				if (prepared) Transfer(false, [&] { VMMDLL_Scatter_ExecuteRead(handle); });
-				// The local page cache is scoped to this capture. VMMDLL's cache
-				// must not carry dynamic actor data into the next capture.
-				VMMDLL_Scatter_Clear(handle, pid, VMMDLL_FLAG_NOCACHE);
+				if (prepared) {
+					Transfer(false, [&] { VMMDLL_Scatter_ExecuteRead(handle); });
+					// The local page cache is scoped to this capture. VMMDLL's cache
+					// must not carry dynamic actor data into the next capture.
+					VMMDLL_Scatter_Clear(handle, pid, VMMDLL_FLAG_NOCACHE);
+				}
 				prepared = false;
 				batchPages = 0;
 			};
@@ -64,7 +66,14 @@ template<class Fn> void Transfer(bool motion,Fn&& fn) {
 
 		bool Read(std::uint64_t address, void* destination, std::size_t length) {
 			if (!Wardogs::Pointer(address) || length == 0 || length > 1024 * 1024) return false;
-			Prefetch({{address, length}});
+			// Fast path: when every required page is already cached complete, skip
+			// the prefetch entirely — no range vector, no scatter-handle round trip.
+			bool cached = true;
+			for (auto current = address & ~0xFFFULL, last = (address + length - 1) & ~0xFFFULL; current <= last; current += 4096) {
+				auto it = pages.find(current);
+				if (it == pages.end() || it->second->read != 4096) { cached = false; break; }
+			}
+			if (!cached) Prefetch({{address, length}});
 			auto* output = static_cast<std::uint8_t*>(destination);
 			std::size_t copied = 0;
 			while (copied < length) {
