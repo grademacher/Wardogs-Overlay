@@ -8,6 +8,7 @@
 #include "OptimizationChecks.h"
 #include "DiscoveryChecks.h"
 #include "DumperChecks.h"
+#include "AnchorsChecks.h"
 
 using namespace Wardogs;
 static void Require(bool ok,const char* message){if(!ok)throw std::runtime_error(message);}
@@ -166,6 +167,7 @@ int main(){
         Differential();RadarChecks();OptimizationTests::ProjectionChecks();OptimizationTests::BufferChecks();OptimizationTests::ProjectionBenchmark();
         OptimizationTests::LifeChecks();OptimizationTests::RelationChecks();OptimizationTests::Utf8Checks();OptimizationTests::WeaponChecks();OptimizationTests::DiscoveryChecks();
         OptimizationTests::DumpTests::DumperChecks();
+        OptimizationTests::AnchorsTests::AnchorsChecks();
         ReuseChecks();ReuseBenchmark();
         for(int mode=0;mode<4;++mode)for(int trial=0;trial<3;++trial){
             std::cout<<"\nmode="<<mode<<" trial="<<trial;

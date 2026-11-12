@@ -256,6 +256,15 @@ public:
     using ReadFn=std::function<bool(std::uint64_t,void*,std::size_t)>;
     using PrefetchFn=std::function<void(const std::vector<Range>&)>;
     Reader(std::uint64_t base,ReadFn read,PrefetchFn prefetch={}):base_(base),read_(std::move(read)),prefetch_(std::move(prefetch)){}
+    // Name resolution normally uses the compiled-in GNames RVA. --find-anchors
+    // overrides it at runtime while validating candidate pools; the cache must
+    // be dropped because every resolved id came from the old anchor.
+    void SetGNamesAnchor(std::uint64_t rva) { gnamesRva_=rva; names_.clear(); }
+    // Bulk read for section scanning. Same failure contract as Read: partial
+    // transfers report failure rather than handing back torn data.
+    bool ReadRaw(std::uint64_t address,void* destination,std::size_t length) const {
+        return Pointer(address)&&length>0&&length<=64ull*1024*1024&&read_(address,destination,length);
+    }
     template<class T> bool Read(std::uint64_t address,T& value) const {
         value={};
         const bool complete=Pointer(address)&&read_(address,&value,sizeof(value));
@@ -293,7 +302,7 @@ public:
         // printable entries; failed layouts are never cached.
         struct Layout {int table,stride,header,data;};
         for(auto layout:{Layout{int(Offsets::NamePoolBlocks),8,8,0xC},Layout{0,1,0,2},Layout{0x10,8,8,0xC},Layout{0x10,2,0,2}}) {
-            auto block=Ptr(base_+Offsets::GNames+layout.table+std::uint64_t(id>>16)*8);
+            auto block=Ptr(base_+gnamesRva_+layout.table+std::uint64_t(id>>16)*8);
             if(!block) continue;
             auto entry=block+std::uint64_t(id&0xFFFF)*layout.stride;
             std::uint16_t header{};
@@ -484,6 +493,7 @@ public:
     }
 private:
     std::uint64_t base_,world_{};
+    std::uint64_t gnamesRva_=Offsets::GNames;
     double captureStarted_{};
     ReadFn read_;
     PrefetchFn prefetch_;

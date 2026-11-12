@@ -17,6 +17,7 @@
 #include "VisualMotion.h"
 #include "MapOverlay.h"
 #include "Dumper.h"
+#include "Anchors.h"
 #include "LibrarySecurity.h"
 #include "Radar.h"
 #include "imgui.h"
@@ -362,6 +363,69 @@ static int DumpMode(bool fullDump,int argc,char** argv){
     {std::ofstream file(dumpPath,std::ios::trunc);file<<Wardogs::Dump::DumpText(result);}
     Log("Wrote %ls",headerPath.c_str());
     Log("Wrote %ls",dumpPath.c_str());
+    return 0;
+}
+// --find-anchors: re-derive GNames/GUObjectArray/GWorld/GEngine from the live
+// process after a game update (read-only DMA). Optional --gnames=0x... skips
+// the signature scan when the pool RVA is already known.
+static int AnchorsMode(int argc,char** argv){
+    std::uint64_t gnamesHint=0;
+    for(int i=2;i<argc;++i){
+        const std::string_view arg(argv[i]);
+        if(arg.starts_with("--gnames=")){
+            const std::string value(arg.substr(9));
+            char* end=nullptr;
+            const auto parsed=std::strtoull(value.c_str(),&end,16);
+            if(end&&*end=='\0')gnamesHint=parsed;
+        }
+    }
+    Log("--find-anchors: scanning the live process (read-only; game must be running)");
+    SetConsoleCtrlHandler(ConsoleControl,TRUE);
+    Dma::vmm=OpenDma();
+    if(!Dma::vmm)return 1;
+    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    std::uint64_t base{};
+    for(int tries=0;running&&tries<300&&!base;++tries){
+        DWORD pid{};
+        if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
+            base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
+            if(base)Dma::pid=pid;
+        }
+        if(!base){if(!tries)Log("Waiting for %s ...",Wardogs::ProcessName);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));}
+    }
+    if(!base){Log("ERROR: game process not found within 60 seconds.");return 1;}
+    Log("Game found: PID %lu, module 0x%llX",Dma::pid,static_cast<unsigned long long>(base));
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
+        [&](const auto& ranges){memory.Prefetch(ranges);});
+    double lastProgress=Seconds();
+    auto progress=[&](int percent){
+        if(Seconds()-lastProgress>=3){Log("  ...scanning (%d%%)",percent);lastProgress=Seconds();}
+    };
+    auto log=[&](const std::string& line){Log("%s",line.c_str());};
+    const auto result=Wardogs::Anchors::FindAnchors(reader,base,gnamesHint,log,progress);
+    if(!result.gnames||!result.gobjects){Log("FAIL: anchor discovery incomplete; see lines above.");return 1;}
+    Log("=== Suggested anchors ===");
+    Log("  GNames   = 0x%llX",static_cast<unsigned long long>(result.gnames));
+    Log("  GObjects = 0x%llX (MapDiagnostic::ObjectsRva; array layout #%d, item layout #%d)",
+        static_cast<unsigned long long>(result.gobjects),result.gobjectsArrayLayout,result.gobjectsItemLayout);
+    if(result.gworld.empty())Log("  GWorld   = not found (enter a match and re-run)");
+    else for(auto rva:result.gworld)Log("  GWorld   = 0x%llX (controller chain verified)",static_cast<unsigned long long>(rva));
+    if(result.gengine.empty())Log("  GEngine  = not found%s",result.engineInstance?"":" (no GameEngine instance)");
+    else for(auto rva:result.gengine)Log("  GEngine  = 0x%llX (game instance chain verified)",static_cast<unsigned long long>(rva));
+    wchar_t exe[MAX_PATH];GetModuleFileNameW(nullptr,exe,MAX_PATH);
+    const auto path=std::filesystem::path(exe).parent_path()/"Anchors.generated.h";
+    {std::ofstream file(path,std::ios::trunc);
+     file<<"// Anchors found by WardogsLite --find-anchors (live DMA scan, read-only).\n";
+     file<<"// Review against the console log, then update src/Offsets.h and MapDiagnostic::ObjectsRva,\n";
+     file<<"// rebuild, and confirm with --verify-anchors followed by --dump-offsets.\n";
+     file<<"inline constexpr std::uint64_t GNames = 0x"<<std::hex<<std::uppercase<<result.gnames<<";\n";
+     file<<"// MapProbe.h: inline constexpr std::uint64_t ObjectsRva = 0x"<<result.gobjects<<";\n";
+     for(auto rva:result.gworld)file<<"inline constexpr std::uint64_t GWorld = 0x"<<rva<<"; // controller chain verified\n";
+     for(auto rva:result.gengine)file<<"inline constexpr std::uint64_t GEngine = 0x"<<rva<<"; // game instance chain verified\n";}
+    Log("Wrote %ls",path.c_str());
+    Log("Next: update src/Offsets.h + MapProbe.h, rebuild, then run --verify-anchors and --dump-offsets.");
     return 0;
 }
 static ComPtr<ID3D11Device> device;
@@ -717,6 +781,7 @@ int main(int argc,char** argv){
     if(argc>1&&std::string_view(argv[1])=="--check-dma"){
         auto handle=OpenDma();if(handle){VMMDLL_Close(handle);return 0;}return 1;
     }
+    if(argc>1&&std::string_view(argv[1])=="--find-anchors") return AnchorsMode(argc,argv);
     if(argc>1&&(std::string_view(argv[1])=="--verify-anchors"||std::string_view(argv[1])=="--dump-offsets"))
         return DumpMode(std::string_view(argv[1])=="--dump-offsets",argc,argv);
     if(test){settings.blackBackground=blackTest;settings.radar=radarTest;}
