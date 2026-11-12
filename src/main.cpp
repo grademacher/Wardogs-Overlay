@@ -11,10 +11,12 @@
 #include <mutex>
 #include <thread>
 #include <cstdio>
+#include <cstdlib>
 #include "Dma.h"
 #include "MotionReader.h"
 #include "VisualMotion.h"
 #include "MapOverlay.h"
+#include "Dumper.h"
 #include "LibrarySecurity.h"
 #include "Radar.h"
 #include "imgui.h"
@@ -270,6 +272,97 @@ static void Worker() {
         {std::lock_guard lock(stateMutex);discovery.reset();history=std::make_shared<const Wardogs::VisualMotion>();readHz=0;}
         Dma::pid=0;
     }
+}
+// --verify-anchors / --dump-offsets: console-only DMA diagnostics, no overlay.
+// Verifies the global tables, and optionally reflects the live game to check
+// every member offset in Offsets.h. Optional second argument --objects=0x...
+// overrides the GUObjectArray RVA when the anchor itself has shifted.
+static int DumpMode(bool fullDump,int argc,char** argv){
+    std::uint64_t objectsRva=MapDiagnostic::ObjectsRva;
+    for(int i=2;i<argc;++i){
+        const std::string_view arg(argv[i]);
+        if(arg.starts_with("--objects=")){
+            const std::string value(arg.substr(10));
+            char* end=nullptr;
+            const auto parsed=std::strtoull(value.c_str(),&end,16);
+            if(end&&*end=='\0')objectsRva=parsed;
+        }
+    }
+    Log("%s: GUObjectArray RVA 0x%llX",fullDump?"--dump-offsets":"--verify-anchors",
+        static_cast<unsigned long long>(objectsRva));
+    SetConsoleCtrlHandler(ConsoleControl,TRUE);
+    Dma::vmm=OpenDma();
+    if(!Dma::vmm)return 1;
+    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    std::uint64_t base{};
+    for(int tries=0;running&&tries<300&&!base;++tries){
+        DWORD pid{};
+        if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
+            base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
+            if(base)Dma::pid=pid;
+        }
+        if(!base){if(!tries)Log("Waiting for %s ...",Wardogs::ProcessName);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));}
+    }
+    if(!base){Log("ERROR: game process not found within 60 seconds.");return 1;}
+    Log("Game found: PID %lu, module 0x%llX",Dma::pid,static_cast<unsigned long long>(base));
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
+        [&](const auto& ranges){memory.Prefetch(ranges);});
+    Wardogs::Dump::Reflection reflection(base,reader,[&](const auto& ranges){memory.Prefetch(ranges);});
+    double lastProgress=Seconds();
+    auto progress=[&](int percent){
+        if(Seconds()-lastProgress>=2){Log("Scanning GUObjectArray: %d%%",percent);lastProgress=Seconds();}
+    };
+    if(!fullDump){
+        const auto anchors=reflection.Verify(objectsRva);
+        Log("GUObjectArray: %s (%d objects, %d chunks, array layout #%d, item layout #%d; sampled %d entries: %d valid, %d named)",
+            anchors.header?"OK":"FAILED",anchors.numElements,anchors.numChunks,anchors.arrayLayout,anchors.itemLayout,
+            anchors.sampledEntries,anchors.validObjects,anchors.resolvedNames);
+        Log("GNames/FNamePool: %s (%d sampled names resolved)",anchors.names?"OK":"FAILED",anchors.resolvedNames);
+        if(anchors.worldPointer)Log("GWorld: %s (0x%llX, class '%s')",anchors.world?"OK":"UNEXPECTED",
+            static_cast<unsigned long long>(anchors.worldPointer),anchors.worldClass.c_str());
+        else Log("GWorld: not loaded (main menu or lobby; re-check in a match)");
+        if(anchors.enginePointer)Log("GEngine: %s (0x%llX, class '%s')",anchors.engine?"OK":"UNEXPECTED",
+            static_cast<unsigned long long>(anchors.enginePointer),anchors.engineClass.c_str());
+        else Log("GEngine: null or unreadable");
+        if(!anchors.Ok()){Log("FAIL: core anchors unusable; try --objects=0x... or re-derive GObjects/GNames.");return 1;}
+        Log("PASS: core anchors verified against the live game.");
+        return 0;
+    }
+    auto result=Wardogs::Dump::DumpOffsets(reflection,objectsRva,progress);
+    if(!result.anchors.Ok()){
+        Log("FAIL: core anchors unusable (GObjects header/walk or GNames). Try --objects=0x... first.");
+        return 1;
+    }
+    Log("Scanned %d objects; dumped %zu structs.",result.objectsScanned,result.classes.size());
+    int matched=0,differs=0,missing=0;
+    for(const auto& r:result.specs){
+        if(r.status==Wardogs::Dump::ResolveStatus::Match)++matched;
+        else if(r.status==Wardogs::Dump::ResolveStatus::Differs)++differs;
+        else ++missing;
+        char current[16],live[16];
+        std::snprintf(current,sizeof(current),"0x%llX",static_cast<unsigned long long>(r.spec.current));
+        std::snprintf(live,sizeof(live),"0x%X",r.offset);
+        std::string detail;
+        if(r.status!=Wardogs::Dump::ResolveStatus::NotFound)detail=r.owner+" ["+r.type+"]";
+        else if(!r.note.empty())detail=r.note;
+        if(r.status==Wardogs::Dump::ResolveStatus::Ambiguous)
+            for(const auto& c:r.candidates)detail+=(detail.empty()?"":"; ")+c;
+        Log("%-9s %-28s current %-10s live %-10s %s",Wardogs::Dump::Label(r.status),
+            r.spec.constant.c_str(),current,
+            r.status==Wardogs::Dump::ResolveStatus::NotFound||r.status==Wardogs::Dump::ResolveStatus::Ambiguous?"-":live,
+            detail.c_str());
+    }
+    Log("Offset comparison: %d match, %d differ, %d unresolved.",matched,differs,missing);
+    wchar_t exe[MAX_PATH];GetModuleFileNameW(nullptr,exe,MAX_PATH);
+    const auto directory=std::filesystem::path(exe).parent_path();
+    const auto headerPath=directory/"Offsets.generated.h",dumpPath=directory/"WardogsLite-dump.txt";
+    {std::ofstream file(headerPath,std::ios::trunc);file<<Wardogs::Dump::GenerateHeader(result);}
+    {std::ofstream file(dumpPath,std::ios::trunc);file<<Wardogs::Dump::DumpText(result);}
+    Log("Wrote %ls",headerPath.c_str());
+    Log("Wrote %ls",dumpPath.c_str());
+    return 0;
 }
 static ComPtr<ID3D11Device> device;
 static ComPtr<ID3D11DeviceContext> context;
@@ -624,6 +717,8 @@ int main(int argc,char** argv){
     if(argc>1&&std::string_view(argv[1])=="--check-dma"){
         auto handle=OpenDma();if(handle){VMMDLL_Close(handle);return 0;}return 1;
     }
+    if(argc>1&&(std::string_view(argv[1])=="--verify-anchors"||std::string_view(argv[1])=="--dump-offsets"))
+        return DumpMode(std::string_view(argv[1])=="--dump-offsets",argc,argv);
     if(test){settings.blackBackground=blackTest;settings.radar=radarTest;}
     if(radarTest){settings.esp=false;menu=false;}
     if(test&&!MotionTest()){std::puts("Motion self-test failed");return 1;}
