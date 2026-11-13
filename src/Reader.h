@@ -568,16 +568,20 @@ private:
     void Faction(Player& p,std::uint64_t component) {
         if(!component) return;
         auto faction=Ptr(component+Offsets::FactionComponentFaction);
-        auto data=faction?Ptr(faction+Offsets::FactionData):0;
+        // Post-season the faction object holds the tag id directly
+        // (FactionData==0); on older layouts it sits one hop deeper.
+        const auto data=faction?(Offsets::FactionData?Ptr(faction+Offsets::FactionData):faction):0;
         p.factionData=data;
-        std::uint8_t team=255;
-        if(data&&Read(data+Offsets::GenericTeamId,team)&&team<=32) p.team=team;
+        if(Offsets::GenericTeamIdVerified) {
+            std::uint8_t team=255;
+            if(data&&Read(data+Offsets::GenericTeamId,team)&&team<=32) p.team=team;
+        }
         std::uint32_t id{};
         if(data) Read(data+Offsets::FactionTag,id);
         if(!id) Read(component+Offsets::FactionComponentTag,id);
         if(!id) Read(component+Offsets::FactionComponentTagAlt,id);
         p.factionId=id;
-        if(id) p.faction=Name(id);
+        if(id) p.faction=Name(id); // decorative; stays unresolved while the name pool is unreachable
         if(p.faction=="None") {p.faction.clear();p.factionId=0;}
     }
 
@@ -588,7 +592,8 @@ private:
 
             Faction(p,Ptr(p.state+Offsets::PlayerStateFactionComponent));
             if(p.factionId||!p.faction.empty()||p.team>=0)p.factionObservedAt=captureStarted_;
-            if(auto squad=Ptr(p.state+Offsets::PlayerStateSquad)) Read(squad+Offsets::SquadId,p.squad);
+            if(Offsets::SquadOffsetsVerified)
+                if(auto squad=Ptr(p.state+Offsets::PlayerStateSquad)) Read(squad+Offsets::SquadId,p.squad);
         }
 
         auto vitality=Ptr(p.pawn+Offsets::VitalityComponent);

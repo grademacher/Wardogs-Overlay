@@ -241,6 +241,8 @@ static void Worker() {
                 const auto namedCount=report?std::count_if(frame.players.begin(),frame.players.end(),[](const auto& p){return !p.name.empty();}):0;
                 const auto healthCount=report?std::count_if(frame.players.begin(),frame.players.end(),[](const auto& p){return p.health>=0;}):0;
                 const auto boneCount=report?std::count_if(frame.players.begin(),frame.players.end(),[](const auto& p){return p.boneValid[0];}):0;
+                const auto enemyCount=report?std::count_if(frame.players.begin(),frame.players.end(),[&](const auto& p){return Wardogs::TeamRelation(frame.local,p)==Wardogs::Relation::Enemy;}):0;
+                const auto friendlyCount=report?std::count_if(frame.players.begin(),frame.players.end(),[&](const auto& p){return Wardogs::TeamRelation(frame.local,p)==Wardogs::Relation::Friendly;}):0;
                 motion.Push(std::move(frame),now);
                 // Publish a smoothed successful-capture rate: one failed frame
                 // must not zero the display, and cycle time includes cooldown.
@@ -250,7 +252,7 @@ static void Worker() {
                 if(report){
                     Log("Reader: %.1f Hz | fresh players %zu | discovery %.0f ms | scatter batches %d / descriptors %d / bytes %zu / misses %d",
                         readHzEma,count,cost,memory.batches,memory.descriptors,memory.bytes,memory.failures);
-                    Log("Metadata: names %zu/%zu | verified health %zu/%zu | skeletons %zu/%zu",std::size_t(namedCount),count,std::size_t(healthCount),count,std::size_t(boneCount),count);
+                    Log("Metadata: names %zu/%zu | verified health %zu/%zu | skeletons %zu/%zu | enemies %zu friendlies %zu",std::size_t(namedCount),count,std::size_t(healthCount),count,std::size_t(boneCount),count,std::size_t(enemyCount),std::size_t(friendlyCount));
                     lastReport=now;
                 }
                 last=now;
@@ -1545,6 +1547,366 @@ static int FindNameBlocksMode(int argc,char** argv){
     }
     return found.empty()?1:0;
 }
+// --find-teams: name-independent hunt for the team discriminator. The old
+// faction chain (PlayerState+0x5A0 -> FactionComponent -> Faction -> Data ->
+// GenericTeamId/FactionTag) went null after the season update, so this walks
+// pointer chains (depth <= 3) out of every PlayerState and scans the reached
+// objects for u32/byte fields that split the lobby into a few balanced
+// groups — a faction tag id or team byte shows up as exactly two values
+// shared by ~half the lobby each. Prints ranked candidates with the local
+// player's value, then a name table for the top candidate so teammates can
+// be confirmed by name. Read-only.
+static int FindTeamsMode(int argc,char** argv){
+    SetConsoleCtrlHandler(ConsoleControl,TRUE);
+    Dma::vmm=OpenDma();
+    if(!Dma::vmm)return 1;
+    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    std::uint64_t base{};
+    for(int tries=0;running&&tries<300&&!base;++tries){
+        DWORD pid{};
+        if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
+            base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
+            if(base)Dma::pid=pid;
+        }
+        if(!base){if(!tries)Log("Waiting for %s ...",Wardogs::ProcessName);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));}
+    }
+    if(!base){Log("ERROR: game process not found within 60 seconds.");return 1;}
+    Log("Game found: PID %lu, module 0x%llX",Dma::pid,static_cast<unsigned long long>(base));
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
+        [&](const auto& ranges){memory.Prefetch(ranges);});
+    namespace O=Wardogs::Offsets;
+    const auto world=reader.Ptr(base+O::GWorld);
+    const auto gameState=world?reader.Ptr(world+O::WorldGameState):0;
+    Wardogs::Array roster{};
+    if(!gameState||!reader.Read(gameState+O::GameStatePlayerArray,roster)||
+       !Wardogs::Pointer(roster.data)||roster.count<10||roster.count>2048){
+        Log("ERROR: player array unreadable (enter a match).");return 1;}
+    std::vector<std::uint64_t> states(roster.count);
+    if(!reader.ReadRaw(roster.data,states.data(),states.size()*8)){Log("ERROR: roster unreadable.");return 1;}
+    const auto instance=reader.Ptr(world+O::GameInstance);
+    std::uint64_t controller=0;
+    if(instance)
+        for(auto local:reader.Pointers(instance+O::LocalPlayers,16))
+            if((controller=reader.Ptr(local+O::LocalPlayerController))) break;
+    std::uint64_t pawn=0;
+    for(auto off:{O::ControllerPawnCurrent,O::ControllerPawn,O::ControllerPawnAlt})
+        if(controller&&(pawn=reader.Ptr(controller+off))) break;
+    std::uint64_t localState=pawn?reader.Ptr(pawn+O::PawnPlayerState):0;
+    if(!localState&&controller)localState=reader.Ptr(controller+O::ControllerPlayerState);
+    int localIndex=-1;
+    for(int i=0;i<roster.count;++i)if(states[i]==localState)localIndex=i;
+    Log("%d player state(s); local is #%d",roster.count,localIndex);
+
+    constexpr std::size_t kSpanDeep=0x400;  // chained objects (faction data reaches +0x2D0+)
+    constexpr std::size_t kSpanState=0x800; // PlayerState itself (old component was at +0x5A0)
+    struct Candidate {
+        std::string path;std::size_t offset;bool isByte;
+        std::vector<std::pair<std::uint32_t,int>> values; // value, count
+        std::uint32_t localValue{};int balance{},covered{};
+    };
+    std::vector<Candidate> candidates;
+    int expansions=0;
+    // Scan one object set (same field offset across players), then expand
+    // pointer fields into the next level.
+    std::function<void(const std::string&,const std::vector<std::uint64_t>&,int,std::size_t)> scan=
+    [&](const std::string& path,const std::vector<std::uint64_t>& objs,int depth,std::size_t span){
+        if(expansions>6000||!running)return;
+        ++expansions;
+        const int kMinPlayers=std::max(10,int(objs.size())*9/10); // field must cover ~the whole lobby
+        std::vector<std::vector<std::uint8_t>> data(objs.size(),std::vector<std::uint8_t>(span));
+        std::vector<bool> ok(objs.size());
+        int okCount=0;
+        for(std::size_t i=0;i<objs.size();++i){
+            ok[i]=objs[i]&&reader.ReadRaw(objs[i],data[i].data(),span);
+            if(ok[i])++okCount;
+        }
+        if(okCount<kMinPlayers)return;
+        auto consider=[&](std::size_t off,bool isByte,std::uint32_t (*get)(const std::uint8_t*)){
+            std::unordered_map<std::uint32_t,int> freq;
+            for(std::size_t i=0;i<objs.size();++i){
+                if(!ok[i])continue;
+                const auto v=get(data[i].data()+off);
+                ++freq[v];
+            }
+            std::vector<std::pair<std::uint32_t,int>> big;
+            int covered=0;
+            for(const auto& [v,n]:freq)if(n>=5){big.push_back({v,n});covered+=n;}
+            if(big.size()<2||big.size()>6||covered<kMinPlayers)return;
+            // Value-shape filter: a team byte/enum is tiny; a faction tag is a
+            // registered-name id (>= 0x10000). Anything in between is pointer
+            // debris from scanned object memory.
+            for(const auto& [v,n]:big)if(v>16&&v<0x10000)return;
+            std::sort(big.begin(),big.end(),[](const auto& a,const auto& b){return a.second>b.second;});
+            // The local player must resolve and belong to a big group.
+            if(localIndex<0||!ok[localIndex])return;
+            const auto local=get(data[localIndex].data()+off);
+            bool localIn=false;
+            for(const auto& [v,n]:big)if(v==local)localIn=true;
+            if(!localIn)return;
+            Candidate c{path,off,isByte,big,local,0,covered};
+            c.balance=big.back().second; // smallest big group
+            candidates.push_back(std::move(c));
+        };
+        for(std::size_t off=0;off+4<=span;off+=4)
+            consider(off,false,[](const std::uint8_t* p){std::uint32_t v;std::memcpy(&v,p,4);return v;});
+        for(std::size_t off=0;off<span;++off)
+            consider(off,true,[](const std::uint8_t* p){return std::uint32_t(*p);});
+        if(depth>=3)return;
+        // Expand pointer fields valid for nearly the whole lobby.
+        for(std::size_t off=0;off+8<=span;off+=8){
+            std::vector<std::uint64_t> next(objs.size());
+            int valid=0;
+            for(std::size_t i=0;i<objs.size();++i){
+                if(!ok[i])continue;
+                std::uint64_t v{};std::memcpy(&v,data[i].data()+off,8);
+                if(Wardogs::Pointer(v)){next[i]=v;++valid;}
+            }
+            if(valid<kMinPlayers)continue;
+            char step[32];std::snprintf(step,sizeof step,"->+0x%zX",off);
+            scan(path+step,next,depth+1,kSpanDeep);
+            if(expansions>6000)return;
+        }
+    };
+    scan("state",states,0,kSpanState);
+    Log("Scanned %d object set(s); %zu candidate discriminator field(s).",expansions,candidates.size());
+    // Rank: most balanced split first (smallest group closest to covered/groups),
+    // then fewest groups. Team fields split the lobby into roughly equal teams;
+    // skewed flag fields rank low. Drop near-duplicates (adjacent bytes of the
+    // same word at the same path).
+    auto score=[](const Candidate& c){
+        return double(c.balance)*double(c.values.size())/double(std::max(1,c.covered));
+    };
+    std::sort(candidates.begin(),candidates.end(),[&](const Candidate& a,const Candidate& b){
+        const double sa=score(a),sb=score(b);
+        if(std::abs(sa-sb)>0.01)return sa>sb;
+        if(a.values.size()!=b.values.size())return a.values.size()<b.values.size();
+        return a.covered>b.covered;
+    });
+    std::vector<Candidate> deduped;
+    for(const auto& c:candidates){
+        bool dup=false;
+        for(const auto& kept:deduped)
+            if(kept.path==c.path&&std::abs(std::int64_t(kept.offset)-std::int64_t(c.offset))<=3){dup=true;break;}
+        if(!dup)deduped.push_back(c);
+    }
+    candidates=std::move(deduped);
+    const std::size_t shown=std::min<std::size_t>(candidates.size(),15);
+    for(std::size_t i=0;i<shown;++i){
+        const auto& c=candidates[i];
+        std::string dist;
+        for(const auto& [v,n]:c.values){
+            if(!dist.empty())dist+=", ";
+            char one[48];
+            if(c.isByte)std::snprintf(one,sizeof one,"%u x%d",v,n);
+            else std::snprintf(one,sizeof one,"0x%X x%d",v,n);
+            dist+=one;
+        }
+        Log("%2zu. %s+0x%zX (%s): %s | covers %d, local=0x%X",
+            i+1,c.path.c_str(),c.offset,c.isByte?"byte":"u32",dist.c_str(),c.covered,c.localValue);
+    }
+    // Multi-team matches need 3+ groups: list the best of those separately.
+    std::vector<std::size_t> multi;
+    for(std::size_t i=0;i<candidates.size();++i)
+        if(candidates[i].values.size()>=3&&multi.size()<8)multi.push_back(i);
+    for(std::size_t i:multi){
+        const auto& c=candidates[i];
+        std::string dist;
+        for(const auto& [v,n]:c.values){
+            if(!dist.empty())dist+=", ";
+            char one[48];
+            if(c.isByte)std::snprintf(one,sizeof one,"%u x%d",v,n);
+            else std::snprintf(one,sizeof one,"0x%X x%d",v,n);
+            dist+=one;
+        }
+        Log("  3+group: %s+0x%zX (%s): %s | covers %d, local=0x%X",
+            c.path.c_str(),c.offset,c.isByte?"byte":"u32",dist.c_str(),c.covered,c.localValue);
+    }
+    // Name tables for the best overall and best multi-group candidates.
+    std::vector<std::size_t> tables;
+    if(!candidates.empty())tables.push_back(0);
+    if(!multi.empty())tables.push_back(multi.front());
+    for(std::size_t t:tables){
+        const auto& best=candidates[t];
+        Log("Name table for candidate %zu (%s+0x%zX):",t+1,best.path.c_str(),best.offset);
+        (void)t;
+        // Re-walk the path per player to read the field.
+        for(int i=0;i<roster.count;++i){
+            std::uint64_t obj=states[i];
+            // Replay path segments "->+0xNN".
+            for(std::size_t at=0;(at=best.path.find("->+0x",at))!=std::string::npos;){
+                char* end=nullptr;
+                const auto off=std::strtoull(best.path.c_str()+at+5,&end,16);
+                obj=obj?reader.Ptr(obj+off):0;
+                at=end?std::size_t(end-best.path.c_str()):best.path.size();
+            }
+            std::uint32_t v=0;
+            if(obj){
+                if(best.isByte){std::uint8_t b; if(reader.Read(obj+best.offset,b))v=b;}
+                else reader.Read(obj+best.offset,v);
+            }
+            auto name=reader.PlayerName(states[i]);
+            Log("%s %3d: %-24s 0x%X",i==localIndex?"*":" ",i,name.c_str(),v);
+        }
+    }
+    return 0;
+}
+// --watch-health: sample the local pawn's vitality component (and the inline
+// vitality state) once per second and log every float field that changes.
+// Take damage or heal during the window: the field that tracks the in-game
+// HP number is the current-health offset the SDK never exposed. Read-only.
+static int WatchHealthMode(int argc,char** argv){
+    int seconds=90;
+    for(int i=2;i<argc;++i){
+        const std::string_view arg(argv[i]);
+        if(arg.starts_with("--seconds="))seconds=std::atoi(std::string(arg.substr(10)).c_str());
+    }
+    SetConsoleCtrlHandler(ConsoleControl,TRUE);
+    Dma::vmm=OpenDma();
+    if(!Dma::vmm)return 1;
+    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    std::uint64_t base{};
+    for(int tries=0;running&&tries<300&&!base;++tries){
+        DWORD pid{};
+        if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
+            base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
+            if(base)Dma::pid=pid;
+        }
+        if(!base){if(!tries)Log("Waiting for %s ...",Wardogs::ProcessName);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));}
+    }
+    if(!base){Log("ERROR: game process not found within 60 seconds.");return 1;}
+    Log("Game found: PID %lu, module 0x%llX",Dma::pid,static_cast<unsigned long long>(base));
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
+        [&](const auto& ranges){memory.Prefetch(ranges);});
+    namespace O=Wardogs::Offsets;
+    constexpr std::size_t kComp=0x220,kInline=0x60;
+    std::array<std::uint8_t,kComp> comp{},compPrev{};
+    std::array<std::uint8_t,kInline> inl{},inlPrev{};
+    bool havePrev=false;
+    std::uint64_t watchedComp=0;
+    Log("Watching vitality floats for %d s; take damage or heal now (and note your in-game HP numbers).",seconds);
+    const auto deadline=Clock::now()+std::chrono::seconds(seconds);
+    while(running&&Clock::now()<deadline){
+        memory.Clear();
+        const auto world=reader.Ptr(base+O::GWorld);
+        const auto instance=world?reader.Ptr(world+O::GameInstance):0;
+        std::uint64_t controller=0;
+        if(instance)
+            for(auto local:reader.Pointers(instance+O::LocalPlayers,16))
+                if((controller=reader.Ptr(local+O::LocalPlayerController))) break;
+        std::uint64_t pawn=0;
+        for(auto off:{O::ControllerPawnCurrent,O::ControllerPawn,O::ControllerPawnAlt})
+            if(controller&&(pawn=reader.Ptr(controller+off))) break;
+        const auto vitality=pawn?reader.Ptr(pawn+O::VitalityComponent):0;
+        if(!pawn||!vitality){std::this_thread::sleep_for(std::chrono::milliseconds(500));continue;}
+        if(vitality!=watchedComp){
+            watchedComp=vitality;havePrev=false;
+            Log("pawn 0x%llX vitality component 0x%llX",static_cast<unsigned long long>(pawn),
+                static_cast<unsigned long long>(vitality));
+        }
+        bool okComp=reader.ReadRaw(vitality,comp.data(),comp.size());
+        bool okInl=reader.ReadRaw(pawn+O::PawnVitalityState,inl.data(),inl.size());
+        if(okComp&&havePrev){
+            for(std::size_t off=0;off+4<=kComp;off+=4){
+                float before,after;
+                std::memcpy(&before,compPrev.data()+off,4);
+                std::memcpy(&after,comp.data()+off,4);
+                if(!std::isfinite(before)||!std::isfinite(after))continue;
+                if(std::abs(after-before)>=0.49f&&std::abs(before)<1e6&&std::abs(after)<1e6)
+                    Log("  comp +0x%03zX: %.1f -> %.1f%s",off,before,after,
+                        off==O::VitalityMax?"  (claimed MaxHealth)":"");
+            }
+        }
+        if(okInl&&havePrev)
+            for(std::size_t off=0;off+4<=kInline;off+=4){
+                float before,after;
+                std::memcpy(&before,inlPrev.data()+off,4);
+                std::memcpy(&after,inl.data()+off,4);
+                if(!std::isfinite(before)||!std::isfinite(after))continue;
+                if(std::abs(after-before)>=0.49f&&std::abs(before)<1e6&&std::abs(after)<1e6)
+                    Log("  pawn+vitalityState +0x%03zX: %.1f -> %.1f",off,before,after);
+            }
+        if(okComp){compPrev=comp;}
+        if(okInl){inlPrev=inl;}
+        havePrev=okComp;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+    }
+    Log("Watch window over.");
+    return 0;
+}
+// --dump-factions: dump every roster player's raw faction/squad fields
+// (pointers, team byte, tag ids, squad id) plus the local player's row.
+// Diagnoses team classification without needing the name pool: fields that
+// drifted with a game update show up as uniform garbage, while the field
+// that still discriminates teams is visible in the distribution.
+// Read-only.
+static int DumpFactionsMode(int argc,char** argv){
+    SetConsoleCtrlHandler(ConsoleControl,TRUE);
+    Dma::vmm=OpenDma();
+    if(!Dma::vmm)return 1;
+    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    std::uint64_t base{};
+    for(int tries=0;running&&tries<300&&!base;++tries){
+        DWORD pid{};
+        if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
+            base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
+            if(base)Dma::pid=pid;
+        }
+        if(!base){if(!tries)Log("Waiting for %s ...",Wardogs::ProcessName);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));}
+    }
+    if(!base){Log("ERROR: game process not found within 60 seconds.");return 1;}
+    Log("Game found: PID %lu, module 0x%llX",Dma::pid,static_cast<unsigned long long>(base));
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
+        [&](const auto& ranges){memory.Prefetch(ranges);});
+    namespace O=Wardogs::Offsets;
+    const auto world=reader.Ptr(base+O::GWorld);
+    const auto gameState=world?reader.Ptr(world+O::WorldGameState):0;
+    Wardogs::Array roster{};
+    if(!gameState||!reader.Read(gameState+O::GameStatePlayerArray,roster)||
+       !Wardogs::Pointer(roster.data)||roster.count<1||roster.count>2048){
+        Log("ERROR: player array unreadable (enter a match).");return 1;}
+    std::vector<std::uint64_t> states(roster.count);
+    if(!reader.ReadRaw(roster.data,states.data(),states.size()*8)){Log("ERROR: roster unreadable.");return 1;}
+    // Local player state, via the possession chain.
+    const auto instance=reader.Ptr(world+O::GameInstance);
+    std::uint64_t controller=0;
+    if(instance)
+        for(auto local:reader.Pointers(instance+O::LocalPlayers,16))
+            if((controller=reader.Ptr(local+O::LocalPlayerController))) break;
+    std::uint64_t pawn=0;
+    for(auto off:{O::ControllerPawnCurrent,O::ControllerPawn,O::ControllerPawnAlt})
+        if(controller&&(pawn=reader.Ptr(controller+off))) break;
+    std::uint64_t localState=pawn?reader.Ptr(pawn+O::PawnPlayerState):0;
+    if(!localState&&controller)localState=reader.Ptr(controller+O::ControllerPlayerState);
+    Log("%d player state(s); local state 0x%llX",roster.count,static_cast<unsigned long long>(localState));
+    Log(" idx | comp     faction   data     | team tag      tagComp   tagAlt   | squadComp squadId");
+    for(int i=0;i<roster.count;++i){
+        const auto state=states[i];
+        if(!Wardogs::Pointer(state))continue;
+        const auto comp=reader.Ptr(state+O::PlayerStateFactionComponent);
+        const auto faction=comp?reader.Ptr(comp+O::FactionComponentFaction):0;
+        const auto data=faction?reader.Ptr(faction+O::FactionData):0;
+        std::uint8_t team=0xFF;
+        if(data)reader.Read(data+O::GenericTeamId,team);
+        std::uint32_t tagData{},tagComp{},tagAlt{};
+        if(data)reader.Read(data+O::FactionTag,tagData);
+        if(comp){reader.Read(comp+O::FactionComponentTag,tagComp);reader.Read(comp+O::FactionComponentTagAlt,tagAlt);}
+        const auto squadComp=reader.Ptr(state+O::PlayerStateSquad);
+        std::array<std::uint32_t,4> squad{};
+        if(squadComp)reader.Read(squadComp+O::SquadId,squad);
+        Log("%s%3d | %08llX %08llX %08llX | %3u %08X %08X %08X | %08llX %08X.%08X.%08X.%08X",
+            state==localState?"*":" ",i,
+            static_cast<unsigned long long>(comp)&0xFFFFFFFF,static_cast<unsigned long long>(faction)&0xFFFFFFFF,
+            static_cast<unsigned long long>(data)&0xFFFFFFFF,unsigned(team),tagData,tagComp,tagAlt,
+            static_cast<unsigned long long>(squadComp)&0xFFFFFFFF,squad[0],squad[1],squad[2],squad[3]);
+    }
+    return 0;
+}
 // --dump-bones: dump the local pawn's skeleton reference table (bone index,
 // parent, FName id, world position). With the name pool unreachable, bone
 // name ids must be labeled from topology + position and checked for
@@ -2051,6 +2413,9 @@ int main(int argc,char** argv){
     if(argc>1&&std::string_view(argv[1])=="--find-comppool") return FindCompPoolMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--find-anchors") return AnchorsMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--dump-bones") return DumpBonesMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--dump-factions") return DumpFactionsMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--watch-health") return WatchHealthMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--find-teams") return FindTeamsMode(argc,argv);
     if(argc>1&&(std::string_view(argv[1])=="--verify-anchors"||std::string_view(argv[1])=="--dump-offsets"))
         return DumpMode(std::string_view(argv[1])=="--dump-offsets",argc,argv);
     if(test){settings.blackBackground=blackTest;settings.radar=radarTest;}

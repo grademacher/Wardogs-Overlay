@@ -147,11 +147,15 @@ inline void PutLifeTag(Memory& m,const FakePlayer& f,std::uint32_t id){
     PutAt(m,f.state+Offsets::PlayerStateLifeTag,id);
     PutAt(m,f.pawn+Offsets::PawnLifeTag,id);
 }
+// Post-season faction layout (FactionData==0): the faction component points
+// at a faction object that holds the u32 faction tag id directly. Team
+// identity is tag-id equality; the team byte and squad component are not
+// read on this build (GenericTeamIdVerified / SquadOffsetsVerified false).
+inline std::uint32_t FactionTagId(std::uint8_t team){return 0x1000u+team;}
 inline void PutFaction(Memory& m,const FakePlayer& f,std::uint8_t team){
     PutAt(m,f.state+Offsets::PlayerStateFactionComponent,f.factionComp);
     PutAt(m,f.factionComp+Offsets::FactionComponentFaction,f.faction);
-    PutAt(m,f.faction+Offsets::FactionData,f.factionData);
-    PutAt(m,f.factionData+Offsets::GenericTeamId,team);
+    PutAt(m,f.faction+Offsets::FactionTag,FactionTagId(team));
 }
 inline void PutSquad(Memory& m,const FakePlayer& f,std::array<std::uint32_t,4> squad){
     PutAt(m,f.state+Offsets::PlayerStateSquad,f.squadComp);
@@ -184,12 +188,12 @@ inline void DiscoveryChecks() {
     const Vector p0{1000,2000,300},p1{1100,2100,300},p2{1500,2500,300},p3{2000,3000,300};
     const auto local=AddPlayer(mem,0,p0),one=AddPlayer(mem,1,p1),two=AddPlayer(mem,2,p2),three=AddPlayer(mem,3,p3);
     PutAt(mem,controller+Offsets::ControllerPawnCurrent,local.pawn);
-    PutLifeTag(mem,local,TagAlive);PutFaction(mem,local,0);PutSquad(mem,local,{7,7,0,0});
-    // Player 1: squadmate of the local player despite a different team byte.
-    PutLifeTag(mem,one,TagAlive);PutFaction(mem,one,1);PutSquad(mem,one,{7,7,0,0});
+    PutLifeTag(mem,local,TagAlive);PutFaction(mem,local,0);
+    // Player 1: teammate of the local player (same faction tag id).
+    PutLifeTag(mem,one,TagAlive);PutFaction(mem,one,0);
     PutFString(mem,one.state+Offsets::PlayerPublicName,0x46001000,u"Bravo");
     // Player 2: enemy, critical (downed), holding an M4.
-    PutLifeTag(mem,two,TagCritical);PutFaction(mem,two,1);PutSquad(mem,two,{9,9,0,0});
+    PutLifeTag(mem,two,TagCritical);PutFaction(mem,two,1);
     PutFString(mem,two.state+Offsets::PlayerPublicName,0x46002000,u"Charlie");
     PutAt(mem,two.pawn+Offsets::PlayerInventory,two.inventory);
     PutAt(mem,two.inventory+Offsets::InventoryHeldItem,two.held);
@@ -226,7 +230,7 @@ inline void DiscoveryChecks() {
     Check(pp1->weaponStatus==1,"missing inventory should report status 1");
     Check(pp3->weaponStatus==2,"empty held item should report status 2");
     Check(pp1->hasBones&&pp1->boneValid[0]&&pp2->hasBones,"skeleton assembly failed");
-    Check(TeamRelation(healthy.local,*pp1)==Relation::Friendly,"squadmate misclassified");
+    Check(TeamRelation(healthy.local,*pp1)==Relation::Friendly,"teammate misclassified");
     Check(TeamRelation(healthy.local,*pp2)==Relation::Enemy&&TeamRelation(healthy.local,*pp3)==Relation::Enemy,"enemy team misclassified");
 
     const auto noBones=reader.Capture(false,1000,true,true);
@@ -240,11 +244,11 @@ inline void DiscoveryChecks() {
     Check(find(retained,one.pawn)!=nullptr,"transient read failure dropped a known player instead of retaining it");
     mem.failAddress=0;
 
-    // A transient faction-component failure carries the recently observed team.
+    // A transient faction-component failure carries the recently observed faction.
     mem.failAddress=two.factionComp+Offsets::FactionComponentFaction;
     const auto carried=reader.Capture(true,1000,true,true);
     const auto* c2=find(carried,two.pawn);
-    Check(c2&&c2->team==1,"recent faction information not carried across a read failure");
+    Check(c2&&c2->factionId==FactionTagId(1),"recent faction information not carried across a read failure");
     mem.failAddress=0;
 
     {Memory broken=mem;broken.data.erase(base+Offsets::GWorld);
