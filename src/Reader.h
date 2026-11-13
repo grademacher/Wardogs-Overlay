@@ -258,8 +258,10 @@ public:
     Reader(std::uint64_t base,ReadFn read,PrefetchFn prefetch={}):base_(base),read_(std::move(read)),prefetch_(std::move(prefetch)){}
     // Name resolution normally uses the compiled-in GNames RVA. --find-anchors
     // overrides it at runtime while validating candidate pools; the cache must
-    // be dropped because every resolved id came from the old anchor.
-    void SetGNamesAnchor(std::uint64_t rva) { gnamesRva_=rva; names_.clear(); }
+    // be dropped because every resolved id came from the old anchor. A
+    // discovered layout index goes first in decode order; -1 keeps the
+    // default order.
+    void SetGNamesAnchor(std::uint64_t rva,int layout=-1) { gnamesRva_=rva; gnamesLayout_=layout; names_.clear(); }
     // Bulk read for section scanning. Same failure contract as Read: partial
     // transfers report failure rather than handing back torn data.
     bool ReadRaw(std::uint64_t address,void* destination,std::size_t length) const {
@@ -297,35 +299,25 @@ public:
     std::string Name(std::uint32_t id) {
         if(auto it=names_.find(id);it!=names_.end()) return it->second;
         if((id>>16)>8191) return {};
+        // A discovered layout preference decodes first; the rest stay as
+        // fallback because a single id can occasionally decode by luck.
+        std::array<int,4> order{};int n=0;
+        if(gnamesLayout_>=0&&gnamesLayout_<4) order[n++]=gnamesLayout_;
+        for(int i=0;i<4;++i) if(i!=gnamesLayout_) order[n++]=i;
         std::string text;
-        // The supplied builds use different pool layouts. Accept only complete,
-        // printable entries; failed layouts are never cached.
-        struct Layout {int table,stride,header,data;};
-        for(auto layout:{Layout{int(Offsets::NamePoolBlocks),8,8,0xC},Layout{0,1,0,2},Layout{0x10,8,8,0xC},Layout{0x10,2,0,2}}) {
-            auto block=Ptr(base_+gnamesRva_+layout.table+std::uint64_t(id>>16)*8);
-            if(!block) continue;
-            auto entry=block+std::uint64_t(id&0xFFFF)*layout.stride;
-            std::uint16_t header{};
-            if(!Read(entry+layout.header,header)) continue;
-            std::uint8_t flag{};
-            const bool fixedLength=layout.stride==8&&layout.header==8&&Read(entry+10,flag)&&flag==2;
-            const int length=fixedLength?22:header>>6;
-            if(length<=0||length>512) continue;
-            std::string candidate;
-            if(header&1) {
-                std::vector<char16_t> data(length);
-                if(!read_(entry+layout.data,data.data(),length*2)) continue;
-                candidate=Utf8(data);
-            } else {
-                candidate.resize(length);
-                if(!read_(entry+layout.data,candidate.data(),length)) continue;
-            }
-            if(candidate.empty()||std::any_of(candidate.begin(),candidate.end(),[](unsigned char c){return c<32||c==127;})) continue;
-            text=std::move(candidate);break;
+        for(int which:order) {
+            text=NameDecode(id,which);
+            if(!text.empty()) break;
         }
         if(names_.size()>16384) names_.clear();
         if(!text.empty()) names_[id]=text;
         return text;
+    }
+    // Decode through one specific pool layout (anchor discovery/diagnostics;
+    // uncached). The supplied builds use different pool layouts.
+    std::string NameVia(std::uint32_t id,int layout) {
+        if((id>>16)>8191) return {};
+        return NameDecode(id,layout);
     }
 
     bool Position(std::uint64_t pawn,Vector& out,MotionSource* source=nullptr) const {
@@ -494,6 +486,38 @@ public:
 private:
     std::uint64_t base_,world_{};
     std::uint64_t gnamesRva_=Offsets::GNames;
+    int gnamesLayout_=-1;
+    // Single-layout decode. Accepts only complete, printable-ASCII entries: a
+    // wrong pool layout often decodes misaligned entries into printable
+    // CJK/wide garbage, and rejecting non-ASCII lets Name() fall through to
+    // the layout that decodes real (ASCII) engine names instead of stopping
+    // at junk.
+    std::string NameDecode(std::uint32_t id,int which) {
+        struct Layout {int table,stride,header,data;};
+        static const Layout layouts[4]{{int(Offsets::NamePoolBlocks),8,8,0xC},{0,1,0,2},{0x10,8,8,0xC},{0x10,2,0,2}};
+        if(which<0||which>=4) return {};
+        const auto& layout=layouts[which];
+        auto block=Ptr(base_+gnamesRva_+layout.table+std::uint64_t(id>>16)*8);
+        if(!block) return {};
+        auto entry=block+std::uint64_t(id&0xFFFF)*layout.stride;
+        std::uint16_t header{};
+        if(!Read(entry+layout.header,header)) return {};
+        std::uint8_t flag{};
+        const bool fixedLength=layout.stride==8&&layout.header==8&&Read(entry+10,flag)&&flag==2;
+        const int length=fixedLength?22:header>>6;
+        if(length<=0||length>512) return {};
+        std::string candidate;
+        if(header&1) {
+            std::vector<char16_t> data(length);
+            if(!read_(entry+layout.data,data.data(),length*2)) return {};
+            candidate=Utf8(data);
+        } else {
+            candidate.resize(length);
+            if(!read_(entry+layout.data,candidate.data(),length)) return {};
+        }
+        if(candidate.empty()||std::any_of(candidate.begin(),candidate.end(),[](unsigned char c){return c<32||c>126;})) return {};
+        return candidate;
+    }
     double captureStarted_{};
     ReadFn read_;
     PrefetchFn prefetch_;

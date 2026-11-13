@@ -17,18 +17,27 @@ namespace Fixture {
     inline constexpr std::uint64_t dataRva=0x4000,dataSize=0x10000;
     // In-section RVAs.
     inline constexpr std::uint64_t objectsRva=0x6000,chunkTableRva=0x6800,chunkRva=0x6900;
-    inline constexpr std::uint64_t poolRva=0x7000,blockRva=0x7800;
+    inline constexpr std::uint64_t poolRva=0x7000;
+    // The name block lives in allocator memory outside the module image, as a
+    // real FNamePool block does; the in-image pool holds only the table
+    // entries. One block per populated shard, like the live allocator.
+    inline std::uint64_t BlockForShard(std::uint32_t shard){return 0x300000000+std::uint64_t(shard)*0x10000;}
+    inline constexpr std::uint64_t blockVa=0x300000000;
     inline constexpr std::uint64_t gworldRva=0x8000,gengineRva=0x8008,decoyWorldRva=0x8010,decoyObjectsRva=0x8800;
     inline constexpr std::uint64_t badPoolRva=0x9000;
     // Heap-like object addresses (outside the module image, as in a real process).
-    inline constexpr std::uint64_t metaClass=0x200000000,clsWorld=0x200001000,clsEngine=0x200002000,clsPawn=0x200003000;
+    inline constexpr std::uint64_t metaClass=0x200000000,clsWorld=0x200001000,clsEngine=0x200002000,clsPawn=0x200003000,
+        clsActor=0x200004000,clsComponent=0x200005000;
     inline constexpr std::uint64_t worldInstance=0x210000000,gameInstance=0x220000000,
         localPlayersData=0x221000000,localPlayer=0x222000000,controller=0x230000000,pawn=0x240000000,
         engineInstance=0x250000000;
-    // Name ids spaced 8 apart: entries sit 64 bytes apart, so the inline
-    // string data of the mock pool layout never overlaps a neighbor's header.
-    inline constexpr std::uint32_t nameClass=8,nameScriptStruct=16,nameWorld=24,nameGameEngine=32,
-        nameTheWorld=40,nameTheEngine=48,namePawn=56,nameGameInstance=64;
+    // Name ids spread across three pool shards (high 16 bits = shard), so the
+    // bootstrap's multi-shard prefilter sees the same structure as a live pool.
+    // Within a shard, ids sit 8 apart: entries land 64 bytes apart, so the
+    // inline string data of the mock pool layout never overlaps a neighbor's header.
+    inline constexpr std::uint32_t nameClass=8,nameScriptStruct=16,nameTheWorld=24,nameTheEngine=32,
+        nameWorld=0x10008,nameGameEngine=0x10010,nameComponent=0x10018,
+        namePawn=0x20008,nameGameInstance=0x20010,nameActor=0x20018;
 
     template<class T> inline void Poke(std::vector<std::uint8_t>& image,std::uint64_t offset,const T& value){
         std::memcpy(image.data()+offset,&value,sizeof(value));
@@ -68,32 +77,26 @@ namespace Fixture {
         Poke(text,fileOffset+5,rel);
         Poke(text,fileOffset+9,std::uint8_t{0xEB});Poke(text,fileOffset+10,std::uint8_t{0x16});
     }
-    inline void PlantName(std::vector<std::uint8_t>& data,std::uint32_t id,const std::string& text){
-        const auto entry=blockRva-dataRva+std::uint64_t(id)*8;
-        Poke(data,entry+8,std::uint16_t(text.size()<<6));
-        PokeRaw(data,entry+0xC,text.data(),text.size());
+    inline void PlantName(Memory& m,std::uint32_t id,const std::string& text){
+        const auto entry=BlockForShard(id>>16)+std::uint64_t(id&0xFFFF)*8;
+        PutAt(m,entry+8,std::uint16_t(text.size()<<6));
+        PutRaw(m,entry+0xC,text.data(),text.size());
     }
     inline void BuildData(std::vector<std::uint8_t>& data,bool withInstances=true){
-        // FNamePool: block pointer at pool+0x20 (NamePoolBlocks), entries in block 0.
-        Poke(data,poolRva-dataRva+0x20,base+blockRva);
-        PlantName(data,nameClass,"Class");
-        PlantName(data,nameScriptStruct,"ScriptStruct");
-        PlantName(data,nameWorld,"World");
-        PlantName(data,nameGameEngine,"GameEngine");
-        PlantName(data,nameTheWorld,"TheWorld");
-        PlantName(data,nameTheEngine,"TheEngine");
-        PlantName(data,namePawn,"Pawn");
-        PlantName(data,nameGameInstance,"GameInstance");
+        // FNamePool: block pointers at pool+0x20 (NamePoolBlocks), one per
+        // shard. Eight populated slots form the allocator run the scanner
+        // looks for; only shards 0-2 carry planted entries.
+        for(std::uint32_t s=0;s<8;++s) Poke(data,poolRva-dataRva+0x20+s*8,BlockForShard(s));
         // GUObjectArray: build-516586 header layout (objects +0, count +0x14, chunks +0x1C),
         // 24-byte entries with the object pointer at +0x10. Low bits set on the
         // chunk pointer exercise the alignment mask.
         Poke(data,objectsRva-dataRva+0x00,base+chunkTableRva);
-        Poke(data,objectsRva-dataRva+0x14,std::int32_t{8});
+        Poke(data,objectsRva-dataRva+0x14,std::int32_t{10});
         Poke(data,objectsRva-dataRva+0x1C,std::int32_t{1});
         Poke(data,chunkTableRva-dataRva,(base+chunkRva)|0xFULL);
-        const std::uint64_t objects[]{metaClass,clsWorld,clsEngine,clsPawn,
+        const std::uint64_t objects[]{metaClass,clsWorld,clsEngine,clsPawn,clsActor,clsComponent,
             withInstances?worldInstance:0x10,withInstances?engineInstance:0xDEADBEEF,0x10,0xDEADBEEF};
-        for(int i=0;i<8;++i)Poke(data,chunkRva-dataRva+std::uint64_t(i)*24+0x10,objects[i]);
+        for(int i=0;i<10;++i)Poke(data,chunkRva-dataRva+std::uint64_t(i)*24+0x10,objects[i]);
         // Live-instance globals and a decoy copy of the world pointer.
         Poke(data,gworldRva-dataRva,worldInstance);
         Poke(data,gengineRva-dataRva,engineInstance);
@@ -116,11 +119,33 @@ namespace Fixture {
         PutRaw(m,base,pe.data(),pe.size());
         PutRaw(m,base+textRva,text.data(),text.size());
         PutRaw(m,base+dataRva,data.data(),data.size());
+        // Name entries in the out-of-image block. Low ids are densely packed
+        // like a real pool's hardcoded engine names, so SampleNames and the
+        // bootstrap's density ranking measure what they would see live.
+        PlantName(m,nameClass,"Class");
+        PlantName(m,nameScriptStruct,"ScriptStruct");
+        PlantName(m,nameWorld,"World");
+        PlantName(m,nameGameEngine,"GameEngine");
+        PlantName(m,nameTheWorld,"TheWorld");
+        PlantName(m,nameTheEngine,"TheEngine");
+        PlantName(m,namePawn,"Pawn");
+        PlantName(m,nameGameInstance,"GameInstance");
+        PlantName(m,nameActor,"Actor");
+        PlantName(m,nameComponent,"SceneComponent");
+        PlantName(m,0,"None"); // hardcoded EName::None leads every real pool
+        for(std::uint32_t id=1;id<=72;++id) {
+            if(id==nameClass||id==nameScriptStruct||id==nameTheWorld||id==nameTheEngine) continue;
+            char synthetic[8];
+            std::snprintf(synthetic,sizeof(synthetic),"Name%02u",id);
+            PlantName(m,id,synthetic);
+        }
         // Reflected objects and the live possession chain.
         PutObject(m,metaClass,metaClass,nameClass);
         PutObject(m,clsWorld,metaClass,nameWorld);
         PutObject(m,clsEngine,metaClass,nameGameEngine);
         PutObject(m,clsPawn,metaClass,namePawn);
+        PutObject(m,clsActor,metaClass,nameActor);
+        PutObject(m,clsComponent,metaClass,nameComponent);
         PutObject(m,worldInstance,clsWorld,nameTheWorld);
         PutObject(m,engineInstance,clsEngine,nameTheEngine);
         PutAt(m,worldInstance+Offsets::GameInstance,gameInstance);
@@ -185,12 +210,27 @@ inline void AnchorsChecks() {
      Check(menuResult.worldInstance==0&&menuResult.gworld.empty()&&menuResult.gengine.empty(),
         "menu run should skip GWorld/GEngine");}
 
-    // A module with no matching pattern reports failure instead of guessing.
+    // A module with no matching pattern still recovers GNames: the object
+    // name ids of the live object array pin down the pool's block table.
     {Memory empty;Build(empty);
      empty.data[base+textRva].assign(textSize,0); // blank .text
      Reader r(base,[&](auto a,auto d,auto n){return empty.Read(a,d,n);});
-     Check(Wardogs::Anchors::FindGNames(r,base,sections,log)==0,"GNames scan accepted a blank .text");}
+     Check(Wardogs::Anchors::FindGNames(r,base,sections,log)==0,"GNames scan accepted a blank .text");
+     const auto boot=Wardogs::Anchors::FindAnchors(r,base,0,log);
+     Check(boot.gnames==poolRva&&boot.gobjects==objectsRva,"object-name bootstrap recovered wrong anchors");
+     Check(boot.gworld.size()==2&&boot.gengine.size()==1,"bootstrap run lost the live-instance globals");}
 
-    std::cout<<"PASS: PE parse, AOB scan with decoy rejection, GObjects structural scan, live-instance value scans, menu and blank-module paths\n";
+    // With no live objects at all the bootstrap has nothing to anchor to and
+    // must report failure rather than guess a pool.
+    {Memory barren;Build(barren);
+     auto& data=barren.data[base+dataRva];
+     for(int i=0;i<10;++i)Poke(data,chunkRva-dataRva+std::uint64_t(i)*24+0x10,std::uint64_t{0}); // empty chunk
+     barren.data[base+textRva].assign(textSize,0); // blank .text as well
+     Reader r(base,[&](auto a,auto d,auto n){return barren.Read(a,d,n);});
+     Check(Wardogs::Anchors::FindGNamesFromObjects(r,base,sections,
+               Wardogs::Anchors::GObjectsCandidate{objectsRva,0,0,24},log)==0,
+           "bootstrap guessed a pool with no live objects");}
+
+    std::cout<<"PASS: PE parse, AOB scan with decoy rejection, GObjects structural scan, live-instance value scans, menu, blank-module bootstrap and barren-object paths\n";
 }
 }

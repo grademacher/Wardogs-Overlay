@@ -74,6 +74,10 @@ struct AnchorReport {
     // Core anchors (object table + name pool) are usable even at the main
     // menu; GWorld/GEngine need a loaded level and are reported separately.
     bool Ok() const { return header&&walk&&names; }
+    // Name-independent acceptance bar: the comparison name pool is
+    // unreachable via DMA on current builds, so a structurally valid object
+    // table is sufficient for the (name-independent) overlay.
+    bool StructuralOk() const { return header&&walk; }
 };
 
 struct MemberInfo {
@@ -158,16 +162,21 @@ public:
                         if(!reader_.Name(id).empty()) ++c.score;
                     }
                 }
-                if(c.score>best.score) best=c;
+                if(c.score>best.score||(c.score==best.score&&c.valid>best.valid)) best=c;
             }
         }
         report.sampledEntries=best.sampled;
         report.validObjects=best.valid;
         report.resolvedNames=best.score;
-        if(best.score<=0) return report;
+        // Structural validity alone is enough to walk the array; name
+        // resolution stays a separate, honestly-reported check. This lets the
+        // object walk bootstrap name-pool discovery when GNames is unresolved.
+        if(best.valid<=0) return report;
         array_=best.a;item_=best.i;objectsRva_=objectsRva;
         report.header=report.walk=true;
-        report.names=best.score>0;
+        // A working pool names nearly every live object; a wrong anchor or
+        // layout only produces occasional lucky printable decodes.
+        report.names=best.valid>0&&best.score*2>=best.valid;
         report.arrayLayout=int(best.a-Refl::ArrayLayouts.data());
         report.itemLayout=int(best.i-Refl::ItemLayouts.data());
         report.numElements=best.count;report.numChunks=best.chunks;

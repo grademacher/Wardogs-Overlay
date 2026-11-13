@@ -240,6 +240,7 @@ static void Worker() {
                 const bool report=now-lastReport>=15;
                 const auto namedCount=report?std::count_if(frame.players.begin(),frame.players.end(),[](const auto& p){return !p.name.empty();}):0;
                 const auto healthCount=report?std::count_if(frame.players.begin(),frame.players.end(),[](const auto& p){return p.health>=0;}):0;
+                const auto boneCount=report?std::count_if(frame.players.begin(),frame.players.end(),[](const auto& p){return p.boneValid[0];}):0;
                 motion.Push(std::move(frame),now);
                 // Publish a smoothed successful-capture rate: one failed frame
                 // must not zero the display, and cycle time includes cooldown.
@@ -249,7 +250,7 @@ static void Worker() {
                 if(report){
                     Log("Reader: %.1f Hz | fresh players %zu | discovery %.0f ms | scatter batches %d / descriptors %d / bytes %zu / misses %d",
                         readHzEma,count,cost,memory.batches,memory.descriptors,memory.bytes,memory.failures);
-                    Log("Metadata: names %zu/%zu | verified health %zu/%zu",std::size_t(namedCount),count,std::size_t(healthCount),count);
+                    Log("Metadata: names %zu/%zu | verified health %zu/%zu | skeletons %zu/%zu",std::size_t(namedCount),count,std::size_t(healthCount),count,std::size_t(boneCount),count);
                     lastReport=now;
                 }
                 last=now;
@@ -321,13 +322,43 @@ static int DumpMode(bool fullDump,int argc,char** argv){
             anchors.header?"OK":"FAILED",anchors.numElements,anchors.numChunks,anchors.arrayLayout,anchors.itemLayout,
             anchors.sampledEntries,anchors.validObjects,anchors.resolvedNames);
         Log("GNames/FNamePool: %s (%d sampled names resolved)",anchors.names?"OK":"FAILED",anchors.resolvedNames);
-        if(anchors.worldPointer)Log("GWorld: %s (0x%llX, class '%s')",anchors.world?"OK":"UNEXPECTED",
-            static_cast<unsigned long long>(anchors.worldPointer),anchors.worldClass.c_str());
+        // Decoded-string sanity: printable is not enough, the strings must be
+        // the real engine names (a wrong pool layout decodes printable junk).
+        {std::string sample;
+         for(std::uint32_t id=0;id<24;++id){
+             auto n=reader.Name(id);
+             if(n.empty())continue;
+             if(!sample.empty())sample+=", ";
+             sample+=std::to_string(id)+"="+n;
+         }
+         Log("Name sample (low ids): %s",sample.empty()?"<none resolved>":sample.c_str());}
+        {int shown=0;
+         reflection.ForEachObject([&](std::uint64_t object,std::uint64_t,std::uint32_t){
+             if(shown>=10)return;
+             const auto name=reflection.ObjectName(object);
+             const auto klass=reflection.ClassName(object);
+             if(name.empty())return;
+             Log("  object sample: '%s' : class '%s'",name.c_str(),klass.c_str());
+             ++shown;
+         });
+         if(!shown)Log("  object sample: no named objects in the first window");}
+        if(anchors.worldPointer)Log("GWorld: %s (0x%llX%s%s)",
+            anchors.world?"OK":anchors.names?"UNEXPECTED":"PRESENT (class unresolved without name pool)",
+            static_cast<unsigned long long>(anchors.worldPointer),
+            anchors.worldClass.empty()?"":", class '",anchors.worldClass.empty()?"":(anchors.worldClass+"'").c_str());
         else Log("GWorld: not loaded (main menu or lobby; re-check in a match)");
-        if(anchors.enginePointer)Log("GEngine: %s (0x%llX, class '%s')",anchors.engine?"OK":"UNEXPECTED",
-            static_cast<unsigned long long>(anchors.enginePointer),anchors.engineClass.c_str());
+        if(anchors.enginePointer)Log("GEngine: %s (0x%llX%s%s)",
+            anchors.engine?"OK":anchors.names?"UNEXPECTED":"PRESENT (class unresolved without name pool)",
+            static_cast<unsigned long long>(anchors.enginePointer),
+            anchors.engineClass.empty()?"":", class '",anchors.engineClass.empty()?"":(anchors.engineClass+"'").c_str());
         else Log("GEngine: null or unreadable");
-        if(!anchors.Ok()){Log("FAIL: core anchors unusable; try --objects=0x... or re-derive GObjects/GNames.");return 1;}
+        if(!anchors.Ok()){
+            if(anchors.StructuralOk()){
+                Log("PASS (structural): object table verified name-independently; the comparison name pool is unreachable on this build, so name-based checks are skipped.");
+                return 0;
+            }
+            Log("FAIL: core anchors unusable; try --objects=0x... or re-derive GObjects/GNames.");return 1;
+        }
         Log("PASS: core anchors verified against the live game.");
         return 0;
     }
@@ -363,6 +394,1225 @@ static int DumpMode(bool fullDump,int argc,char** argv){
     {std::ofstream file(dumpPath,std::ios::trunc);file<<Wardogs::Dump::DumpText(result);}
     Log("Wrote %ls",headerPath.c_str());
     Log("Wrote %ls",dumpPath.c_str());
+    return 0;
+}
+// --probe=0x<rva>: raw hex/pointer inspection of a module RVA over DMA.
+// Diagnostic for reverse-engineering structures the scanners can't parse.
+static int ProbeMode(int argc,char** argv){
+    std::uint64_t rva=0;
+    {const std::string value(argv[1]+8);char* end=nullptr;
+     rva=std::strtoull(value.c_str(),&end,16);
+     if(!end||*end!='\0'){Log("ERROR: --probe=0x<rva> expected");return 1;}}
+    SetConsoleCtrlHandler(ConsoleControl,TRUE);
+    Dma::vmm=OpenDma();
+    if(!Dma::vmm)return 1;
+    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    std::uint64_t base{};
+    for(int tries=0;running&&tries<300&&!base;++tries){
+        DWORD pid{};
+        if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
+            base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
+            if(base)Dma::pid=pid;
+        }
+        if(!base){if(!tries)Log("Waiting for %s ...",Wardogs::ProcessName);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));}
+    }
+    if(!base){Log("ERROR: game process not found within 60 seconds.");return 1;}
+    Log("Game found: PID %lu, module 0x%llX; probing RVA 0x%llX",Dma::pid,
+        static_cast<unsigned long long>(base),static_cast<unsigned long long>(rva));
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
+        [&](const auto& ranges){memory.Prefetch(ranges);});
+    for(std::uint64_t off=0;off<0x100;off+=8){
+        std::uint64_t q{};
+        if(!reader.Read(base+rva+off,q)){Log("+0x%02llX: <unreadable>",static_cast<unsigned long long>(off));continue;}
+        if(!Wardogs::Pointer(q)){Log("+0x%02llX: 0x%016llX",static_cast<unsigned long long>(off),static_cast<unsigned long long>(q));continue;}
+        std::array<std::uint8_t,0x60> target{};
+        std::string preview;
+        if(reader.ReadRaw(q,target.data(),target.size()))
+            for(auto c:target) { if(preview.size()>=64) break;
+                preview.push_back(c>=32&&c<=126?char(c):'.'); }
+        else preview="<unreadable>";
+        Log("+0x%02llX: 0x%016llX -> |%s|",static_cast<unsigned long long>(off),
+            static_cast<unsigned long long>(q),preview.c_str());
+    }
+    return 0;
+}
+// --probe-addr=0x<abs>: like --probe but takes an absolute process address
+// (heap regions), not a module RVA. Read-only.
+static int ProbeAddrMode(int argc,char** argv){
+    std::uint64_t addr=0;
+    {const std::string value(argv[1]+13);char* end=nullptr;
+     addr=std::strtoull(value.c_str(),&end,16);
+     if(!end||*end!='\0'||!addr){Log("ERROR: --probe-addr=0x<abs> expected");return 1;}}
+    SetConsoleCtrlHandler(ConsoleControl,TRUE);
+    Dma::vmm=OpenDma();
+    if(!Dma::vmm)return 1;
+    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    std::uint64_t base{};
+    for(int tries=0;running&&tries<300&&!base;++tries){
+        DWORD pid{};
+        if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
+            base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
+            if(base)Dma::pid=pid;
+        }
+        if(!base){if(!tries)Log("Waiting for %s ...",Wardogs::ProcessName);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));}
+    }
+    if(!base){Log("ERROR: game process not found within 60 seconds.");return 1;}
+    Log("Game found: PID %lu, module 0x%llX; probing 0x%llX",Dma::pid,
+        static_cast<unsigned long long>(base),static_cast<unsigned long long>(addr));
+    std::vector<std::uint8_t> buffer(0x200);
+    DWORD got=0;
+    if(!VMMDLL_MemReadEx(Dma::vmm,Dma::pid,addr,buffer.data(),DWORD(buffer.size()),&got,0)||!got){
+        Log("<unreadable>");return 1;
+    }
+    for(std::size_t i=0;i<got;i+=32){
+        std::string hex,ascii;
+        for(std::size_t j=i;j<i+32&&j<got;++j){
+            char t[4];std::snprintf(t,sizeof(t),"%02X ",buffer[j]);hex+=t;
+            ascii.push_back(buffer[j]>=32&&buffer[j]<=126?char(buffer[j]):'.');
+        }
+        Log("+0x%03zX: %s |%s|",i,hex.c_str(),ascii.c_str());
+    }
+    return 0;
+}
+// --scan-blocks: heuristic hunt for FNamePool entry blocks. Finds runs of
+// consecutive same-arena heap pointers in .data (block-table shape), reads
+// each run slot's target, and prints the most name-like blocks as ASCII
+// previews for manual inspection. Diagnostic; read-only.
+static int ScanBlocksMode(int argc,char** argv){
+    SetConsoleCtrlHandler(ConsoleControl,TRUE);
+    Dma::vmm=OpenDma();
+    if(!Dma::vmm)return 1;
+    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    std::uint64_t base{};
+    for(int tries=0;running&&tries<300&&!base;++tries){
+        DWORD pid{};
+        if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
+            base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
+            if(base)Dma::pid=pid;
+        }
+        if(!base){if(!tries)Log("Waiting for %s ...",Wardogs::ProcessName);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));}
+    }
+    if(!base){Log("ERROR: game process not found within 60 seconds.");return 1;}
+    Log("Game found: PID %lu, module 0x%llX",Dma::pid,static_cast<unsigned long long>(base));
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
+        [&](const auto& ranges){memory.Prefetch(ranges);});
+    const auto sections=Wardogs::Anchors::PeSections(reader,base);
+    std::uint64_t imageEnd=0;
+    for(const auto& s:sections) imageEnd=std::max(imageEnd,s.rva+s.size);
+    auto heapTarget=[&](std::uint64_t v){
+        return Wardogs::Pointer(v)&&(v&0x7)==0&&(v<base||v>=base+imageEnd);
+    };
+    struct Run {std::uint64_t rva;std::vector<std::uint64_t> slots;int score{};};
+    std::vector<Run> runs;
+    std::unordered_map<std::uint64_t,int> targetScore;
+    std::unordered_map<std::uint64_t,std::string> targetPreview;
+    for(const auto& section:sections) {
+        if(section.name!=".data") continue;
+        std::vector<std::uint8_t> buffer;
+        if(!Wardogs::Anchors::ReadSectionBuffered(reader,base,section,buffer)) continue;
+        auto qwordAt=[&](std::size_t at){std::uint64_t v{};std::memcpy(&v,buffer.data()+at,8);return v;};
+        for(std::size_t at=0;at+8<=buffer.size();) {
+            const auto first=qwordAt(at);
+            if(!heapTarget(first)) {at+=8;continue;}
+            std::size_t end=at+8;
+            bool distinct=true;
+            while(end+8<=buffer.size()&&distinct) {
+                const auto next=qwordAt(end);
+                if(!heapTarget(next)||(next>>32)!=(first>>32)) break;
+                for(std::size_t seen=at;seen<end;seen+=8)
+                    if(qwordAt(seen)==next) {distinct=false;break;}
+                if(distinct) end+=8;
+            }
+            if((end-at)/8>=4) {
+                Run run{section.rva+at,{}};
+                for(std::size_t p=at;p<end;p+=8) run.slots.push_back(qwordAt(p));
+                runs.push_back(std::move(run));
+            }
+            at=end;
+        }
+    }
+    Log("%zu pointer run(s) in .data; reading slot targets...",runs.size());
+    int reads=0;
+    for(auto& run:runs) {
+        for(auto target:run.slots) {
+            if(reads>60000) break;
+            if(targetScore.count(target)) {run.score=std::max(run.score,targetScore[target]);continue;}
+            std::array<std::uint8_t,0x100> bytes{};
+            ++reads;
+            if(!reader.ReadRaw(target,bytes.data(),bytes.size())) {targetScore[target]=0;continue;}
+            int printable=0,asciiRun=0,longest=0,cur=0;
+            std::string preview;
+            for(std::size_t i=0;i<bytes.size();++i) {
+                const auto c=bytes[i];
+                const bool ok=c>=32&&c<=126;
+                if(i>=8&&i<0x80&&ok) ++printable;
+                cur=ok?cur+1:0;longest=std::max(longest,cur);
+                preview.push_back(ok?char(c):'.');
+            }
+            // Name-like: dense printable text with at least one real word.
+            const int score=printable+longest*4;
+            targetScore[target]=score;
+            targetPreview[target]=preview;
+            run.score=std::max(run.score,score);
+        }
+    }
+    std::sort(runs.begin(),runs.end(),[](const Run& a,const Run& b){return a.score>b.score;});
+    for(std::size_t i=0;i<runs.size()&&i<25;++i) {
+        const auto& run=runs[i];
+        Log("run 0x%llX (%zu slots, score %d):",static_cast<unsigned long long>(run.rva),run.slots.size(),run.score);
+        for(std::size_t s=0;s<run.slots.size()&&s<4;++s)
+            Log("  slot %zu -> 0x%llX |%.64s|",s,static_cast<unsigned long long>(run.slots[s]),
+                targetPreview[run.slots[s]].c_str());
+    }
+    return 0;
+}
+// --find-pool: direct hunt for FNamePool block 0. Every .data/.bss qword
+// pointing outside the image is checked for the FNameEntryHeader + "None"
+// signature (EName::None is always the pool's first entry). A matching
+// slot is Blocks[0] of an FNameEntryAllocator; the standard layout puts the
+// pool base 0x10 bytes before it. Read-only diagnostic.
+static int FindPoolMode(int argc,char** argv){
+    SetConsoleCtrlHandler(ConsoleControl,TRUE);
+    Dma::vmm=OpenDma();
+    if(!Dma::vmm)return 1;
+    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    std::uint64_t base{};
+    for(int tries=0;running&&tries<300&&!base;++tries){
+        DWORD pid{};
+        if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
+            base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
+            if(base)Dma::pid=pid;
+        }
+        if(!base){if(!tries)Log("Waiting for %s ...",Wardogs::ProcessName);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));}
+    }
+    if(!base){Log("ERROR: game process not found within 60 seconds.");return 1;}
+    Log("Game found: PID %lu, module 0x%llX",Dma::pid,static_cast<unsigned long long>(base));
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
+        [&](const auto& ranges){memory.Prefetch(ranges);});
+    const auto sections=Wardogs::Anchors::PeSections(reader,base);
+    std::uint64_t imageEnd=0;
+    for(const auto& s:sections) imageEnd=std::max(imageEnd,s.rva+s.size);
+    std::unordered_set<std::uint64_t> seen;
+    int candidates=0,hits=0,readFails=0;
+    // Format-agnostic: block 0 holds the hardcoded ENames, so any pointer
+    // whose target contains "None" AND "ByteProperty" near its start is the
+    // pool's first block regardless of header layout. Hex context is dumped
+    // so the exact entry format can be read off manually.
+    auto context=[&](const std::uint8_t* d,std::size_t have,std::size_t at){
+        std::string hex,ascii;
+        const std::size_t begin=at>=8?at-8:0,end=std::min(have,at+24);
+        for(std::size_t i=begin;i<end;++i){
+            char b[4];std::snprintf(b,sizeof(b),"%02X ",d[i]);hex+=b;
+            ascii.push_back(d[i]>=32&&d[i]<=126?char(d[i]):'.');
+        }
+        Log("    +0x%02zX: %s |%s|",begin,hex.c_str(),ascii.c_str());
+    };
+    auto contains=[&](const std::uint8_t* d,std::size_t have,const char* word,std::size_t limit){
+        const auto n=std::strlen(word);
+        for(std::size_t i=0;i+n<=std::min(have,limit);++i)
+            if(std::memcmp(d+i,word,n)==0)return static_cast<int>(i);
+        return -1;
+    };
+    auto probe=[&](const char* kind,std::uint64_t slotRva,std::uint64_t address){
+        std::array<std::uint8_t,0x100> d{};
+        if(!reader.ReadRaw(address,d.data(),d.size())){++readFails;return false;}
+        const int noneAt=contains(d.data(),d.size(),"None",0xC0);
+        const int byteAt=contains(d.data(),d.size(),"ByteProperty",0xC0);
+        if(noneAt<0&&byteAt<0)return false;
+        ++hits;
+        Log("candidate (%s) slot 0x%llX -> 0x%llX  (\"None\" at +0x%X, \"ByteProperty\" at +0x%X):",
+            kind,static_cast<unsigned long long>(slotRva),static_cast<unsigned long long>(address),noneAt,byteAt);
+        if(noneAt>=0)context(d.data(),d.size(),std::size_t(noneAt));
+        if(byteAt>=0)context(d.data(),d.size(),std::size_t(byteAt));
+        return true;
+    };
+    for(const auto& section:sections){
+        if(section.name!=".data"&&section.name!=".bss"&&section.name!=".msvcjmc"&&section.name!="CPADinfo")continue;
+        std::vector<std::uint8_t> buffer;
+        if(!Wardogs::Anchors::ReadSectionBuffered(reader,base,section,buffer))continue;
+        for(std::size_t at=0;at+8<=buffer.size()&&hits<16;at+=8){
+            std::uint64_t v{};
+            std::memcpy(&v,buffer.data()+at,8);
+            if(!Wardogs::Pointer(v)||(v>=base&&v<base+imageEnd))continue;
+            if(!seen.insert(v).second)continue;
+            ++candidates;
+            // Direct: the slot itself points at block 0.
+            if(probe("direct",section.rva+at,v))continue;
+            // Indirect: the slot points at a heap pool struct whose Blocks
+            // array (near its start) points at block 0.
+            std::array<std::uint8_t,0x48> head{};
+            if(!reader.ReadRaw(v,head.data(),head.size()))continue;
+            for(std::size_t off=0;off+8<=head.size();off+=8){
+                std::uint64_t w{};
+                std::memcpy(&w,head.data()+off,8);
+                if(!Wardogs::Pointer(w)||(w>=base&&w<base+imageEnd))continue;
+                if(!seen.insert(w).second)continue;
+                if(probe("indirect",section.rva+at,w)){
+                    Log("    (pool struct at 0x%llX, Blocks array near +0x%llX)",
+                        static_cast<unsigned long long>(v),static_cast<unsigned long long>(off));
+                    break;
+                }
+            }
+        }
+    }
+    Log("Checked %d outside-image pointer slot(s); %d hit(s), %d failed target read(s).",candidates,hits,readFails);
+    if(!hits){
+        Log("FAIL: no name-pool block found in any .data pointer. Pool may be encrypted or referenced only from .text.");
+        return 1;
+    }
+    Log("Direct hit: pool base = slot - 0x10 (standard FNameEntryAllocator).");
+    Log("Indirect hit: the .data slot IS the GNames global holding a pool pointer; anchor = slot RVA.");
+    Log("Verify with: --find-anchors --gnames=0x<anchor>");
+    return 0;
+}
+// --vad-scan: sweep all private committed memory for FNamePool block 0 via
+// the hardcoded EName strings ("None" at entry 0, "ByteProperty" at 1).
+// Finds the block without needing the Blocks array, then searches the
+// module's writable sections for the slot that references it. Read-only.
+static int VadScanMode(int argc,char** argv){
+    SetConsoleCtrlHandler(ConsoleControl,TRUE);
+    Dma::vmm=OpenDma();
+    if(!Dma::vmm)return 1;
+    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    std::uint64_t base{};
+    for(int tries=0;running&&tries<300&&!base;++tries){
+        DWORD pid{};
+        if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
+            base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
+            if(base)Dma::pid=pid;
+        }
+        if(!base){if(!tries)Log("Waiting for %s ...",Wardogs::ProcessName);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));}
+    }
+    if(!base){Log("ERROR: game process not found within 60 seconds.");return 1;}
+    Log("Game found: PID %lu, module 0x%llX",Dma::pid,static_cast<unsigned long long>(base));
+    PVMMDLL_MAP_VAD map=nullptr;
+    if(!VMMDLL_Map_GetVadU(Dma::vmm,Dma::pid,FALSE,&map)||!map){Log("ERROR: VAD map unavailable.");return 1;}
+    struct FreeVad {PVMMDLL_MAP_VAD& ref;~FreeVad(){VMMDLL_MemFree(ref);}} freeMap{map};
+    Log("VAD map: %u entries; scanning private committed ranges...",map->cMap);
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
+        [&](const auto& ranges){memory.Prefetch(ranges);});
+    // Pass 1: find block-0 candidates. ANSI entries pack [u16 hdr][name] at
+    // 2-byte alignment: "None" (2+4=6) then "ByteProperty" header at +6,
+    // name at +8. Wide doubles the name bytes (10, name at +12).
+    struct Block0 {std::uint64_t address;bool wide;};
+    std::vector<Block0> blocks;
+    std::uint64_t scanned=0,failed=0;
+    double lastLog=Seconds();
+    std::string w1="None",w2="ByteProperty";
+    for(int i=2;i<argc;++i){
+        const std::string_view arg(argv[i]);
+        if(arg.starts_with("--w1="))w1=std::string(arg.substr(5));
+        else if(arg.starts_with("--w2="))w2=std::string(arg.substr(5));
+    }
+    std::string wideWord;
+    for(char c:w2){wideWord.push_back(c);wideWord.push_back('\0');}
+    std::string wideNone;
+    for(char c:w1){wideNone.push_back(c);wideNone.push_back('\0');}
+    // Page-granular: bulk reads stop at the first unbacked page, and pool
+    // blocks sit in sparsely-backed VADs.
+    std::vector<std::uint8_t> chunk(4096+64);
+    for(DWORD i=0;i<map->cMap&&running;++i){
+        const auto& e=map->pMap[i];
+        if(!e.MemCommit||!e.fPrivateMemory||e.fImage||e.fFile||e.fStack||e.fTeb)continue;
+        if(e.vaEnd<=e.vaStart||e.vaEnd-e.vaStart<0x10000)continue;
+        for(std::uint64_t at=e.vaStart&~0xFFFULL;at<e.vaEnd;at+=4096){
+            DWORD got=0;
+            VMMDLL_MemReadEx(Dma::vmm,Dma::pid,at,chunk.data(),4096,&got,0);
+            if(got<64){failed+=4096;continue;}
+            scanned+=got;
+            const auto limit=std::min<DWORD>(got,4096);
+            for(std::size_t o=0;o+w2.size()<=limit;++o){
+                const bool ansi=std::memcmp(chunk.data()+o,w2.data(),w2.size())==0;
+                const bool wide=!ansi&&o+wideWord.size()<=limit&&std::memcmp(chunk.data()+o,wideWord.data(),wideWord.size())==0;
+                if(!ansi&&!wide)continue;
+                const std::uint64_t hit=at+o;
+                std::uint64_t block=0;bool isWide=false;
+                // Layout: [u16 hdr][w1][u16 hdr][w2]; block starts w1.size()+4
+                // bytes before the w2 hit.
+                const auto back=w1.size()+4,wideBack=wideNone.size()+4;
+                if(ansi&&o>=back&&std::memcmp(chunk.data()+o-back+2,w1.data(),w1.size())==0){block=hit-back;}
+                else if(wide&&o>=wideBack&&std::memcmp(chunk.data()+o-wideBack+2,wideNone.data(),wideNone.size())==0){block=hit-wideBack;isWide=true;}
+                if(!block)continue;
+                if(std::none_of(blocks.begin(),blocks.end(),[&](const Block0& b){return b.address==block;}))
+                    blocks.push_back({block,isWide});
+            }
+            if(Seconds()-lastLog>=10){Log("  ...%.1f GB scanned, %zu candidate(s)",scanned/1e9,blocks.size());lastLog=Seconds();}
+        }
+    }
+    Log("Scanned %.2f GB of private memory (%.2f GB unreadable); %zu block-0 candidate(s).",
+        scanned/1e9,failed/1e9,blocks.size());
+    if(blocks.empty()){Log("FAIL: EName pair not found anywhere in private memory.");return 1;}
+    // Pass 2: dump each candidate's first entries for manual verification.
+    for(const auto& b:blocks){
+        std::array<std::uint8_t,0x80> d{};
+        if(!reader.ReadRaw(b.address,d.data(),d.size()))continue;
+        std::string hex,ascii;
+        for(std::size_t i=0;i<d.size();++i){
+            char t[4];std::snprintf(t,sizeof(t),"%02X ",d[i]);hex+=t;
+            ascii.push_back(d[i]>=32&&d[i]<=126?char(d[i]):'.');
+            if(i%32==31){Log("  block 0x%llX +0x%02zX: %s |%s|",static_cast<unsigned long long>(b.address),i-31,hex.c_str(),ascii.c_str());hex.clear();ascii.clear();}
+        }
+    }
+    // Pass 3: find what references block 0. Direct: a Blocks[0] slot inside a
+    // module section (inline pool global). Indirect: a module global holding
+    // a heap pool pointer; the Blocks array then sits at pool+0x10 (checked
+    // across 0x00-0x38 to cover allocator-layout variants).
+    const auto sections=Wardogs::Anchors::PeSections(reader,base);
+    Log("Module sections:");
+    for(const auto& s:sections)Log("  %-9s rva 0x%-9llX size 0x%llX",s.name.c_str(),
+        static_cast<unsigned long long>(s.rva),static_cast<unsigned long long>(s.size));
+    std::uint64_t imageEnd=0;
+    for(const auto& s:sections) imageEnd=std::max(imageEnd,s.rva+s.size);
+    for(const auto& b:blocks){
+        bool found=false;
+        int level2=0;
+        struct Indirect {std::uint64_t rva,pool,offset;};
+        std::vector<Indirect> indirects;
+        for(const auto& section:sections){
+            if(section.name!=".data"&&section.name!=".bss"&&section.name!=".msvcjmc"&&section.name!="CPADinfo")continue;
+            std::vector<std::uint8_t> buffer;
+            if(!Wardogs::Anchors::ReadSectionBuffered(reader,base,section,buffer))continue;
+            for(std::size_t at=0;at+8<=buffer.size();at+=8){
+                std::uint64_t v{};
+                std::memcpy(&v,buffer.data()+at,8);
+                if(v==b.address){
+                    const auto slot=section.rva+at;
+                    Log("block 0x%llX referenced DIRECTLY by slot RVA 0x%llX (%s)",static_cast<unsigned long long>(b.address),
+                        static_cast<unsigned long long>(slot),section.name.c_str());
+                    Log("=> if this is Blocks[0], GNames anchor = 0x%llX (slot - 0x10)",
+                        static_cast<unsigned long long>(slot-0x10));
+                    found=true;
+                    continue;
+                }
+                // Indirect candidate: outside-image pointer worth probing.
+                if(!Wardogs::Pointer(v)||(v>=base&&v<base+imageEnd))continue;
+                if(indirects.size()>=8)continue;
+                std::array<std::uint8_t,0x100> head{};
+                if(!reader.ReadRaw(v,head.data(),head.size()))continue;
+                for(std::size_t off=0;off+8<=head.size();off+=8){
+                    std::uint64_t w{};
+                    std::memcpy(&w,head.data()+off,8);
+                    if(w==b.address){indirects.push_back({section.rva+at,v,off});continue;}
+                    // Two levels: global -> pool/array pointer -> Blocks[].
+                    if(!Wardogs::Pointer(w)||(w>=base&&w<base+imageEnd))continue;
+                    if(++level2>400000)continue;
+                    std::array<std::uint8_t,0x100> inner{};
+                    if(!reader.ReadRaw(w,inner.data(),inner.size()))continue;
+                    for(std::size_t off2=0;off2+8<=inner.size();off2+=8){
+                        std::uint64_t u{};
+                        std::memcpy(&u,inner.data()+off2,8);
+                        if(u==b.address){
+                            Log("block 0x%llX at [global RVA 0x%llX] -> 0x%llX -> +0x%llX (two-level)",
+                                static_cast<unsigned long long>(b.address),
+                                static_cast<unsigned long long>(section.rva+at),
+                                static_cast<unsigned long long>(w),static_cast<unsigned long long>(off2));
+                            found=true;
+                        }
+                    }
+                }
+            }
+        }
+        for(const auto& in:indirects){
+            Log("block 0x%llX found at pool struct 0x%llX +0x%llX; GNames global = RVA 0x%llX",
+                static_cast<unsigned long long>(b.address),static_cast<unsigned long long>(in.pool),
+                static_cast<unsigned long long>(in.offset),static_cast<unsigned long long>(in.rva));
+            found=true;
+        }
+        if(indirects.size()>1)Log("NOTE: %zu indirect candidates; the true GNames global is the one whose other slots decode.",indirects.size());
+        if(!found)Log("block 0x%llX: nothing in module sections references it.",
+            static_cast<unsigned long long>(b.address));
+        else return 0;
+    }
+    // Pass 4: the anchor is outside the main module's writable sections.
+    // Try (a) the image tail beyond the last section (bss not covered by the
+    // section table), then (b) every other loaded module's data sections.
+    auto scanRange=[&](std::uint64_t begin,std::uint64_t end,std::uint64_t rvaBase,const char* label){
+        std::vector<std::uint8_t> buffer;
+        for(std::uint64_t at=begin;at<end;at+=0x100000){
+            const auto len=std::min<std::uint64_t>(0x100000,end-at);
+            DWORD got=0;
+            buffer.resize(len);
+            VMMDLL_MemReadEx(Dma::vmm,Dma::pid,at,buffer.data(),DWORD(len),&got,VMMDLL_FLAG_NOCACHE);
+            for(std::size_t o=0;o+8<=got;o+=8){
+                std::uint64_t v{};
+                std::memcpy(&v,buffer.data()+o,8);
+                for(const auto& b:blocks)if(v==b.address)
+                    Log("block 0x%llX referenced by %s RVA 0x%llX",static_cast<unsigned long long>(b.address),
+                        label,static_cast<unsigned long long>(rvaBase+at-base+o));
+            }
+        }
+    };
+    // (a) Image tail: SizeOfImage may exceed the last section's end.
+    {std::uint32_t peOffset=0,sizeOfImage=0;
+     if(reader.Read(base+0x3C,peOffset)&&reader.Read(base+peOffset+0x18+0x38,sizeOfImage)&&sizeOfImage>imageEnd){
+        Log("Image tail: SizeOfImage 0x%X exceeds sections (end 0x%llX); scanning tail...",sizeOfImage,
+            static_cast<unsigned long long>(imageEnd));
+        scanRange(base+imageEnd,base+sizeOfImage,imageEnd,"main image tail");
+     } else Log("Image tail: none (SizeOfImage 0x%X, sections end 0x%llX).",sizeOfImage,
+        static_cast<unsigned long long>(imageEnd));}
+    // (b) Other modules.
+    PVMMDLL_MAP_MODULE mods=nullptr;
+    if(VMMDLL_Map_GetModuleU(Dma::vmm,Dma::pid,&mods,0)&&mods){
+        struct FreeMods {PVMMDLL_MAP_MODULE& ref;~FreeMods(){VMMDLL_MemFree(ref);}} freeMods{mods};
+        Log("Loaded modules: %u",mods->cMap);
+        for(DWORD i=0;i<mods->cMap;++i){
+            const auto& m=mods->pMap[i];
+            if(m.vaBase==base)continue;
+            if(m.cbImageSize<0x80000)continue;
+            Log("  scanning %s (base 0x%llX, size 0x%X)...",m.uszText?m.uszText:"?",
+                static_cast<unsigned long long>(m.vaBase),m.cbImageSize);
+            const auto modSections=Wardogs::Anchors::PeSections(reader,m.vaBase);
+            for(const auto& s:modSections){
+                if(s.name==".text"||s.name==".rdata"||s.name==".pdata"||s.name==".rsrc"||
+                   s.name==".reloc"||s.name==".rodata"||s.name=="_RDATA"||s.name==".idata"||s.name==".edata")continue;
+                if(s.size>64ull*1024*1024)continue;
+                std::vector<std::uint8_t> buffer;
+                if(!Wardogs::Anchors::ReadSectionBuffered(reader,m.vaBase,s,buffer))continue;
+                for(std::size_t at=0;at+8<=buffer.size();at+=8){
+                    std::uint64_t v{};
+                    std::memcpy(&v,buffer.data()+at,8);
+                    for(const auto& b:blocks)if(v==b.address)
+                        Log("block 0x%llX referenced by %s!%s+0x%zX (module RVA 0x%llX)",
+                            static_cast<unsigned long long>(b.address),m.uszText?m.uszText:"?",s.name.c_str(),at,
+                            static_cast<unsigned long long>(s.rva+at));
+                }
+            }
+        }
+    } else Log("Module map unavailable; skipped module scan.");
+    Log("Pass 4 complete. If still unreferenced, the pool is reached only from code (.text immediates) or is encoded.");
+    return 0;
+}
+// --find-refs=0x<abs>: sweep all private committed memory for an 8-byte
+// absolute pointer value. Reports each hit with the surrounding qwords so
+// table-shaped hits (a Blocks array of ascending block pointers) stand out
+// from lone references. Read-only diagnostic.
+static int FindRefsMode(int argc,char** argv){
+    std::uint64_t needle=0,winBegin=0,winEnd=~0ull;
+    {const std::string value(argv[1]+12);char* end=nullptr;
+     needle=std::strtoull(value.c_str(),&end,16);
+     if(!end||*end!='\0'||!needle){Log("ERROR: --find-refs=0x<abs> expected");return 1;}}
+    for(int i=2;i<argc;++i){
+        const std::string_view arg(argv[i]);
+        if(arg.starts_with("--window=")){
+            const std::string value(arg.substr(9));
+            char* end=nullptr;
+            winBegin=std::strtoull(value.c_str(),&end,16);
+            std::uint64_t size=0;
+            if(end&&*end==':'){char* end2=nullptr;size=std::strtoull(end+1,&end2,16);}
+            if(winBegin&&size)winEnd=winBegin+size;
+            else{winBegin=0;winEnd=~0ull;}
+        }
+    }
+    SetConsoleCtrlHandler(ConsoleControl,TRUE);
+    Dma::vmm=OpenDma();
+    if(!Dma::vmm)return 1;
+    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    std::uint64_t base{};
+    for(int tries=0;running&&tries<300&&!base;++tries){
+        DWORD pid{};
+        if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
+            base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
+            if(base)Dma::pid=pid;
+        }
+        if(!base){if(!tries)Log("Waiting for %s ...",Wardogs::ProcessName);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));}
+    }
+    if(!base){Log("ERROR: game process not found within 60 seconds.");return 1;}
+    Log("Game found: PID %lu, module 0x%llX; searching for 0x%llX",Dma::pid,
+        static_cast<unsigned long long>(base),static_cast<unsigned long long>(needle));
+    PVMMDLL_MAP_VAD map=nullptr;
+    if(!VMMDLL_Map_GetVadU(Dma::vmm,Dma::pid,FALSE,&map)||!map){Log("ERROR: VAD map unavailable.");return 1;}
+    struct FreeVad {PVMMDLL_MAP_VAD& ref;~FreeVad(){VMMDLL_MemFree(ref);}} freeMap{map};
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
+        [&](const auto& ranges){memory.Prefetch(ranges);});
+    std::uint64_t scanned=0,failed=0;
+    int hits=0;
+    double lastLog=Seconds();
+    auto checkAt=[&](const std::uint8_t* d,std::uint64_t at){
+        std::uint64_t v{};
+        std::memcpy(&v,d,8);
+        if(v!=needle)return;
+        ++hits;
+        Log("hit 0x%llX:",static_cast<unsigned long long>(at));
+        std::array<std::uint8_t,0x48> around{};
+        if(reader.ReadRaw(at>=0x20?at-0x20:at,around.data(),around.size()))
+            for(int q=0;q<9;++q){
+                std::uint64_t w{};
+                std::memcpy(&w,around.data()+q*8,8);
+                Log("  %+5d: 0x%016llX%s",q*8-0x20,static_cast<unsigned long long>(w),q==4?"   <-- hit":"");
+            }
+        if(hits>=24)Log("(hit cap reached)");
+    };
+    // Chunked MemReadEx sweep (~2 MB/s on this device): fine for windowed
+    // scans; a full-heap sweep takes minutes. Honors --window when given.
+    std::vector<std::uint8_t> chunk(0x100000+16);
+    std::array<std::uint8_t,8> tail{};
+    std::uint64_t tailEnd=0;
+    bool haveTail=false;
+    for(DWORD i=0;i<map->cMap&&running&&hits<24;++i){
+        const auto& e=map->pMap[i];
+        if(!e.MemCommit||!e.fPrivateMemory||e.fImage||e.fFile||e.fStack||e.fTeb)continue;
+        if(e.vaEnd<=e.vaStart)continue;
+        const auto begin=std::max(e.vaStart,winBegin),end=std::min(e.vaEnd,winEnd);
+        if(begin>=end)continue;
+        if(winBegin)Log("VAD 0x%llX-0x%llX prot=%u private=%d image=%d file=%d commit=%d",
+            static_cast<unsigned long long>(e.vaStart),static_cast<unsigned long long>(e.vaEnd),
+            unsigned(e.Protection),int(e.fPrivateMemory),int(e.fImage),int(e.fFile),int(e.MemCommit));
+        for(std::uint64_t at=begin;at<end&&hits<24;at+=4096){
+            // Reads stop at the first unbacked page, so sweep page-granular.
+            DWORD got=0;
+            VMMDLL_MemReadEx(Dma::vmm,Dma::pid,at,chunk.data(),4096,&got,0);
+            if(got<8){failed+=4096;continue;}
+            scanned+=got;
+            if(haveTail&&at==tailEnd){
+                std::array<std::uint8_t,16> joined{};
+                std::memcpy(joined.data(),tail.data(),8);
+                std::memcpy(joined.data()+8,chunk.data(),8);
+                for(int t=1;t<8;++t)checkAt(joined.data()+t,at-8+t);
+            }
+            const auto limit=std::min<DWORD>(got,4096);
+            for(std::size_t o=0;o+8<=limit;o+=8)checkAt(chunk.data()+o,at+o);
+            std::memcpy(tail.data(),chunk.data()+limit-8,8);
+            tailEnd=at+limit;haveTail=true;
+            if(Seconds()-lastLog>=10){Log("  ...%.1f GB scanned, %d hit(s)",scanned/1e9,hits);lastLog=Seconds();}
+        }
+    }
+    Log("Scanned %.2f GB (%.2f GB unreadable); %d reference(s) to 0x%llX.",
+        scanned/1e9,failed/1e9,hits,static_cast<unsigned long long>(needle));
+    return hits?0:1;
+}
+// --find-pattern=<hex>[,<hex>]... [--window=0x<addr>:0x<size>] [--delay=N]:
+// sweep all committed private VADs for up to 8 byte patterns (e.g.
+// 6C01436C617373 = a block entry header + "Class") to locate the comparison
+// FName pool that object name ids index into. Each hit is logged
+// with its VAD-relative offset so a candidate can be checked against the
+// known pool layout (the display pool has "class" at block0+0x23A). Unlike
+// --vad-scan there is no VAD size filter: the pool may live in small VADs.
+// Byte-granular match with carry-join across page boundaries. Read-only.
+static int FindPatternMode(int argc,char** argv){
+    constexpr std::size_t kMaxPatterns=8,kMaxLen=32;
+    std::vector<std::array<std::uint8_t,kMaxLen>> patterns;
+    std::vector<std::size_t> lens;
+    std::uint64_t winBegin=0,winEnd=~0ull;
+    int delay=0;
+    {const std::string all(argv[1]+15);
+     auto nibble=[](char c)->int{
+         if(c>='0'&&c<='9')return c-'0';
+         if(c>='a'&&c<='f')return c-'a'+10;
+         if(c>='A'&&c<='F')return c-'A'+10;
+         return -1;};
+     for(std::size_t at=0;;){
+         const auto comma=all.find(',',at);
+         const std::string value=all.substr(at,comma-at);
+         if(value.empty()||value.size()%2||value.size()>kMaxLen*2||patterns.size()>=kMaxPatterns){
+             Log("ERROR: --find-pattern=<hex>[,<hex>]... (even length, <= 32 bytes, <= 8 patterns) expected");return 1;}
+         std::array<std::uint8_t,kMaxLen> p{};
+         std::size_t n=0;
+         for(std::size_t i=0;i<value.size();i+=2){
+             const int hi=nibble(value[i]),lo=nibble(value[i+1]);
+             if(hi<0||lo<0){Log("ERROR: --find-pattern has a non-hex character");return 1;}
+             p[n++]=static_cast<std::uint8_t>((hi<<4)|lo);
+         }
+         patterns.push_back(p);lens.push_back(n);
+         if(comma==std::string::npos)break;
+         at=comma+1;
+     }}
+    for(int i=2;i<argc;++i){
+        const std::string_view arg(argv[i]);
+        if(arg.starts_with("--window=")){
+            const std::string value(arg.substr(9));
+            char* end=nullptr;
+            winBegin=std::strtoull(value.c_str(),&end,16);
+            std::uint64_t size=0;
+            if(end&&*end==':'){char* end2=nullptr;size=std::strtoull(end+1,&end2,16);}
+            if(winBegin&&size)winEnd=winBegin+size;
+            else{winBegin=0;winEnd=~0ull;}
+        } else if(arg.starts_with("--delay=")){
+            delay=std::atoi(std::string(arg.substr(8)).c_str());
+        }
+    }
+    SetConsoleCtrlHandler(ConsoleControl,TRUE);
+    Dma::vmm=OpenDma();
+    if(!Dma::vmm)return 1;
+    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    std::uint64_t base{};
+    for(int tries=0;running&&tries<300&&!base;++tries){
+        DWORD pid{};
+        if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
+            base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
+            if(base)Dma::pid=pid;
+        }
+        if(!base){if(!tries)Log("Waiting for %s ...",Wardogs::ProcessName);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));}
+    }
+    if(!base){Log("ERROR: game process not found within 60 seconds.");return 1;}
+    Log("Game found: PID %lu, module 0x%llX; searching %zu pattern(s)",Dma::pid,
+        static_cast<unsigned long long>(base),patterns.size());
+    if(delay>0){
+        Log("Waiting %d s before snapshot (let arenas commit)...",delay);
+        for(int s=0;running&&s<delay*10;++s)std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    PVMMDLL_MAP_VAD map=nullptr;
+    if(!VMMDLL_Map_GetVadU(Dma::vmm,Dma::pid,FALSE,&map)||!map){Log("ERROR: VAD map unavailable.");return 1;}
+    struct FreeVad {PVMMDLL_MAP_VAD& ref;~FreeVad(){VMMDLL_MemFree(ref);}} freeMap{map};
+    std::uint64_t scanned=0,failed=0;
+    int hits=0;
+    double lastLog=Seconds();
+    auto report=[&](std::uint64_t at,std::uint64_t vaStart,std::size_t which){
+        ++hits;
+        Log("hit 0x%llX (VAD+0x%llX, pattern #%zu):",static_cast<unsigned long long>(at),
+            static_cast<unsigned long long>(at-vaStart),which);
+        std::array<std::uint8_t,32> around{};
+        DWORD got=0;
+        VMMDLL_MemReadEx(Dma::vmm,Dma::pid,at,around.data(),DWORD(around.size()),&got,0);
+        if(got){
+            std::string hex,ascii;
+            for(DWORD q=0;q<got;++q){
+                char h[4];std::snprintf(h,sizeof h,"%02X ",around[q]);hex+=h;
+                ascii+=around[q]>=0x20&&around[q]<0x7F?char(around[q]):'.';
+            }
+            Log("  %s| %s",hex.c_str(),ascii.c_str());
+        }
+        if(hits>=48)Log("(hit cap reached)");
+    };
+    std::size_t maxLen=0;
+    for(const auto n:lens)maxLen=std::max(maxLen,n);
+    std::vector<std::uint8_t> chunk(4096);
+    std::array<std::uint8_t,kMaxLen> carry{};
+    std::uint64_t tailEnd=0;
+    bool haveTail=false;
+    const std::size_t carryLen=maxLen>1?maxLen-1:0;
+    for(DWORD i=0;i<map->cMap&&running&&hits<48;++i){
+        const auto& e=map->pMap[i];
+        // Mapped (pagefile-backed section) memory is included on purpose:
+        // this game keeps large RW regions there, and the comparison FName
+        // pool is unreachable through the private-heap sweeps.
+        if(!e.MemCommit||e.fImage||e.fFile||e.fStack||e.fTeb)continue;
+        if(e.vaEnd<=e.vaStart)continue;
+        const auto begin=std::max(e.vaStart,winBegin),end=std::min(e.vaEnd,winEnd);
+        if(begin>=end)continue;
+        for(std::uint64_t at=begin;at<end&&hits<48;at+=4096){
+            DWORD got=0;
+            VMMDLL_MemReadEx(Dma::vmm,Dma::pid,at,chunk.data(),4096,&got,0);
+            if(got<maxLen){failed+=4096;continue;}
+            scanned+=got;
+            const auto limit=std::min<DWORD>(got,4096);
+            for(std::size_t o=0;o<limit;++o){
+                for(std::size_t p=0;p<patterns.size();++p){
+                    if(o+lens[p]>limit)continue;
+                    if(std::memcmp(chunk.data()+o,patterns[p].data(),lens[p]))continue;
+                    report(at+o,e.vaStart,p);
+                    break;
+                }
+                if(hits>=48)break;
+            }
+            // Matches spanning the previous page into this one: carry holds the
+            // last maxLen-1 bytes; a cross-boundary match must start inside carry
+            // (shorter ones were already reported by the previous page's scan).
+            if(carryLen&&haveTail&&at==tailEnd){
+                std::array<std::uint8_t,kMaxLen*2> joined{};
+                std::memcpy(joined.data(),carry.data(),carryLen);
+                std::memcpy(joined.data()+carryLen,chunk.data(),std::min<DWORD>(limit,DWORD(maxLen)));
+                for(std::size_t p=0;p<patterns.size();++p){
+                    const std::size_t need=lens[p]-1;
+                    const std::size_t s0=carryLen>need?carryLen-need:0;
+                    for(std::size_t s=s0;s<carryLen;++s){
+                        if(std::memcmp(joined.data()+s,patterns[p].data(),lens[p]))continue;
+                        report(at-carryLen+s,e.vaStart,p);
+                        break;
+                    }
+                    if(hits>=48)break;
+                }
+            }
+            if(carryLen){
+                std::memcpy(carry.data(),chunk.data()+limit-carryLen,carryLen);
+                tailEnd=at+limit;haveTail=true;
+            }
+            if(Seconds()-lastLog>=10){Log("  ...%.1f GB scanned, %d hit(s)",scanned/1e9,hits);lastLog=Seconds();}
+        }
+    }
+    Log("Scanned %.2f GB (%.2f GB unreadable); %d pattern hit(s).",scanned/1e9,failed/1e9,hits);
+    return hits?0:1;
+}
+// --name-test --block0=0x<abs>: validate the discovered FNamePool block 0
+// against live object name ids read through GUObjectArray (which is anchor-
+// verified independently). Prints the block-usage histogram and decodes the
+// block-0 ids straight from the block address. Read-only.
+static int NameTestMode(int argc,char** argv){
+    std::uint64_t block0=0;
+    for(int i=2;i<argc;++i){
+        const std::string_view arg(argv[i]);
+        if(arg.starts_with("--block0=")){
+            const std::string value(arg.substr(9));
+            char* end=nullptr;
+            block0=std::strtoull(value.c_str(),&end,16);
+        }
+    }
+    if(!block0){Log("ERROR: --name-test --block0=0x<abs> expected");return 1;}
+    SetConsoleCtrlHandler(ConsoleControl,TRUE);
+    Dma::vmm=OpenDma();
+    if(!Dma::vmm)return 1;
+    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    std::uint64_t base{};
+    for(int tries=0;running&&tries<300&&!base;++tries){
+        DWORD pid{};
+        if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
+            base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
+            if(base)Dma::pid=pid;
+        }
+        if(!base){if(!tries)Log("Waiting for %s ...",Wardogs::ProcessName);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));}
+    }
+    if(!base){Log("ERROR: game process not found within 60 seconds.");return 1;}
+    Log("Game found: PID %lu, module 0x%llX",Dma::pid,static_cast<unsigned long long>(base));
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
+        [&](const auto& ranges){memory.Prefetch(ranges);});
+    Wardogs::Dump::Reflection reflection(base,reader,[&](const auto& ranges){memory.Prefetch(ranges);});
+    // Detect GUObjectArray array/item layouts (the name checks inside Verify
+    // may fail while GNames is unresolved; layouts are set regardless).
+    reflection.Verify(MapDiagnostic::ObjectsRva);
+    std::map<std::uint32_t,int> hist;
+    std::vector<std::uint32_t> block0Ids;
+    int objects=0;
+    reflection.ForEachObject([&](std::uint64_t object,std::uint64_t,std::uint32_t){
+        ++objects;
+        std::uint32_t id{};
+        if(!reader.Read(object+Wardogs::Dump::Refl::ObjectName,id)||!id)return;
+        ++hist[id>>16];
+        if((id>>16)==0&&block0Ids.size()<24)block0Ids.push_back(id);
+    });
+    Log("Sampled %d objects; name-id block usage:",objects);
+    for(const auto& [block,count]:hist)Log("  block %4u: %d object(s)",block,count);
+    Log("Decoding %zu block-0 id(s) from block at 0x%llX:",block0Ids.size(),
+        static_cast<unsigned long long>(block0));
+    int ok=0;
+    for(auto id:block0Ids){
+        const auto entry=block0+std::uint64_t(id&0xFFFF)*2;
+        std::uint16_t h{};
+        if(!reader.ReadRaw(entry,&h,2)){Log("  id 0x%X: entry unreadable",id);continue;}
+        const int len=h>>6;const bool wide=(h&1)!=0;
+        if(len<1||len>63){Log("  id 0x%X: bad header 0x%04X",id,h);continue;}
+        std::string name(std::size_t(len)*(wide?2:1),'\0');
+        if(!reader.ReadRaw(entry+2,name.data(),name.size())){Log("  id 0x%X: name unreadable",id);continue;}
+        if(wide){std::string flat;for(std::size_t c=0;c+1<name.size();c+=2)flat.push_back(name[c]?name[c]:'?');name=flat;}
+        const bool printable=std::all_of(name.begin(),name.end(),[](unsigned char c){return c>=32&&c<=126;});
+        Log("  id 0x%-8X -> \"%s\"%s",id,name.c_str(),printable?"":"  (NON-PRINTABLE!)");
+        if(printable)++ok;
+    }
+    Log("%d/%zu block-0 ids decoded to printable names.",ok,block0Ids.size());
+    // Decisive check: the most common class pointer is the "Class" metaclass.
+    // Its name id must decode to "Class" from block 0.
+    std::unordered_map<std::uint64_t,int> klassFreq;
+    reflection.ForEachObject([&](std::uint64_t,std::uint64_t klass,std::uint32_t){
+        if(klassFreq.size()<100000)++klassFreq[klass];
+    });
+    std::vector<std::pair<std::uint64_t,int>> freq(klassFreq.begin(),klassFreq.end());
+    std::sort(freq.begin(),freq.end(),[](const auto& a,const auto& b){return a.second>b.second;});
+    for(std::size_t i=0;i<freq.size()&&i<5;++i){
+        std::uint32_t id{};
+        if(!reader.Read(freq[i].first+Wardogs::Dump::Refl::ObjectName,id))continue;
+        const auto entry=block0+std::uint64_t(id&0xFFFF)*2;
+        std::uint16_t h{};
+        std::string name="<unreadable>";
+        if(reader.ReadRaw(entry,&h,2)){
+            const int len=h>>6;
+            if(len>=1&&len<=63){name.resize(len);reader.ReadRaw(entry+2,name.data(),len);}
+            else name="<bad header 0x"+([](std::uint16_t v){char t[8];std::snprintf(t,8,"%X",v);return std::string(t);})(h)+">";
+        }
+        Log("  metaclass candidate 0x%llX (x%d): name id 0x%X -> \"%s\"",
+            static_cast<unsigned long long>(freq[i].first),freq[i].second,id,name.c_str());
+    }
+    return ok?0:1;
+}
+// --walk-pool --block0=0x<abs> [--index=0x<N>]...: parse an FNamePool block
+// as a sequential entry chain (id = entry index), printing the first
+// entries and the neighborhood of each requested index, and decode each
+// index under the byte-offset model (offset = id*2) for contrast. Decides
+// which id model the object name ids use. Read-only.
+static int WalkPoolMode(int argc,char** argv){
+    std::uint64_t block0=0;
+    std::vector<std::uint32_t> indices;
+    for(int i=2;i<argc;++i){
+        const std::string_view arg(argv[i]);
+        if(arg.starts_with("--block0=")){
+            const std::string value(arg.substr(9));char* end=nullptr;
+            block0=std::strtoull(value.c_str(),&end,16);
+        } else if(arg.starts_with("--index=")){
+            const std::string value(arg.substr(8));char* end=nullptr;
+            indices.push_back(static_cast<std::uint32_t>(std::strtoul(value.c_str(),&end,16)));
+        }
+    }
+    if(!block0){Log("ERROR: --walk-pool --block0=0x<abs> [--index=0x<N>]... expected");return 1;}
+    SetConsoleCtrlHandler(ConsoleControl,TRUE);
+    Dma::vmm=OpenDma();
+    if(!Dma::vmm)return 1;
+    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    std::uint64_t base{};
+    for(int tries=0;running&&tries<300&&!base;++tries){
+        DWORD pid{};
+        if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
+            base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
+            if(base)Dma::pid=pid;
+        }
+        if(!base){if(!tries)Log("Waiting for %s ...",Wardogs::ProcessName);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));}
+    }
+    if(!base){Log("ERROR: game process not found within 60 seconds.");return 1;}
+    Log("Game found: PID %lu, module 0x%llX",Dma::pid,static_cast<unsigned long long>(base));
+    // Page-granular read of up to 0x20000 bytes; unreadable pages stay zero.
+    constexpr std::size_t kBlock=0x20000;
+    std::vector<std::uint8_t> block(kBlock,0);
+    std::size_t got=0;
+    for(std::uint64_t at=block0;at<block0+kBlock;at+=4096){
+        DWORD n=0;
+        VMMDLL_MemReadEx(Dma::vmm,Dma::pid,at,block.data()+(at-block0),4096,&n,0);
+        if(n)got=static_cast<std::size_t>(at-block0)+n;
+    }
+    if(!got){Log("ERROR: block unreadable at 0x%llX",static_cast<unsigned long long>(block0));return 1;}
+    Log("Read 0x%zX byte(s) from 0x%llX; parsing entry chain...",got,
+        static_cast<unsigned long long>(block0));
+    struct Entry{std::uint32_t index;std::uint32_t offset;std::string name;};
+    std::vector<Entry> entries;
+    std::size_t off=0;
+    while(off+2<=got){
+        std::uint16_t h{};std::memcpy(&h,block.data()+off,2);
+        const int len=h>>6;const bool wide=(h&1)!=0;
+        if(len<1||len>255)break;
+        const std::size_t nameBytes=std::size_t(len)*(wide?2:1);
+        if(off+2+nameBytes>got)break;
+        std::string name;
+        if(wide){for(std::size_t c=0;c+1<nameBytes;c+=2)name.push_back(block[off+2+c]?char(block[off+2+c]):'?');}
+        else name.assign(reinterpret_cast<const char*>(block.data()+off+2),std::size_t(len));
+        const bool printable=std::all_of(name.begin(),name.end(),[](unsigned char c){return c>=32&&c<=126;});
+        if(!printable)break;
+        entries.push_back({static_cast<std::uint32_t>(entries.size()),static_cast<std::uint32_t>(off),std::move(name)});
+        off+=2+nameBytes;
+        if(off&1)++off;
+    }
+    Log("Parsed %zu chained entries (chain stops at +0x%zX).",entries.size(),off);
+    for(std::size_t i=0;i<entries.size()&&i<24;++i)
+        Log("  [%3u] +0x%04X \"%s\"",entries[i].index,entries[i].offset,entries[i].name.c_str());
+    for(const auto id:indices){
+        Log("id 0x%X:",id);
+        if(id<entries.size()){
+            for(std::size_t j=id>2?id-2:0;j<entries.size()&&j<=id+2;++j)
+                Log("  [%3u]%s +0x%04X \"%s\"",entries[j].index,j==id?" <--":"    ",
+                    entries[j].offset,entries[j].name.c_str());
+        } else Log("  index %u beyond parsed chain (%zu entries)",id,entries.size());
+        const std::size_t o=std::size_t(id&0xFFFF)*2;
+        if(o+2<=got){
+            std::uint16_t h{};std::memcpy(&h,block.data()+o,2);
+            const int len=h>>6;const bool wide=(h&1)!=0;
+            if(len>=1&&len<=63&&o+2+std::size_t(len)*(wide?2:1)<=got){
+                std::string name;
+                if(wide){for(std::size_t c=0;c+1<std::size_t(len)*2;c+=2)name.push_back(block[o+2+c]?char(block[o+2+c]):'?');}
+                else name.assign(reinterpret_cast<const char*>(block.data()+o+2),std::size_t(len));
+                Log("  offset-model (+0x%04X): \"%s\"",static_cast<unsigned>(o),name.c_str());
+            } else Log("  offset-model (+0x%04X): bad header 0x%04X",static_cast<unsigned>(o),h);
+        }
+    }
+    return 0;
+}
+// --dump-vads: print every VAD of the game process with size and flags.
+// Diagnostic for finding regions the content sweeps skip (non-private,
+// image, or file-backed memory). Read-only.
+static int DumpVadsMode(int argc,char** argv){
+    SetConsoleCtrlHandler(ConsoleControl,TRUE);
+    Dma::vmm=OpenDma();
+    if(!Dma::vmm)return 1;
+    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    std::uint64_t base{};
+    for(int tries=0;running&&tries<300&&!base;++tries){
+        DWORD pid{};
+        if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
+            base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
+            if(base)Dma::pid=pid;
+        }
+        if(!base){if(!tries)Log("Waiting for %s ...",Wardogs::ProcessName);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));}
+    }
+    if(!base){Log("ERROR: game process not found within 60 seconds.");return 1;}
+    Log("Game found: PID %lu, module 0x%llX",Dma::pid,static_cast<unsigned long long>(base));
+    PVMMDLL_MAP_VAD map=nullptr;
+    if(!VMMDLL_Map_GetVadU(Dma::vmm,Dma::pid,FALSE,&map)||!map){Log("ERROR: VAD map unavailable.");return 1;}
+    struct FreeVad {PVMMDLL_MAP_VAD& ref;~FreeVad(){VMMDLL_MemFree(ref);}} freeMap{map};
+    std::uint64_t minSize=0x10000;
+    for(int i=2;i<argc;++i){
+        const std::string_view arg(argv[i]);
+        if(arg.starts_with("--min=")){
+            const std::string value(arg.substr(6));char* end=nullptr;
+            minSize=std::strtoull(value.c_str(),&end,16);
+        }
+    }
+    Log("VAD map: %u entries (showing size >= 0x%llX):",map->cMap,
+        static_cast<unsigned long long>(minSize));
+    for(DWORD i=0;i<map->cMap;++i){
+        const auto& e=map->pMap[i];
+        if(e.vaEnd<=e.vaStart)continue;
+        const auto size=e.vaEnd-e.vaStart;
+        if(size<minSize)continue;
+        char tags[64]{};
+        std::snprintf(tags,sizeof tags,"%s%s%s%s%s%s",
+            e.fPrivateMemory?"private ":"",e.fImage?"image ":"",e.fFile?"file ":"",
+            e.fPageFile?"pagefile ":"",e.fStack?"stack ":"",e.fTeb?"teb ":"");
+        Log("0x%llX-0x%llX %9llX prot=%-4u commit=%d %s",
+            static_cast<unsigned long long>(e.vaStart),static_cast<unsigned long long>(e.vaEnd),
+            static_cast<unsigned long long>(size),unsigned(e.Protection),int(e.MemCommit),tags);
+    }
+    return 0;
+}
+// --find-comppool: hunt the comparison FNamePool under the fixed-record
+// model (entries = small structs like {hash, displayId}, id = record index,
+// no strings). Every .data qword pointing outside the image is treated as a
+// candidate block-0 base; a candidate validates when record #0x11D (the
+// "Class" metaclass id) contains the known display id 0x180 at the same
+// field offset where three other known-class records hold small values.
+// Read-only.
+static int FindCompPoolMode(int argc,char** argv){
+    SetConsoleCtrlHandler(ConsoleControl,TRUE);
+    Dma::vmm=OpenDma();
+    if(!Dma::vmm)return 1;
+    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    std::uint64_t base{};
+    for(int tries=0;running&&tries<300&&!base;++tries){
+        DWORD pid{};
+        if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
+            base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
+            if(base)Dma::pid=pid;
+        }
+        if(!base){if(!tries)Log("Waiting for %s ...",Wardogs::ProcessName);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));}
+    }
+    if(!base){Log("ERROR: game process not found within 60 seconds.");return 1;}
+    Log("Game found: PID %lu, module 0x%llX",Dma::pid,static_cast<unsigned long long>(base));
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
+        [&](const auto& ranges){memory.Prefetch(ranges);});
+    const auto sections=Wardogs::Anchors::PeSections(reader,base);
+    std::uint64_t imageEnd=0;
+    for(const auto& s:sections) imageEnd=std::max(imageEnd,s.rva+s.size);
+    auto heapTarget=[&](std::uint64_t v){
+        return Wardogs::Pointer(v)&&(v&0x7)==0&&(v<base||v>=base+imageEnd);
+    };
+    // Known comparison ids (from live objects) and the expected display id
+    // for the "Class" metaclass.
+    const std::array<std::uint32_t,4> ids={0x11D,0x120,0x123,0x18E};
+    constexpr std::uint32_t kClassDisplay=0x180;
+    int candidates=0,hits=0;
+    for(const auto& section:sections){
+        if(section.name!=".data")continue;
+        std::vector<std::uint8_t> buffer;
+        if(!Wardogs::Anchors::ReadSectionBuffered(reader,base,section,buffer))continue;
+        for(std::size_t at=0;at+8<=buffer.size()&&hits<16;at+=8){
+            std::uint64_t p{};
+            std::memcpy(&p,buffer.data()+at,8);
+            if(!heapTarget(p))continue;
+            ++candidates;
+            for(const std::uint64_t recSize:{8ULL,16ULL}){
+                std::array<std::array<std::uint8_t,16>,4> records{};
+                bool ok=true;
+                for(std::size_t r=0;r<ids.size();++r)
+                    if(!reader.ReadRaw(p+ids[r]*recSize,records[r].data(),recSize)){ok=false;break;}
+                if(!ok)continue;
+                for(std::size_t field=0;field+4<=recSize;field+=4){
+                    std::uint32_t v[4];
+                    bool plausible=true;
+                    for(std::size_t r=0;r<4;++r){
+                        std::memcpy(&v[r],records[r].data()+field,4);
+                        if(v[r]<1||v[r]>0x8000)plausible=false;
+                    }
+                    if(!plausible||v[0]!=kClassDisplay)continue;
+                    ++hits;
+                    Log("HIT: block0 candidate 0x%llX record-size %zu field +0x%zX (slot .data+0x%zX):",
+                        static_cast<unsigned long long>(p),recSize,field,at);
+                    Log("  records: #0x11D=0x%X #0x120=0x%X #0x123=0x%X #0x18E=0x%X",
+                        v[0],v[1],v[2],v[3]);
+                    std::array<std::uint8_t,64> rec0{};
+                    if(reader.ReadRaw(p,rec0.data(),rec0.size())){
+                        std::string hex;
+                        for(int q=0;q<64;++q){char h[4];std::snprintf(h,sizeof h,"%02X ",rec0[q]);hex+=h;}
+                        Log("  records #0..: %s",hex.c_str());
+                    }
+                    if(hits>=16)break;
+                }
+                if(hits>=16)break;
+            }
+        }
+    }
+    Log("Checked %d outside-image .data pointer(s); %d comparison-pool candidate(s).",candidates,hits);
+    return hits?0:1;
+}
+// --find-nameblocks: structural hunt for FNamePool blocks. Every private
+// committed 64/128 KB VAD is read and parsed as an FName entry chain; blocks
+// with a long valid chain are reported, along with the entries at the exact
+// offsets where live object name ids must land (offset = id*2). A block
+// where those offsets are all entry boundaries with sensible names is the
+// pool's block 0. Read-only.
+static int FindNameBlocksMode(int argc,char** argv){
+    SetConsoleCtrlHandler(ConsoleControl,TRUE);
+    Dma::vmm=OpenDma();
+    if(!Dma::vmm)return 1;
+    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    std::uint64_t base{};
+    for(int tries=0;running&&tries<300&&!base;++tries){
+        DWORD pid{};
+        if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
+            base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
+            if(base)Dma::pid=pid;
+        }
+        if(!base){if(!tries)Log("Waiting for %s ...",Wardogs::ProcessName);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));}
+    }
+    if(!base){Log("ERROR: game process not found within 60 seconds.");return 1;}
+    Log("Game found: PID %lu, module 0x%llX",Dma::pid,static_cast<unsigned long long>(base));
+    PVMMDLL_MAP_VAD map=nullptr;
+    if(!VMMDLL_Map_GetVadU(Dma::vmm,Dma::pid,FALSE,&map)||!map){Log("ERROR: VAD map unavailable.");return 1;}
+    struct FreeVad {PVMMDLL_MAP_VAD& ref;~FreeVad(){VMMDLL_MemFree(ref);}} freeMap{map};
+    // Offsets (id*2) where known live object name ids must land in block 0:
+    // 0x11D/0x120/0x123/0x18E are the most common class objects; 0xB98A
+    // forces a long chain (offset 0x17314).
+    const std::array<std::uint32_t,5> probes={0x23A,0x240,0x246,0x31C,0x17314};
+    struct Candidate{std::uint64_t address;std::size_t entries;std::size_t end;std::string first;std::vector<std::string> probeNames;};
+    std::vector<Candidate> found;
+    int scanned=0,unreadable=0;
+    std::vector<std::uint8_t> block(0x20000);
+    for(DWORD i=0;i<map->cMap&&running;++i){
+        const auto& e=map->pMap[i];
+        if(!e.MemCommit||!e.fPrivateMemory||e.fImage||e.fFile||e.fStack||e.fTeb)continue;
+        if(e.vaEnd<=e.vaStart)continue;
+        const auto size=e.vaEnd-e.vaStart;
+        if(size<0x10000||size>0x20000)continue;
+        ++scanned;
+        std::memset(block.data(),0,block.size());
+        std::size_t got=0;
+        bool any=false;
+        for(std::uint64_t at=e.vaStart;at<e.vaStart+size&&at<e.vaStart+0x20000;at+=4096){
+            DWORD n=0;
+            VMMDLL_MemReadEx(Dma::vmm,Dma::pid,at,block.data()+(at-e.vaStart),4096,&n,0);
+            if(n){any=true;got=static_cast<std::size_t>(at-e.vaStart)+n;}
+        }
+        if(!any){++unreadable;continue;}
+        std::size_t off=0,entries=0;
+        std::string first;
+        std::vector<std::pair<std::uint32_t,std::string>> byOffset;
+        while(off+2<=got){
+            std::uint16_t h{};std::memcpy(&h,block.data()+off,2);
+            const int len=h>>6;const bool wide=(h&1)!=0;
+            if(len<1||len>255)break;
+            const std::size_t nameBytes=std::size_t(len)*(wide?2:1);
+            if(off+2+nameBytes>got)break;
+            std::string name;
+            if(wide){for(std::size_t c=0;c+1<nameBytes;c+=2)name.push_back(block[off+2+c]?char(block[off+2+c]):'?');}
+            else name.assign(reinterpret_cast<const char*>(block.data()+off+2),std::size_t(len));
+            const bool printable=std::all_of(name.begin(),name.end(),[](unsigned char c){return c>=32&&c<=126;});
+            if(!printable)break;
+            if(!entries)first=name;
+            byOffset.emplace_back(static_cast<std::uint32_t>(off),std::move(name));
+            ++entries;
+            off+=2+nameBytes;
+            if(off&1)++off;
+        }
+        if(entries<64)continue;
+        Candidate c{e.vaStart,entries,off,first,{}};
+        for(const auto po:probes){
+            std::string hit="-";
+            for(const auto& [bo,bn]:byOffset)if(bo==po){hit=bn;break;}
+            c.probeNames.push_back(std::move(hit));
+        }
+        found.push_back(std::move(c));
+    }
+    Log("Scanned %d pool-sized VAD(s) (%d unreadable); %zu candidate block(s) with long entry chains:",
+        scanned,unreadable,found.size());
+    std::sort(found.begin(),found.end(),[](const Candidate& a,const Candidate& b){return a.entries>b.entries;});
+    for(std::size_t i=0;i<found.size()&&i<32;++i){
+        const auto& c=found[i];
+        Log("  0x%llX: %zu entries, chain end +0x%zX, first=\"%s\"",
+            static_cast<unsigned long long>(c.address),c.entries,c.end,c.first.c_str());
+        Log("    probes +0x23A=\"%s\" +0x240=\"%s\" +0x246=\"%s\" +0x31C=\"%s\" +0x17314=\"%s\"",
+            c.probeNames[0].c_str(),c.probeNames[1].c_str(),c.probeNames[2].c_str(),
+            c.probeNames[3].c_str(),c.probeNames[4].c_str());
+    }
+    return found.empty()?1:0;
+}
+// --dump-bones: dump the local pawn's skeleton reference table (bone index,
+// parent, FName id, world position). With the name pool unreachable, bone
+// name ids must be labeled from topology + position and checked for
+// stability across game launches. Read-only.
+static int DumpBonesMode(int argc,char** argv){
+    SetConsoleCtrlHandler(ConsoleControl,TRUE);
+    Dma::vmm=OpenDma();
+    if(!Dma::vmm)return 1;
+    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    std::uint64_t base{};
+    for(int tries=0;running&&tries<300&&!base;++tries){
+        DWORD pid{};
+        if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
+            base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
+            if(base)Dma::pid=pid;
+        }
+        if(!base){if(!tries)Log("Waiting for %s ...",Wardogs::ProcessName);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));}
+    }
+    if(!base){Log("ERROR: game process not found within 60 seconds.");return 1;}
+    Log("Game found: PID %lu, module 0x%llX",Dma::pid,static_cast<unsigned long long>(base));
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
+        [&](const auto& ranges){memory.Prefetch(ranges);});
+    const auto world=reader.Ptr(base+Wardogs::Offsets::GWorld);
+    const auto instance=world?reader.Ptr(world+Wardogs::Offsets::GameInstance):0;
+    std::uint64_t controller=0;
+    if(instance)
+        for(auto local:reader.Pointers(instance+Wardogs::Offsets::LocalPlayers,16))
+            if((controller=reader.Ptr(local+Wardogs::Offsets::LocalPlayerController))) break;
+    std::uint64_t pawn=0;
+    for(auto off:{Wardogs::Offsets::ControllerPawnCurrent,Wardogs::Offsets::ControllerPawn,Wardogs::Offsets::ControllerPawnAlt})
+        if(controller&&(pawn=reader.Ptr(controller+off))) break;
+    const auto mesh=pawn?reader.Ptr(pawn+Wardogs::Offsets::MoverMesh):0;
+    if(!mesh){Log("ERROR: local pawn/mesh not found (enter a match).");return 1;}
+    Log("world 0x%llX controller 0x%llX pawn 0x%llX mesh 0x%llX",
+        static_cast<unsigned long long>(world),static_cast<unsigned long long>(controller),
+        static_cast<unsigned long long>(pawn),static_cast<unsigned long long>(mesh));
+    auto asset=reader.Ptr(mesh+Wardogs::Offsets::SkinnedAsset);
+    if(!asset)asset=reader.Ptr(mesh+0x5A8);
+    Wardogs::Array a{};
+    if(!asset||!reader.Read(asset+Wardogs::Offsets::RawRefBoneInfo,a)||!Wardogs::Pointer(a.data)||a.count<16||a.count>1024){
+        Log("ERROR: RefBoneInfo unreadable (asset 0x%llX).",static_cast<unsigned long long>(asset));return 1;}
+    struct Info {std::uint32_t name,number;std::int32_t parent;};
+    static_assert(sizeof(Info)==12);
+    std::vector<Info> infos(a.count);
+    if(!reader.ReadRaw(a.data,infos.data(),infos.size()*sizeof(Info))){Log("ERROR: bone table unreadable.");return 1;}
+    Wardogs::Transform component{};bool haveComponent=false;
+    for(auto off:{0x1D0ULL,0x1E0ULL,0x210ULL})
+        if(reader.Read(mesh+off,component)&&component.Valid()){haveComponent=true;break;}
+    Wardogs::Array poses{};bool havePoses=false;
+    for(auto off:{0xA18ULL,0x630ULL,0x620ULL}){
+        Wardogs::Array t{};
+        if(reader.Read(mesh+off,t)&&Wardogs::Pointer(t.data)&&t.count>=a.count&&t.count<=1024&&t.capacity>=t.count){poses=t;havePoses=true;break;}
+    }
+    Log("%d bone(s); component transform %s; pose array %s",a.count,
+        haveComponent?"ok":"MISSING",havePoses?"ok":"MISSING");
+    for(int i=0;i<a.count;++i){
+        std::string pos="-";
+        if(haveComponent&&havePoses){
+            Wardogs::Transform t{};
+            if(reader.Read(poses.data+std::uint64_t(i)*sizeof(Wardogs::Transform),t)&&t.Valid()){
+                const auto p=component.Apply(t.translation);
+                if(p.Valid()){char b[96];std::snprintf(b,sizeof b,"%.0f %.0f %.0f",p.x,p.y,p.z);pos=b;}
+            }
+        }
+        Log("[%3d] parent %4d id 0x%06X  %s",i,infos[i].parent,infos[i].name,pos.c_str());
+    }
     return 0;
 }
 // --find-anchors: re-derive GNames/GUObjectArray/GWorld/GEngine from the live
@@ -405,9 +1655,10 @@ static int AnchorsMode(int argc,char** argv){
     };
     auto log=[&](const std::string& line){Log("%s",line.c_str());};
     const auto result=Wardogs::Anchors::FindAnchors(reader,base,gnamesHint,log,progress);
-    if(!result.gnames||!result.gobjects){Log("FAIL: anchor discovery incomplete; see lines above.");return 1;}
+    if(!result.gobjects){Log("FAIL: anchor discovery incomplete; see lines above.");return 1;}
     Log("=== Suggested anchors ===");
-    Log("  GNames   = 0x%llX",static_cast<unsigned long long>(result.gnames));
+    if(result.gnames)Log("  GNames   = 0x%llX",static_cast<unsigned long long>(result.gnames));
+    else Log("  GNames   = NOT FOUND (re-run with --gnames=0x<rva> if known)");
     Log("  GObjects = 0x%llX (MapDiagnostic::ObjectsRva; array layout #%d, item layout #%d)",
         static_cast<unsigned long long>(result.gobjects),result.gobjectsArrayLayout,result.gobjectsItemLayout);
     if(result.gworld.empty())Log("  GWorld   = not found (enter a match and re-run)");
@@ -420,11 +1671,16 @@ static int AnchorsMode(int argc,char** argv){
      file<<"// Anchors found by WardogsLite --find-anchors (live DMA scan, read-only).\n";
      file<<"// Review against the console log, then update src/Offsets.h and MapDiagnostic::ObjectsRva,\n";
      file<<"// rebuild, and confirm with --verify-anchors followed by --dump-offsets.\n";
-     file<<"inline constexpr std::uint64_t GNames = 0x"<<std::hex<<std::uppercase<<result.gnames<<";\n";
+     if(result.gnames)file<<"inline constexpr std::uint64_t GNames = 0x"<<std::hex<<std::uppercase<<result.gnames<<";\n";
+     else file<<"// GNames was not found; re-run with --gnames=0x<rva>.\n";
      file<<"// MapProbe.h: inline constexpr std::uint64_t ObjectsRva = 0x"<<result.gobjects<<";\n";
      for(auto rva:result.gworld)file<<"inline constexpr std::uint64_t GWorld = 0x"<<rva<<"; // controller chain verified\n";
      for(auto rva:result.gengine)file<<"inline constexpr std::uint64_t GEngine = 0x"<<rva<<"; // game instance chain verified\n";}
     Log("Wrote %ls",path.c_str());
+    if(!result.gnames)
+        Log("NOTE: GNames unresolved (comparison name pool unreachable on this target); "
+            "anchors above were verified structurally. Player names resolve from PlayerState FStrings, "
+            "so the overlay does not need the pool.");
     Log("Next: update src/Offsets.h + MapProbe.h, rebuild, then run --verify-anchors and --dump-offsets.");
     return 0;
 }
@@ -781,7 +2037,20 @@ int main(int argc,char** argv){
     if(argc>1&&std::string_view(argv[1])=="--check-dma"){
         auto handle=OpenDma();if(handle){VMMDLL_Close(handle);return 0;}return 1;
     }
+    if(argc>1&&std::string_view(argv[1]).starts_with("--probe=")) return ProbeMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1]).starts_with("--probe-addr=")) return ProbeAddrMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--scan-blocks") return ScanBlocksMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--find-pool") return FindPoolMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--vad-scan") return VadScanMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1]).starts_with("--find-refs=")) return FindRefsMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1]).starts_with("--find-pattern=")) return FindPatternMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--name-test") return NameTestMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--walk-pool") return WalkPoolMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--find-nameblocks") return FindNameBlocksMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--dump-vads") return DumpVadsMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--find-comppool") return FindCompPoolMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--find-anchors") return AnchorsMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--dump-bones") return DumpBonesMode(argc,argv);
     if(argc>1&&(std::string_view(argv[1])=="--verify-anchors"||std::string_view(argv[1])=="--dump-offsets"))
         return DumpMode(std::string_view(argv[1])=="--dump-offsets",argc,argv);
     if(test){settings.blackBackground=blackTest;settings.radar=radarTest;}

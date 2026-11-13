@@ -11,9 +11,9 @@ namespace Wardogs::Offsets {
     inline constexpr std::uint64_t PlayerName = 0x0350; // SDK 516586: APlayerState.PlayerNamePrivate (FString)
     inline constexpr std::uint64_t PlayerStateLifeTag = 0x674; // AWDPlayerStateSession.VitalityStateTag
     inline constexpr bool CurrentHealthVerified = false; // SDK exposes getters, not a current-health member
-    inline constexpr std::uint64_t GNames = 0x0D050CB0; // SDK 516586: Basic.hpp / GObjects-Dump.txt, build 516586
-    inline constexpr std::uint64_t GWorld = 0x0D2AFC08; // SDK 516586: Basic.hpp / GObjects-Dump.txt, build 516586
-    inline constexpr std::uint64_t GEngine = 0x0D2B2EC0;       // Updated from 0x0D0E4150
+    inline constexpr std::uint64_t GNames = 0x0D3376A0; // UNRESOLVED: post-season comparison name pool is unreachable via DMA on the target (0/256 sampled names resolve); kept for reference only. The overlay is name-independent (player names come from PlayerState FStrings).
+    inline constexpr std::uint64_t GWorld = 0x0D380E08; // live-verified 2026-11-13 via --find-anchors structural scan (post-season update; was 0x0D2AFC08 on build 516586)
+    inline constexpr std::uint64_t GEngine = 0x0D2B2EC0; // STALE: build 516586 value; post-season scan found no engine-side instance at the main menu. Only used as a controller-lookup fallback; re-derive in a match with --find-anchors.
     inline constexpr std::uint64_t ActorRootComponent = 0x01C0; // SDK 516586: AActor.RootComponent (CppSDK\SDK\Engine_classes.hpp:496)
     inline constexpr std::uint64_t SceneRelativeLocation = 0x168;
     inline constexpr std::uint64_t MoverMesh = 0x03A0; // SDK 516586: ABHMoverPawn.CharacterMeshComponent (CppSDK\SDK\BHMover_classes.hpp:392)

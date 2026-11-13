@@ -9,12 +9,18 @@
 //
 //   1. GNames/FNamePool — AOB-scan the .text section for the LEA instruction
 //      that references the pool, resolve its rel32 target, and validate each
-//      candidate by sampling name entries through Reader::Name.
+//      candidate by sampling name entries through Reader::Name. If no
+//      signature matches (new compiler, new codegen), fall back to the
+//      bootstrap in step 3.
 //   2. GUObjectArray — structural scan of .data: any qword-aligned address
 //      whose header fields pass sanity checks and whose entries resolve to
 //      objects with a self-referential metaclass chain ("Class" is its own
 //      class). Needs no names, but is re-validated with names when possible.
-//   3. GWorld/GEngine — find the live World and GameEngine instances by class
+//   3. GNames bootstrap — when the signature scan failed, recover the pool
+//      from live object name ids: FName ids pin down where the pool's block
+//      table must sit in .data, and candidates are validated by resolving
+//      those same ids.
+//   4. GWorld/GEngine — find the live World and GameEngine instances by class
 //      name in GUObjectArray, scan .data for qwords equal to those instance
 //      addresses, and validate GWorld candidates by walking the real
 //      controller chain (World -> GameInstance -> LocalPlayers -> Controller
@@ -114,6 +120,21 @@ inline int SampleNames(Reader& reader,int samples=256) {
 }
 inline constexpr int kMinNameResolutions=4;
 
+// Score every pool layout over the given ids plus the dense low range and
+// return the most consistent one (-1: nothing decoded). A real pool resolves
+// everything through ONE layout; per-id fallback can patch together lucky
+// decodes on a wrong pool, so layout consistency is the stronger signal.
+inline int DetectPoolLayout(Reader& reader,const std::vector<std::uint32_t>& ids) {
+    int best=-1,bestScore=0;
+    for(int layout=0;layout<4;++layout) {
+        int score=0;
+        for(auto id:ids) if(!reader.NameVia(id,layout).empty()) ++score;
+        for(std::uint32_t id=0;id<64;++id) if(!reader.NameVia(id,layout).empty()) ++score;
+        if(score>bestScore){bestScore=score;best=layout;}
+    }
+    return best;
+}
+
 // FNamePool LEA signatures: 48 8D 15 <rel32> is the pool reference in
 // FName::ToString/AppendString on UE4.25+ through UE5.7. The relaxed variant
 // tolerates the surrounding branch bytes drifting between compiler versions.
@@ -161,18 +182,37 @@ inline std::uint64_t FindGNames(Reader& reader,std::uint64_t base,const std::vec
             std::snprintf(line,sizeof(line),"  candidate 0x%llX: %d/256 sampled names resolved%s",
                 static_cast<unsigned long long>(rva),resolved,resolved>=kMinNameResolutions?"  <-- VALID":"");
             log(line);
-            if(resolved>=kMinNameResolutions) return rva;
+            if(resolved>=kMinNameResolutions) {
+                reader.SetGNamesAnchor(rva,DetectPoolLayout(reader,{}));
+                return rva;
+            }
         }
     }
     reader.SetGNamesAnchor(Offsets::GNames); // restore the compiled-in anchor
     return 0;
 }
 
+// Read a whole section into a buffer, tolerating unbacked pages: MemProcFS
+// fails an entire bulk read when any page in the range is unreadable, and
+// virtual-size tails (bss) are often not backed. Read in 64KB blocks and
+// zero-fill the failures so structural scans can work with what exists.
+// Returns the number of bytes actually retrieved.
+inline std::size_t ReadSectionBuffered(Reader& reader,std::uint64_t base,const PeSection& section,
+                                       std::vector<std::uint8_t>& buffer) {
+    constexpr std::size_t block=64*1024;
+    buffer.assign(section.size,0);
+    std::size_t covered=0;
+    for(std::size_t at=0;at<buffer.size();at+=block) {
+        const auto length=std::min(block,buffer.size()-at);
+        if(reader.ReadRaw(base+section.rva+at,buffer.data()+at,length)) covered+=length;
+    }
+    return covered;
+}
+
 // An object participates in the class system if its class chain reaches a
 // self-referential metaclass within a few hops (UClass "Class" is its own
 // class). Needs no name pool, so it works before GNames is known.
-inline bool MetaclassChain(Reader& reader,std::uint64_t object) {
-    auto klass=reader.Ptr(object+Dump::Refl::ObjectClass);
+inline bool MetaclassChain(Reader& reader,std::uint64_t object) {    auto klass=reader.Ptr(object+Dump::Refl::ObjectClass);
     for(int hops=0;Pointer(klass)&&hops<4;++hops) {
         auto next=reader.Ptr(klass+Dump::Refl::ObjectClass);
         if(next==klass) return true;
@@ -195,8 +235,8 @@ inline std::vector<GObjectsCandidate> FindGObjects(Reader& reader,std::uint64_t 
     std::vector<GObjectsCandidate> candidates;
     for(const auto& section:sections) {
         if(section.name!=".data") continue;
-        std::vector<std::uint8_t> buffer(section.size);
-        if(!reader.ReadRaw(base+section.rva,buffer.data(),buffer.size())) {log("  .data unreadable; skipped");continue;}
+        std::vector<std::uint8_t> buffer;
+        if(!ReadSectionBuffered(reader,base,section,buffer)) {log("  .data unreadable; skipped");continue;}
         for(std::uint64_t at=0;at+0x30<=buffer.size();at+=8) {
             auto field=[&](std::uint64_t offset){std::uint64_t v{};std::memcpy(&v,buffer.data()+at+offset,8);return v;};
             auto count=[&](std::uint64_t offset){std::int32_t v{};std::memcpy(&v,buffer.data()+at+offset,4);return v;};
@@ -254,6 +294,178 @@ inline std::vector<GObjectsCandidate> FindGObjects(Reader& reader,std::uint64_t 
         log(line);
     }
     return candidates;
+}
+
+// Name-pool layouts mirrored from Reader::Name ({table,stride,header,data}).
+// The bootstrap needs the table offset to locate candidate pool bases; entry
+// validation itself is delegated to Reader::Name, which tries every layout.
+// Keep in sync with the layouts in Reader::Name.
+struct PoolLayout {int table,stride,header,data;};
+inline constexpr std::array<PoolLayout,4> kPoolLayouts{{
+    {int(Offsets::NamePoolBlocks),8,8,0xC},{0,1,0,2},{0x10,8,8,0xC},{0x10,2,0,2}}};
+
+// Name ids of live objects, spread evenly across the array. FName comparison
+// ids encode the block-table shard in the high 16 bits, so a handful of real
+// objects pins down where the pool's block table must sit in .data.
+inline std::vector<std::uint32_t> SampleObjectNameIds(Reader& reader,std::uint64_t base,
+                                                      const GObjectsCandidate& candidate,int samples=48) {
+    std::vector<std::uint32_t> ids;
+    const auto& a=Dump::Refl::ArrayLayouts[candidate.arrayLayout];
+    const auto& it=Dump::Refl::ItemLayouts[candidate.itemLayout];
+    std::int32_t elements{},chunks{};
+    if(!reader.Read(base+candidate.rva+a.numElements,elements)||elements<=0||
+       !reader.Read(base+candidate.rva+a.numChunks,chunks)||chunks<=0) return ids;
+    const auto objects=reader.Ptr(base+candidate.rva+a.objects);
+    if(!objects) return ids;
+    const int step=std::max(1,elements/samples);
+    for(int index=0;index<elements&&int(ids.size())<samples;index+=step) {
+        std::uint64_t chunk{};
+        if(!reader.Read(objects+std::uint64_t(index/65536)*8,chunk)) break;
+        chunk&=~0xFULL;
+        if(!Pointer(chunk)) break;
+        std::uint64_t object{};
+        if(!reader.Read(chunk+std::uint64_t(index%65536)*it.size+it.object,object)||!Pointer(object)) continue;
+        std::uint32_t id{};
+        if(reader.Read(object+Dump::Refl::ObjectName,id)&&id&&(id>>16)<=8191) ids.push_back(id);
+    }
+    return ids;
+}
+
+// Bootstrap GNames without any code signature, for builds whose FNamePool
+// access pattern no longer matches kPoolPatterns. Every sampled object name
+// id constrains the pool: the block pointer for shard s lives at
+// pool+table+s*8, so the table positions of all sampled shards are fixed
+// offsets from one another. Scan .data for pointer-valued qwords whose
+// sibling positions are pointers too, then validate survivors by resolving
+// the real object ids and the dense low-id range through Reader::Name.
+inline std::uint64_t FindGNamesFromObjects(Reader& reader,std::uint64_t base,
+        const std::vector<PeSection>& sections,const GObjectsCandidate& objects,
+        const std::function<void(const std::string&)>& log) {
+    const auto ids=SampleObjectNameIds(reader,base,objects);
+    std::vector<std::uint32_t> shards;
+    for(auto id:ids) {
+        const auto shard=id>>16;
+        if(std::find(shards.begin(),shards.end(),shard)==shards.end()) shards.push_back(shard);
+    }
+    char line[200];
+    if(ids.size()<8||shards.size()<3) {
+        log("  GNames bootstrap: too few object name ids from this candidate; skipping it");
+        return 0;
+    }
+    std::sort(shards.begin(),shards.end());
+    std::snprintf(line,sizeof(line),"  GNames bootstrap: %zu object name ids across %zu shard(s)",
+        ids.size(),shards.size());
+    log(line);
+    // FName blocks come from the same allocator arena and are handed out
+    // sequentially, so the pool's block table is a RUN of consecutive
+    // distinct heap pointers with the same top 32 bits. That structure is
+    // visible in the raw section bytes with no assumption about the pool's
+    // internal layout; the "None" probe then identifies slot 0.
+    std::uint64_t imageEnd=0;
+    for(const auto& s:sections) imageEnd=std::max(imageEnd,s.rva+s.size);
+    auto heapTarget=[&](std::uint64_t value){
+        return Pointer(value)&&(value&0x7)==0&&(value<base||value>=base+imageEnd);
+    };
+    std::vector<std::uint64_t> candidates;
+    std::size_t runs=0;
+    for(const auto& layout:kPoolLayouts) {
+        for(const auto& section:sections) {
+            if(section.name!=".data") continue;
+            std::vector<std::uint8_t> buffer;
+            if(!ReadSectionBuffered(reader,base,section,buffer)) continue;
+            auto qwordAt=[&](std::size_t at){std::uint64_t v{};std::memcpy(&v,buffer.data()+at,8);return v;};
+            for(std::size_t at=0;at+8<=buffer.size();) {
+                const auto first=qwordAt(at);
+                if(!heapTarget(first)) {at+=8;continue;}
+                std::size_t end=at+8;
+                bool distinct=true;
+                while(end+8<=buffer.size()&&distinct) {
+                    const auto next=qwordAt(end);
+                    if(!heapTarget(next)||(next>>32)!=(first>>32)) break;
+                    for(std::size_t seen=at;seen<end;seen+=8)
+                        if(qwordAt(seen)==next) {distinct=false;break;}
+                    if(distinct) end+=8;
+                }
+                if((end-at)/8>=8) {
+                    ++runs;
+                    for(std::size_t p=at;p<end;p+=8) {
+                        if(section.rva+p<std::uint64_t(layout.table)) continue;
+                        const auto poolRva=section.rva+p-std::uint64_t(layout.table);
+                        if(std::find(candidates.begin(),candidates.end(),poolRva)==candidates.end())
+                            candidates.push_back(poolRva);
+                    }
+                }
+                at=end;
+            }
+        }
+    }
+    std::snprintf(line,sizeof(line),"  GNames bootstrap: %zu candidate slot(s) in %zu pointer run(s)",
+        candidates.size(),runs);
+    log(line);
+    // Probe pass: id 0 is the hardcoded "None" on UE builds, and only the
+    // true pool at the true alignment decodes it there. Volume alone cannot
+    // distinguish the real table from a misaligned window into it (a shifted
+    // candidate resolves other shards' real names by the thousands), but
+    // only shard 0/block 0 entry 0 holds "None". Survivors get a full
+    // single-layout validation: a real pool resolves everything through ONE
+    // layout, while misaligned candidates only patch together lucky
+    // per-id fallbacks. The winning layout is stored on the reader so later
+    // name resolution prefers it.
+    struct Scored {std::uint64_t rva;int layout,object,low;};
+    std::vector<Scored> ranked;
+    // Near-misses (id 0 decodes to some ASCII string, just not "None") are
+    // the diagnostic trail when every probe fails: their strings show whether
+    // candidates decode real engine names at the wrong offsets.
+    struct Near {std::uint64_t rva;int layout;std::string first,second,third;};
+    std::vector<Near> nears;
+    constexpr std::size_t kMaxProbes=40000;
+    for(std::size_t i=0;i<candidates.size();++i) {
+        if(i>=kMaxProbes) {log("  candidate cap reached; retry with --gnames=0x<rva> if the pool was missed");break;}
+        reader.SetGNamesAnchor(candidates[i]);
+        for(int layout=0;layout<4;++layout) {
+            auto first=reader.NameVia(0,layout);
+            if(first!="None") {
+                if(!first.empty()&&nears.size()<6)
+                    nears.push_back({candidates[i],layout,first,reader.NameVia(1,layout),reader.NameVia(2,layout)});
+                continue;
+            }
+            int object=0;
+            for(auto id:ids) if(!reader.NameVia(id,layout).empty()) ++object;
+            int low=0;
+            for(std::uint32_t id=0;id<64;++id) if(!reader.NameVia(id,layout).empty()) ++low;
+            ranked.push_back({candidates[i],layout,object,low});
+            if(object==int(ids.size())&&low>=62) {
+                std::snprintf(line,sizeof(line),"  candidate 0x%llX layout #%d: %d/%zu object ids, %d/64 low ids  <-- VALID",
+                    static_cast<unsigned long long>(candidates[i]),layout,object,ids.size(),low);
+                log(line);
+                reader.SetGNamesAnchor(candidates[i],layout);
+                return candidates[i];
+            }
+        }
+    }
+    std::sort(ranked.begin(),ranked.end(),[](const Scored& a,const Scored& b){
+        return a.object*3+a.low>b.object*3+b.low;
+    });
+    for(std::size_t i=0;i<ranked.size()&&i<3;++i) {
+        std::snprintf(line,sizeof(line),"  candidate 0x%llX layout #%d: %d/%zu object ids, %d/64 low ids%s",
+            static_cast<unsigned long long>(ranked[i].rva),ranked[i].layout,ranked[i].object,ids.size(),ranked[i].low,
+            i==0?"  <-- best":"");
+        log(line);
+    }
+    if(!ranked.empty()&&ranked.front().low>=48&&ranked.front().object>=std::max(6,int(ids.size())*3/4)) {
+        log("  accepting the best-ranked pool; confirm with --verify-anchors before merging offsets");
+        reader.SetGNamesAnchor(ranked.front().rva,ranked.front().layout);
+        return ranked.front().rva;
+    }
+    if(ranked.empty())
+        for(const auto& miss:nears) {
+            std::snprintf(line,sizeof(line),"  near-miss 0x%llX layout #%d: id0='%s' id1='%s' id2='%s'",
+                static_cast<unsigned long long>(miss.rva),miss.layout,
+                miss.first.c_str(),miss.second.c_str(),miss.third.c_str());
+            log(line);
+        }
+    reader.SetGNamesAnchor(Offsets::GNames); // restore the compiled-in anchor
+    return 0;
 }
 
 // All qwords in the buffered section equal to a value (used to find globals
@@ -317,32 +529,195 @@ inline Result FindAnchors(Reader& reader,std::uint64_t base,std::uint64_t gnames
         std::snprintf(line,sizeof(line),"GNames hint 0x%llX: %d/256 sampled names resolved",
             static_cast<unsigned long long>(gnamesHint),resolved);
         log(line);
-        if(resolved>=kMinNameResolutions) result.gnames=gnamesHint;
+        if(resolved>=kMinNameResolutions) {
+            result.gnames=gnamesHint;
+            reader.SetGNamesAnchor(gnamesHint,DetectPoolLayout(reader,{}));
+        }
         else log("Hint rejected; falling back to signature scan.");
     }
     if(!result.gnames) result.gnames=FindGNames(reader,base,sections,log,progress);
-    if(!result.gnames) {log("FAIL: GNames not found. The FNamePool signatures may need updating for this build.");return result;}
-    reader.SetGNamesAnchor(result.gnames);
+    if(!result.gnames)
+        log("GNames signatures matched nothing; will bootstrap from live object name ids after GUObjectArray.");
 
-    // 2. GUObjectArray.
+    // 2-3. GUObjectArray and the GNames bootstrap are decided together:
+    // metaclass scores alone fluctuate a few points between runs, so the
+    // candidates are tried best-first and a candidate only wins when the
+    // reflection walk verifies with real name resolution against the pool.
     const auto candidates=FindGObjects(reader,base,sections,log,progress);
     if(candidates.empty()) {log("FAIL: GUObjectArray not found in .data.");return result;}
-    result.gobjects=candidates.front().rva;
-    result.gobjectsArrayLayout=candidates.front().arrayLayout;
-    result.gobjectsItemLayout=candidates.front().itemLayout;
-    if(candidates.size()>1)
-        log("NOTE: multiple GUObjectArray candidates; using the highest-scored one. Re-run with --objects= to override.");
-
-    // 3. GWorld/GEngine via live instances.
     Dump::Reflection reflection(base,reader);
-    const auto anchors=reflection.Verify(result.gobjects);
-    if(!anchors.Ok()) {log("FAIL: found GUObjectArray does not walk cleanly with found GNames.");return result;}
-    {
-        char line[128];
-        std::snprintf(line,sizeof(line),"GUObjectArray verified: %d objects (array layout #%d, item layout #%d)",
-            anchors.numElements,anchors.arrayLayout,anchors.itemLayout);
-        log(line);
+    bool verified=false;
+    bool poolBootstrapTried=false;
+    for(std::size_t picked=0;picked<candidates.size()&&picked<4&&!verified;++picked) {
+        const auto& candidate=candidates[picked];
+        if(!result.gnames&&!poolBootstrapTried) {
+            poolBootstrapTried=true;
+            result.gnames=FindGNamesFromObjects(reader,base,sections,candidate,log);
+            if(!result.gnames)
+                log("GNames pool bootstrap failed; continuing with structural (name-independent) verification.");
+        }
+        const auto report=reflection.Verify(candidate.rva);
+        char line[160];
+        if(report.Ok()) {
+            result.gobjects=candidate.rva;
+            result.gobjectsArrayLayout=report.arrayLayout;
+            result.gobjectsItemLayout=report.itemLayout;
+            verified=true;
+            std::snprintf(line,sizeof(line),"GUObjectArray verified: %d objects (array layout #%d, item layout #%d; %d/%d sampled names)",
+                report.numElements,report.arrayLayout,report.itemLayout,report.resolvedNames,report.validObjects);
+            log(line);
+        } else if(!result.gnames&&report.header&&report.walk) {
+            // Name-independent mode: the comparison pool is unreachable on
+            // this target, so structural validity is the acceptance bar.
+            result.gobjects=candidate.rva;
+            result.gobjectsArrayLayout=report.arrayLayout;
+            result.gobjectsItemLayout=report.itemLayout;
+            verified=true;
+            std::snprintf(line,sizeof(line),"GUObjectArray verified STRUCTURALLY (no name pool): %d objects (array layout #%d, item layout #%d; %d/%d entries valid)",
+                report.numElements,report.arrayLayout,report.itemLayout,report.validObjects,report.sampledEntries);
+            log(line);
+        } else {
+            std::snprintf(line,sizeof(line),"  candidate 0x%llX failed reflection verification (%d/%d sampled names); trying the next one",
+                static_cast<unsigned long long>(candidate.rva),report.resolvedNames,report.validObjects);
+            log(line);
+        }
     }
+    if(!verified) {
+        log(result.gnames?"FAIL: no GUObjectArray candidate verified against the name pool."
+                          :"FAIL: GNames not found by signature or bootstrap. Re-run with --gnames=0x<rva>.");
+        return result;
+    }
+    if(candidates.size()>1)
+        log("NOTE: multiple GUObjectArray candidates; using the first verified one. Re-run with --objects= to override.");
+
+    // 4a. Name-independent GWorld/GEngine discovery. With the comparison pool
+    // unreachable, live instances cannot be found by class name. Instead scan
+    // .data for qword slots pointing into GUObjectArray chunk memory and keep
+    // only slots whose target resolves the full possession chain (object ->
+    // GameInstance -> LocalPlayers -> PlayerController -> Pawn -> class).
+    // UWorld and UGameEngine both resolve it (they share the GameInstance);
+    // UWorld is discriminated by a valid GameState object at WorldGameState.
+    // Requires a live match, exactly like the name-based path.
+    if(!result.gnames) {
+        const auto& al=Dump::Refl::ArrayLayouts[result.gobjectsArrayLayout];
+        const auto& it=Dump::Refl::ItemLayouts[result.gobjectsItemLayout];
+        // UObjects are NOT stored inside the FUObjectItem chunks; the items
+        // point at them. Collect the live object addresses from the chunk
+        // entries (bulk-read, parsed locally) so .data slot values can be
+        // matched against real instances.
+        std::unordered_set<std::uint64_t> liveObjects;
+        {
+            std::int32_t chunkCount{},elements{};
+            std::uint64_t objects=0;
+            if(reader.Read(base+result.gobjects+al.numChunks,chunkCount)&&chunkCount>0&&chunkCount<=1024&&
+               reader.Read(base+result.gobjects+al.numElements,elements)&&elements>0)
+                objects=reader.Ptr(base+result.gobjects+al.objects);
+            if(!objects) {
+                log("Structural GWorld/GEngine scan: GUObjectArray header unreadable; skipped.");
+                return result;
+            }
+            liveObjects.reserve(std::size_t(elements)+16);
+            for(int c=0;c<chunkCount;++c) {
+                std::uint64_t chunk{};
+                if(!reader.Read(objects+std::uint64_t(c)*8,chunk)) continue;
+                chunk&=~0xFULL;
+                const auto populated=std::clamp(elements-c*65536,0,65536);
+                if(!Pointer(chunk)||populated<=0) continue;
+                std::vector<std::uint8_t> items(std::size_t(populated)*it.size,0);
+                constexpr std::size_t block=64*1024;
+                for(std::size_t at=0;at<items.size();at+=block) {
+                    const auto length=std::min(block,items.size()-at);
+                    reader.ReadRaw(chunk+at,items.data()+at,length); // unreadable blocks stay zero
+                }
+                for(std::size_t i=0;i<std::size_t(populated);++i) {
+                    std::uint64_t object{};
+                    std::memcpy(&object,items.data()+i*it.size+it.object,8);
+                    if(Pointer(object)) liveObjects.insert(object);
+                }
+            }
+        }
+        if(liveObjects.empty()) {
+            log("Structural GWorld/GEngine scan: no live objects collected; skipped.");
+            return result;
+        }
+        auto inObjects=[&](std::uint64_t va){return liveObjects.count(va)!=0;};
+        std::uint64_t imageEnd=0;
+        for(const auto& s:sections) imageEnd=std::max(imageEnd,s.rva+s.size);
+        // Verdict per distinct target value: 0 = chain does not resolve,
+        // 1 = UWorld, 2 = engine-side instance. Cached: many .data slots
+        // reference the same object.
+        std::unordered_map<std::uint64_t,int> verdict;
+        std::unordered_map<std::uint64_t,std::uint64_t> gameInstanceOf;
+        auto classify=[&](std::uint64_t object)->int {
+            const auto vtable=reader.Ptr(object);
+            if(!vtable||vtable<base||vtable>=base+imageEnd) return 0;
+            const auto instance=reader.Ptr(object+Offsets::GameInstance);
+            if(!instance||!inObjects(instance)) return 0;
+            for(auto local:reader.Pointers(instance+Offsets::LocalPlayers,16)) {
+                const auto controller=reader.Ptr(local+Offsets::LocalPlayerController);
+                if(!controller) continue;
+                for(auto pawnOffset:{Offsets::ControllerPawnCurrent,Offsets::ControllerPawn,Offsets::ControllerPawnAlt})
+                    if(const auto pawn=reader.Ptr(controller+pawnOffset))
+                        if(reader.Ptr(pawn+Offsets::UObjectClass)) {
+                            gameInstanceOf[object]=instance;
+                            // UWorld owns a UGameState; an engine-side object
+                            // has no valid object at that offset.
+                            const auto state=reader.Ptr(object+Offsets::WorldGameState);
+                            const auto stateVtable=state?reader.Ptr(state):0;
+                            return stateVtable>=base&&stateVtable<base+imageEnd?1:2;
+                        }
+            }
+            return 0;
+        };
+        std::size_t pointed=0;
+        std::vector<std::pair<std::uint64_t,std::uint64_t>> engines; // slot rva, game instance
+        for(const auto& section:sections) {
+            if(section.name!=".data") continue;
+            std::vector<std::uint8_t> buffer;
+            if(!ReadSectionBuffered(reader,base,section,buffer)) continue;
+            for(std::size_t at=0;at+8<=buffer.size();at+=8) {
+                std::uint64_t value{};
+                std::memcpy(&value,buffer.data()+at,8);
+                if(!Pointer(value)||!inObjects(value)) continue;
+                ++pointed;
+                auto [slot,fresh]=verdict.try_emplace(value,0);
+                if(fresh) slot->second=classify(value);
+                if(slot->second==1) {
+                    result.gworld.push_back(section.rva+at);
+                    if(!result.worldInstance) result.worldInstance=value;
+                } else if(slot->second==2) {
+                    engines.push_back({section.rva+at,gameInstanceOf[value]});
+                    if(!result.engineInstance) result.engineInstance=value;
+                }
+            }
+        }
+        // Both globals reference the same UGameInstance; keep engine
+        // candidates consistent with the resolved world when there is one.
+        const std::uint64_t worldGi=result.worldInstance?gameInstanceOf[result.worldInstance]:0;
+        for(auto [rva,gi]:engines)
+            if(!worldGi||gi==worldGi) result.gengine.push_back(rva);
+        {
+            char line[224];
+            std::snprintf(line,sizeof(line),
+                "Structural GWorld/GEngine scan: %zu slot(s) reference live objects (%zu instances); "
+                "GWorld %zu candidate(s), GEngine %zu candidate(s)",
+                pointed,liveObjects.size(),result.gworld.size(),result.gengine.size());
+            log(line);
+            if(result.worldInstance) {
+                std::snprintf(line,sizeof(line),"Live instances (structural): World 0x%llX%s",
+                    static_cast<unsigned long long>(result.worldInstance),
+                    result.engineInstance?"":" (no engine-side instance found)");
+                log(line);
+            }
+        }
+        if(!worldGi&&!result.gengine.empty())
+            log("NOTE: engine-side instance(s) without a resolved World; GEngine candidates are unconfirmed.");
+        if(result.gworld.empty()&&result.gengine.empty())
+            log("No possession chain resolved (main menu has no local pawn). Enter a match and re-run.");
+        return result;
+    }
+
+    // 4. GWorld/GEngine via live instances (reflection already verified).
     reflection.ForEachObject([&](std::uint64_t object,std::uint64_t,std::uint32_t) {
         if(result.worldInstance&&result.engineInstance) return;
         const auto className=reflection.ClassName(object);
@@ -362,8 +737,8 @@ inline Result FindAnchors(Reader& reader,std::uint64_t base,std::uint64_t gnames
     }
     for(const auto& section:sections) {
         if(section.name!=".data") continue;
-        std::vector<std::uint8_t> buffer(section.size);
-        if(!reader.ReadRaw(base+section.rva,buffer.data(),buffer.size())) continue;
+        std::vector<std::uint8_t> buffer;
+        if(!ReadSectionBuffered(reader,base,section,buffer)) continue;
         // GUObjectArray chunk memory legitimately holds the instance pointers
         // (those are the table entries); exclude the populated entry region so
         // only real globals remain.
