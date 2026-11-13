@@ -10,7 +10,9 @@ namespace Wardogs::Offsets {
     inline constexpr std::uint64_t PlayerPublicName = 0x0430;
     inline constexpr std::uint64_t PlayerName = 0x0350; // SDK 516586: APlayerState.PlayerNamePrivate (FString)
     inline constexpr std::uint64_t PlayerStateLifeTag = 0x674; // AWDPlayerStateSession.VitalityStateTag
-    inline constexpr bool CurrentHealthVerified = false; // SDK exposes getters, not a current-health member
+    inline constexpr bool CurrentHealthVerified = true; // live-verified 2026-11-13 via --watch-health: 0->100 at spawn, 100->0 exactly when the bleedout byte flipped to downed
+    inline constexpr std::uint64_t VitalityCurrent = 0x0174; // live-verified 2026-11-13 via --watch-health (UWDVitalityComponent current health)
+    inline constexpr std::uint64_t VitalityMax = 0x0130; // live-verified 2026-11-13: stable 100.0 while current moved; +0x12C is an identical-looking alternate if max ever misbehaves (SDK's 0x0134 now holds 10.0, not max health)
     inline constexpr std::uint64_t GNames = 0x0D3376A0; // UNRESOLVED: post-season comparison name pool is unreachable via DMA on the target (0/256 sampled names resolve); kept for reference only. The overlay is name-independent (player names come from PlayerState FStrings).
     inline constexpr std::uint64_t GWorld = 0x0D380E08; // live-verified 2026-11-13 via --find-anchors structural scan (post-season update; was 0x0D2AFC08 on build 516586)
     inline constexpr std::uint64_t GEngine = 0x0D2B2EC0; // STALE: build 516586 value; post-season scan found no engine-side instance at the main menu. Only used as a controller-lookup fallback; re-derive in a match with --find-anchors.
@@ -25,9 +27,7 @@ namespace Wardogs::Offsets {
     inline constexpr bool SquadOffsetsVerified = false;
     inline constexpr std::uint64_t FactionData = 0; // post-season: the faction object at FactionComponentFaction holds the tag directly (no AWDFaction -> UWDFactionData hop; was 0x02D0 on build 516586)
     inline constexpr std::uint64_t SquadId = 0x0140; // STALE: build 516586 value; re-derive with --find-teams
-    inline constexpr std::uint64_t VitalityCurrent = 0; // Disabled until a current-health offset is verified
-    inline constexpr std::uint64_t VitalityMax = 0x0134; // SDK 516586: UWDVitalityComponent.MaxHealth (CppSDK\SDK\WDGame_classes.hpp:3128)
-    inline constexpr std::uint64_t VitalityStateBleedoutByte = 0x001C; // SDK 516586: FWDCharacterVitalityState.CurrentBleedoutState (CppSDK\SDK\WDGame_structs.hpp:8431)
+    inline constexpr std::uint64_t VitalityStateBleedoutByte = 0x001C; // live-confirmed 2026-11-13 (flipped 0->1 HoldingOn at down); SDK 516586: FWDCharacterVitalityState.CurrentBleedoutState
     inline constexpr std::uint64_t PawnLifeTag = 0x80C;                // Updated from 0x7FC
     inline constexpr std::uint64_t FactionComponentFaction = 0x0080; // live-verified 2026-11-13 via --find-teams: faction component -> faction object (was 0x0128 CachedFaction on build 516586)
     inline constexpr std::uint64_t FactionComponentTag = 0x0110; // fallback only; SDK 516586: UWDFactionComponent.FactionTag
