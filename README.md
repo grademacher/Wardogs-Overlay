@@ -24,8 +24,6 @@ Requires Windows 10 version 1607 or later, Visual Studio C++ tools (2022/v143 or
 1. Build and validate the DLL-loading hardening and existing synthetic tests.
 2. Review and constrain dependency network/plugin capabilities.
 
-Live health and player value are unavailable in the inherited implementation. Map support is experimental. The security review is preliminary and is not a guarantee that the package is safe.
-
 ## Existing test modes
 
 The source includes `--self-test`, `--overlay-test`, `--black-overlay-test`, and `--colors-test`. These use synthetic players instead of opening DMA. They still execute compiled application code and Windows graphics functionality. `--check-runtime` loads the bundled DLLs, and `--check-dma` opens the hardware connection; these are not passive checks.

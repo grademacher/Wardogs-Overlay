@@ -1,5 +1,7 @@
 #include <Windows.h>
 #include <d3d11.h>
+#include <dxgi1_2.h>
+#include <dcomp.h>
 #include <dwmapi.h>
 #include <cstdarg>
 #include <mmsystem.h>
@@ -189,7 +191,9 @@ static void Worker() {
         if(!Dma::vmm){Status("DMA unavailable - retrying in 5 seconds; END / Ctrl+C exits");Pause(std::chrono::milliseconds(5000));}
     }
     if(!Dma::vmm)return;
-    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    // The render thread issues small live camera reads through Dma::Transfer;
+    // closing the device inside the same lock can never race one of them.
+    struct CloseVmm {~CloseVmm(){Dma::Transfer(true,[&]{VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;});Log("DMA handle closed.");}} close;
     Log("DMA initialized. Looking for %s...",Wardogs::ProcessName);
     while(running){
         std::uint64_t base{};DWORD pid{};
@@ -2048,11 +2052,17 @@ static int AnchorsMode(int argc,char** argv){
 }
 static ComPtr<ID3D11Device> device;
 static ComPtr<ID3D11DeviceContext> context;
-static ComPtr<IDXGISwapChain> swap;
+static ComPtr<IDXGISwapChain1> swap;
 static ComPtr<ID3D11RenderTargetView> target;
+static ComPtr<IDCompositionDevice> dcompDevice;
+static ComPtr<IDCompositionTarget> dcompTarget;
+static ComPtr<IDCompositionVisual> dcompVisual;
 static bool menu=true,expandColorsTest=false;
 static RECT menuBounds{},colorPopupBounds{};
-static constexpr LONG_PTR OverlayStyle=WS_EX_TOPMOST|WS_EX_LAYERED|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE;
+// No WS_EX_LAYERED: DirectComposition supplies per-pixel alpha, and the
+// layered style forces the legacy blit path we are avoiding. The window
+// still needs no redirection bitmap of its own.
+static constexpr LONG_PTR OverlayStyle=WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_NOREDIRECTIONBITMAP;
 static bool InsideMenu(HWND window,POINT point){
     ScreenToClient(window,&point);return menu&&(PtInRect(&menuBounds,point)||PtInRect(&colorPopupBounds,point));
 }
@@ -2079,22 +2089,36 @@ static bool GraphicsError(HRESULT hr,const char* operation){
     if(SUCCEEDED(hr))return false;Log("ERROR: %s failed (HRESULT 0x%08lX)",operation,static_cast<unsigned long>(hr));return true;
 }
 static bool CreateGraphics(HWND window,UINT width,UINT height){
-    // Original renderer's normal HWND swap chain, BGRA format and layered window.
-    DXGI_SWAP_CHAIN_DESC desc{};desc.BufferCount=2;desc.BufferDesc.Width=width;desc.BufferDesc.Height=height;
-    desc.BufferDesc.Format=DXGI_FORMAT_B8G8R8A8_UNORM;desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    desc.OutputWindow=window;desc.SampleDesc.Count=1;desc.Windowed=TRUE;desc.SwapEffect=DXGI_SWAP_EFFECT_DISCARD;
-    auto hr=D3D11CreateDeviceAndSwapChain(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&desc,&swap,&device,nullptr,&context);
-    if(FAILED(hr)){
-        Log("Hardware renderer failed (0x%08lX); trying WARP.",static_cast<unsigned long>(hr));
-        hr=D3D11CreateDeviceAndSwapChain(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&desc,&swap,&device,nullptr,&context);
+    // DirectComposition + flip-model swap chain. Per-pixel alpha replaces the
+    // legacy layered-window color key (flip-model swap chains ignore it), and
+    // DWM composites the chain directly — the old blit model forced an extra
+    // full-screen copy every frame, which showed up as draw-FPS dips.
+    DXGI_SWAP_CHAIN_DESC1 desc{};desc.Width=width;desc.Height=height;desc.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count=1;desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;desc.BufferCount=2;
+    desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;desc.AlphaMode=DXGI_ALPHA_MODE_PREMULTIPLIED;
+    HRESULT hr=E_FAIL;ComPtr<IDXGIDevice> dxgi;
+    for(auto driver:{D3D_DRIVER_TYPE_HARDWARE,D3D_DRIVER_TYPE_WARP}){
+        ComPtr<ID3D11Device> d;ComPtr<ID3D11DeviceContext> c;
+        hr=D3D11CreateDevice(nullptr,driver,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&d,nullptr,&c);
+        if(FAILED(hr)){Log("Hardware renderer failed (0x%08lX); trying WARP.",static_cast<unsigned long>(hr));continue;}
+        ComPtr<IDXGIAdapter> adapter;ComPtr<IDXGIFactory2> factory;
+        if(FAILED(hr=d.As(&dxgi))||FAILED(hr=dxgi->GetAdapter(&adapter))||FAILED(hr=adapter->GetParent(IID_PPV_ARGS(&factory))))continue;
+        ComPtr<IDXGISwapChain1> chain;
+        if(FAILED(hr=factory->CreateSwapChainForComposition(d.Get(),&desc,nullptr,&chain)))continue;
+        device=d;context=c;swap=chain;break;
     }
-    if(GraphicsError(hr,"Original-style D3D11 swap chain"))return false;
-    MARGINS margins{-1};DwmExtendFrameIntoClientArea(window,&margins);
-    // Exact black is transparent; use the actual clear color (not the old typo '25').
-    if(!SetLayeredWindowAttributes(window,RGB(0,0,0),255,LWA_COLORKEY)){
-        Log("ERROR: layered transparency failed: Windows %lu",GetLastError());return false;
+    if(GraphicsError(hr,"DirectComposition flip swap chain")||!swap)return false;
+    // Route the swap chain through DirectComposition so DWM applies per-pixel
+    // alpha. This replaces SetLayeredWindowAttributes color-key transparency.
+    if(FAILED(hr=DCompositionCreateDevice(dxgi.Get(),IID_PPV_ARGS(&dcompDevice)))||
+        FAILED(hr=dcompDevice->CreateTargetForHwnd(window,TRUE,&dcompTarget))||
+        FAILED(hr=dcompDevice->CreateVisual(&dcompVisual))||
+        FAILED(hr=dcompVisual->SetContent(swap.Get()))||
+        FAILED(hr=dcompTarget->SetRoot(dcompVisual.Get()))||
+        FAILED(hr=dcompDevice->Commit())){
+        GraphicsError(hr,"DirectComposition visual setup");return false;
     }
-    Log("Original-style layered HWND overlay ready (%u x %u).",width,height);return true;
+    Log("DirectComposition flip overlay ready (%u x %u).",width,height);return true;
 }
 static bool CreateTarget(){ComPtr<ID3D11Texture2D> texture;return SUCCEEDED(swap->GetBuffer(0,IID_PPV_ARGS(&texture)))&&SUCCEEDED(device->CreateRenderTargetView(texture.Get(),nullptr,&target));}
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND,UINT,WPARAM,LPARAM);
@@ -2113,7 +2137,8 @@ static bool Project(const Wardogs::ProjectionContext& projection,Wardogs::Vector
 }
 static ImU32 PackedColor(ImVec4 color){
     auto packed=ImGui::ColorConvertFloat4ToU32(color);
-    // Exact black is the layered-window transparency key. Keep black outlines visible.
+    // Legacy from the color-key era: per-pixel alpha handles transparency now,
+    // but keep black outlines nudged off exact black so old captures compare equal.
     if((packed&0x00FFFFFF)==0&&(packed&0xFF000000))packed|=0x00010101;
     return packed;
 }
@@ -2376,6 +2401,30 @@ static bool CapturePng(const std::filesystem::path& path,bool opaque=false){
     auto format=GUID_WICPixelFormat32bppBGRA;if(FAILED(frame->SetPixelFormat(&format)))return false;
     return SUCCEEDED(frame->WritePixels(desc.Height,desc.Width*4,UINT(pixels.size()),pixels.data()))&&SUCCEEDED(frame->Commit())&&SUCCEEDED(encoder->Commit());
 }
+// Live camera refresh for the render thread. The motion stream captures the
+// camera at ~30 Hz and smoothing delays it further, so ESP trails fast flicks
+// even though player world positions barely move during that window. Re-read
+// just the camera block right before drawing and project with the freshest
+// view; player interpolation is untouched. Any failure keeps the streamed
+// camera for this frame.
+static void RefreshCamera(Wardogs::Frame& frame) {
+    if(!frame.valid||!processReady.load()||!Wardogs::Pointer(frame.cameraManager)||frame.cameraOffset<0)return;
+    static double lastRefresh=0;const double now=Seconds();
+    if(now-lastRefresh<0.005)return; // never let the GUI loop outpace the device
+    std::array<std::uint8_t,0x60> data{};DWORD got{};bool ok=false;
+    Dma::Transfer(true,[&]{
+        if(!Dma::vmm||!Dma::pid)return;
+        ok=VMMDLL_MemReadEx(Dma::vmm,Dma::pid,frame.cameraManager+frame.cameraOffset,data.data(),DWORD(data.size()),&got,VMMDLL_FLAG_NOCACHE)&&got==DWORD(data.size());
+    });
+    if(!ok)return;
+    lastRefresh=now;
+    Wardogs::Camera camera{};
+    std::memcpy(&camera.location,data.data()+0x10,24);
+    std::memcpy(&camera.rotation,data.data()+0x28,24);
+    std::memcpy(&camera.fov,data.data()+0x40,4);
+    if(!camera.location.Valid()||!camera.rotation.Valid(361)||std::abs(camera.rotation.x)>90||!std::isfinite(camera.fov)||camera.fov<=1||camera.fov>=160)return;
+    frame.camera=camera;
+}
 int main(int argc,char** argv){
     // Linker dependent-load flags protect startup imports before main runs.
     // This policy covers subsequent bare-name library loads, including ImGui.
@@ -2488,6 +2537,7 @@ int main(int argc,char** argv){
             auto [world,pawn]=snapshots->Identity();
             const auto targetTime=playback.Advance(renderNow,snapshots->Delay(.025,true),world,pawn);
             if(renderSettings.esp||(renderSettings.radar&&renderSettings.radarSmoothing))snapshots->SampleInto(frame,renderNow,.025,true,targetTime);
+            RefreshCamera(frame); // project with the live view; player smoothing untouched
         }
         if(radarTest){
             frame.players.resize(8);frame.camera.rotation.y=45.;
@@ -2503,12 +2553,9 @@ int main(int argc,char** argv){
         if(Menu(message,hz)&&!test)dirtyAt=Seconds();
         if(!test&&dirtyAt&&Seconds()-dirtyAt>1){std::lock_guard lock(stateMutex);SettingsFile(true);dirtyAt=0;}
         const bool blackBackground=GetSettings().blackBackground;
-        if(backgroundMode!=int(blackBackground)){
-            if(!SetLayeredWindowAttributes(window,RGB(0,0,0),255,blackBackground?LWA_ALPHA:LWA_COLORKEY)){
-                Log("ERROR: cannot switch overlay background, Windows error %lu",GetLastError());captureOk=false;running=false;break;
-            }
-            backgroundMode=int(blackBackground);Log("Overlay background: %s",blackBackground?"black":"transparent");
-        }
+        // Per-pixel alpha does the switch: the clear color below is all that
+        // changes between transparent and black-background modes now.
+        if(backgroundMode!=int(blackBackground)){backgroundMode=int(blackBackground);Log("Overlay background: %s",blackBackground?"black":"transparent");}
         ImGui::Render();const float clear[4]={0,0,0,blackBackground?1.f:0.f};context->OMSetRenderTargets(1,target.GetAddressOf(),nullptr);context->ClearRenderTargetView(target.Get(),clear);ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
         if(test&&frames==59)captureOk=CapturePng(std::filesystem::temp_directory_path()/L"WardogsLite-self-test.png",blackBackground)&&captureOk;
         if(GraphicsError(swap->Present(1,0),"Present")){captureOk=false;running=false;}
@@ -2545,7 +2592,7 @@ int main(int argc,char** argv){
         std::this_thread::sleep_until(start+std::chrono::duration<double>(1./120));
     }
     running=false;if(worker.joinable())worker.join();if(!test)SettingsFile(true);
-    ImGui_ImplDX11_Shutdown();ImGui_ImplWin32_Shutdown();ImGui::DestroyContext();target.Reset();swap.Reset();context.Reset();device.Reset();DestroyWindow(window);UnregisterClassW(wc.lpszClassName,wc.hInstance);timeEndPeriod(1);CoUninitialize();
+    ImGui_ImplDX11_Shutdown();ImGui_ImplWin32_Shutdown();ImGui::DestroyContext();target.Reset();dcompVisual.Reset();dcompTarget.Reset();dcompDevice.Reset();swap.Reset();context.Reset();device.Reset();DestroyWindow(window);UnregisterClassW(wc.lpszClassName,wc.hInstance);timeEndPeriod(1);CoUninitialize();
     if(backdrop){DestroyWindow(backdrop);UnregisterClassW(L"LiteTestBackdrop",wc.hInstance);DeleteObject(backdropBrush);}
     if(test)std::puts(captureOk?"PASS: 100-player motion, 719 continuous steps; UI/D3D capture; no DMA or settings files opened.":"UI capture failed");
     Log("Shutdown complete.");
