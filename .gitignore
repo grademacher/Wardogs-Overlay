@@ -9,3 +9,6 @@
 *.tlog/
 /build/
 /.test-output/
+/bin/Anchors.generated.h
+/bin/Offsets.generated.h
+/bin/WardogsLite-dump.txt
