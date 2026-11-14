@@ -40,6 +40,8 @@ namespace Wardogs::Offsets {
     inline constexpr std::uint64_t GameInstance = 0x0228; // SDK 516586: UWorld.OwningGameInstance (CppSDK\SDK\Engine_classes.hpp:12753)
     inline constexpr std::uint64_t GameInstanceAlt = 0x12C8;
     inline constexpr std::uint64_t WorldGameState = 0x01B0; // SDK 516586: UWorld.GameState (CppSDK\SDK\Engine_classes.hpp:12753)
+    inline constexpr std::uint64_t WorldPersistentLevel = 0x0030; // live-verified 2026-11-14 via --find-actors: level actor TArray validated against 11/11 roster pawns
+    inline constexpr std::uint64_t LevelActors = 0x00A0; // live-verified 2026-11-14 via --find-actors (2299 actors in-match)
     inline constexpr std::uint64_t GameStatePlayerArray = 0x02D0; // SDK 516586: AGameStateBase.PlayerArray (CppSDK\SDK\Engine_classes.hpp:33337)
     inline constexpr std::uint64_t UObjectClass = 0x10;
     inline constexpr std::uint64_t PawnPlayerState = 0x02D8; // SDK 516586: APawn.PlayerState (CppSDK\SDK\Engine_classes.hpp:27833)
