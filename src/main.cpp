@@ -2480,7 +2480,8 @@ static void GrenadeWorker(std::uint64_t base,std::stop_token stop){
     std::vector<std::uint64_t> actors;double lastList=0;std::size_t cursor=0;
     struct Track {Wardogs::Vector pos{};float fuse{};double updated{};};
     std::unordered_map<std::uint64_t,Track> live;
-    std::unordered_map<std::uint64_t,float> candidates;
+    struct Cand {float f1{},f2{};double when{};};
+    std::unordered_map<std::uint64_t,Cand> candidates;
     while(running&&!stop.stop_requested()){
         const auto opts=GetSettings();
         if(!opts.esp||!opts.grenades){
@@ -2516,29 +2517,54 @@ static void GrenadeWorker(std::uint64_t base,std::stop_token stop){
             }
         }
         if(actors.empty()){std::this_thread::sleep_for(std::chrono::milliseconds(500));continue;}
+        // Batch-prefetch the chunk's fuse pages in one scatter pass; per-actor
+        // reads afterwards are cache hits. (Individual reads each triggered a
+        // scatter round trip, stretching the full sweep to 5-10 s in testing —
+        // thrown grenades expired before their chunk came up.)
         const std::size_t chunk=actors.size()/10+1;
+        std::vector<std::uint64_t> chunkActors;chunkActors.reserve(chunk);
+        std::vector<Wardogs::Reader::Range> ranges;ranges.reserve(chunk);
         for(std::size_t n=0;n<chunk;++n){
             if(cursor>=actors.size())cursor=0;
             const auto a=actors[cursor++];
             if(live.count(a))continue;
-            std::array<std::uint8_t,0x330> buf{};
-            if(!reader.ReadRaw(a,buf.data(),buf.size()))continue;
-            float fuse;std::memcpy(&fuse,buf.data()+O::ProjectileFuseTime,sizeof(fuse));
-            if(!std::isfinite(fuse)||fuse<=0.05f||fuse>15)continue;
-            Wardogs::Vector pos;std::memcpy(&pos,buf.data()+O::ProjectilePositionA,sizeof(pos));
-            if(!pos.Valid())std::memcpy(&pos,buf.data()+O::ProjectilePositionB,sizeof(pos));
-            if(!pos.Valid()||(pos-localPos).Length()/100.>80)continue;
+            chunkActors.push_back(a);
+            ranges.push_back({a+0xF0,0x30}); // fuse pair +0xFC/+0x104 with margin
+        }
+        memory.Prefetch(ranges);
+        for(const auto a:chunkActors){
+            std::array<std::uint8_t,0x30> buf{};
+            if(!reader.ReadRaw(a+0xF0,buf.data(),buf.size()))continue;
+            float f1,f2;
+            std::memcpy(&f1,buf.data()+(O::ProjectileFuseTime-0xF0),sizeof(f1));
+            std::memcpy(&f2,buf.data()+(O::ProjectileFuseTimeAlt-0xF0),sizeof(f2));
+            // Twin-timer signature (live capture: both countdown together,
+            // 0.3-1.1 s apart). Kills single-float decoys like vehicle timers.
+            if(!std::isfinite(f1)||!std::isfinite(f2)||f1<=0.05f||f1>15||f2<=0.05f||f2>15)continue;
+            if(std::fabs(f1-f2)>3)continue;
             if(auto it=candidates.find(a);it!=candidates.end()){
-                const float previous=it->second;it->second=fuse;
-                if(fuse<previous-0.05f){live[a]={pos,fuse,now};candidates.erase(it);}
+                const auto& c=it->second;
+                const double dt=now-c.when;
+                const double r1=dt>0.01?(c.f1-f1)/dt:0,r2=dt>0.01?(c.f2-f2)/dt:0;
+                if(dt>0.05&&r1>0.5&&r1<1.5&&r2>0.5&&r2<1.5){ // both counting at ~1 s/s
+                    Wardogs::Vector pos{};
+                    std::array<std::uint8_t,0x330> full{};
+                    if(reader.ReadRaw(a,full.data(),full.size())){
+                        std::memcpy(&pos,full.data()+O::ProjectilePositionA,sizeof(pos));
+                        if(!pos.Valid())std::memcpy(&pos,full.data()+O::ProjectilePositionB,sizeof(pos));
+                    }
+                    if(pos.Valid()&&(pos-localPos).Length()/100.<=100)live[a]={pos,f1,now};
+                    candidates.erase(it);
+                }else if(dt>4)candidates.erase(it);
+                else it->second={f1,f2,now};
             }else{
                 if(candidates.size()>64)candidates.clear();
-                candidates[a]=fuse;
+                candidates[a]={f1,f2,now};
             }
         }
         for(auto it=live.begin();it!=live.end();){
             auto& t=it->second;
-            std::array<std::uint8_t,0x140> buf{};
+            std::array<std::uint8_t,0x330> buf{};
             float fuse=std::numeric_limits<float>::quiet_NaN();Wardogs::Vector pos{};
             if(reader.ReadRaw(it->first,buf.data(),buf.size())){
                 std::memcpy(&fuse,buf.data()+O::ProjectileFuseTime,sizeof(fuse));
@@ -2547,7 +2573,7 @@ static void GrenadeWorker(std::uint64_t base,std::stop_token stop){
             }
             const bool blast=!std::isfinite(fuse)||fuse<-2.f;
             const bool snapped=pos.Valid()&&(pos-t.pos).Length()/100.>100;
-            if(blast||snapped||now-t.updated>6){it=live.erase(it);continue;}
+            if(blast||snapped||now-t.updated>3){it=live.erase(it);continue;}
             if(pos.Valid())t.pos=pos;
             if(fuse<t.fuse)t.updated=now;
             t.fuse=fuse;++it;
