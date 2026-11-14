@@ -2486,7 +2486,7 @@ static void GrenadeWorker(std::uint64_t base,std::stop_token stop){
     namespace O=Wardogs::Offsets;
     std::uint64_t level=0;std::size_t arrayOffset=0;int listMisses=0,rejTwin=0,rejGap=0;double lastBeat=0;
     std::vector<std::uint64_t> actors;double lastList=0;std::size_t cursor=0;
-    struct Track {Wardogs::Vector pos{};float fuse{};double updated{};};
+    struct Track {Wardogs::Vector pos{};float fuse{};double updated{};std::uint64_t posOff{};};
     std::unordered_map<std::uint64_t,Track> live;
     struct Cand {float f1{},f2{};double when{};bool twin{};};
     std::unordered_map<std::uint64_t,Cand> candidates;
@@ -2549,15 +2549,28 @@ static void GrenadeWorker(std::uint64_t base,std::stop_token stop){
                 ?(r1>0.5&&r1<1.6&&r2>0.5&&r2<1.6)
                 :(r1>0.7&&r1<1.6));
             if(confirmed){
-                Wardogs::Vector pos{};
-                std::array<std::uint8_t,0x330> full{};
-                if(reader.ReadRaw(a,full.data(),full.size())){
-                    std::memcpy(&pos,full.data()+O::ProjectilePositionA,sizeof(pos));
-                    if(!pos.Valid())std::memcpy(&pos,full.data()+O::ProjectilePositionB,sizeof(pos));
+                // Position offset varies by grenade class (+0x108/+0x320 on one
+                // type, +0x500 on another — live 2026-11-14). Try all known
+                // offsets and keep whichever lands near the operator.
+                constexpr std::uint64_t posOffsets[]={O::ProjectilePositionA,O::ProjectilePositionB,O::ProjectilePositionC};
+                std::array<std::uint8_t,0x530> full{};
+                const bool got=reader.ReadRaw(a,full.data(),full.size());
+                Wardogs::Vector pos{};std::uint64_t posOff=0;double best=1e9;
+                if(got)for(const auto off:posOffsets){
+                    Wardogs::Vector p;std::memcpy(&p,full.data()+off,sizeof(p));
+                    if(!p.Valid())continue;
+                    const double d=(p-localPos).Length()/100.;
+                    if(d<best){best=d;pos=p;posOff=off;}
                 }
-                const double dist=pos.Valid()?(pos-localPos).Length()/100.:1e9;
-                if(dist<=100){Log("Grenades: LIVE 0x%llX fuse %.1f at %.0f m",static_cast<unsigned long long>(a),f1,dist);live[a]={pos,f1,now};}
-                else Log("Grenades: confirmed but rejected on position (%.0f m, valid=%d)",dist,pos.Valid()?1:0);
+                if(posOff&&best<=100){Log("Grenades: LIVE 0x%llX fuse %.1f at %.0f m (pos +0x%02llX)",static_cast<unsigned long long>(a),f1,best,static_cast<unsigned long long>(posOff));live[a]={pos,f1,now,posOff};}
+                else{
+                    Log("Grenades: confirmed but no near position (valid=%d)",got?1:0);
+                    if(got)for(const auto off:posOffsets){
+                        Wardogs::Vector p;std::memcpy(&p,full.data()+off,sizeof(p));
+                        Log("  +0x%02llX: %.0f,%.0f,%.0f %s",static_cast<unsigned long long>(off),p.x,p.y,p.z,p.Valid()?"valid":"invalid");
+                    }
+                    Log("  you at %.0f,%.0f,%.0f",localPos.x,localPos.y,localPos.z);
+                }
                 it=candidates.erase(it);continue;
             }
             if(dt>4){Log("Grenades: candidate 0x%llX dropped (rates %.2f/%.2f twin=%d)",static_cast<unsigned long long>(a),r1,r2,c.twin?1:0);it=candidates.erase(it);continue;}
@@ -2598,12 +2611,11 @@ static void GrenadeWorker(std::uint64_t base,std::stop_token stop){
         }
         for(auto it=live.begin();it!=live.end();){
             auto& t=it->second;
-            std::array<std::uint8_t,0x330> buf{};
+            std::array<std::uint8_t,0x530> buf{};
             float fuse=std::numeric_limits<float>::quiet_NaN();Wardogs::Vector pos{};
             if(reader.ReadRaw(it->first,buf.data(),buf.size())){
                 std::memcpy(&fuse,buf.data()+O::ProjectileFuseTime,sizeof(fuse));
-                std::memcpy(&pos,buf.data()+O::ProjectilePositionA,sizeof(pos));
-                if(!pos.Valid())std::memcpy(&pos,buf.data()+O::ProjectilePositionB,sizeof(pos));
+                std::memcpy(&pos,buf.data()+t.posOff,sizeof(pos));
             }
             const bool blast=!std::isfinite(fuse)||fuse<-2.f;
             const bool snapped=pos.Valid()&&(pos-t.pos).Length()/100.>100;

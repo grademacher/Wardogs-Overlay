@@ -48,6 +48,7 @@ namespace Wardogs::Offsets {
     inline constexpr std::uint64_t ProjectileFuseTimeAlt = 0x0104; // live-verified 2026-11-14: second countdown float, same behavior
     inline constexpr std::uint64_t ProjectilePositionA = 0x0108; // live-verified 2026-11-14: replicated position copy on the actor struct (flight tracked 46-60 m at 10 Hz)
     inline constexpr std::uint64_t ProjectilePositionB = 0x0320; // live-verified 2026-11-14: second position copy
+    inline constexpr std::uint64_t ProjectilePositionC = 0x0500; // live-verified 2026-11-14 (first match's grenade type): position offset varies by grenade class — try all three
     inline constexpr bool ProjectileOffsetsVerified = true;
     inline constexpr std::uint64_t GameStatePlayerArray = 0x02D0; // SDK 516586: AGameStateBase.PlayerArray (CppSDK\SDK\Engine_classes.hpp:33337)
     inline constexpr std::uint64_t UObjectClass = 0x10;
