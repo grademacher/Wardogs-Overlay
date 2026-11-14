@@ -37,7 +37,8 @@ struct Settings {
     bool esp=true,box=true,skeleton=true,distance=true,team=true,downed=false,indicator=true,health=true;
     bool names=true,weapon=false,playerValue=false,blackBackground=true,map=false,compactLabels=false;
     bool radar=true,radarSmoothing=true,radarDowned=false,snaplines=false;
-    int radarRange=200,radarSize=240;
+    bool skeletonArms=true,skeletonHands=true,skeletonFeet=false;
+    int radarRange=200,radarSize=240,radarX=0,radarY=0;
     int range=1000,indicatorRange=300,mapRange=1000,snaplineFreeZone=200;
     int motionHz=30;
     std::array<ImVec4,ColorCount> colors{{
@@ -117,6 +118,7 @@ static void SettingsFile(bool save) {
     boolean(L"Distance",settings.distance);boolean(L"TeamCheck",settings.team);boolean(L"ShowDowned",settings.downed);
     boolean(L"Indicator",settings.indicator);boolean(L"HealthBar",settings.health);boolean(L"PlayerNames",settings.names);boolean(L"CurrentWeapon",settings.weapon);boolean(L"PlayerValue",settings.playerValue);
     boolean(L"Radar",settings.radar);boolean(L"RadarSmoothing",settings.radarSmoothing);boolean(L"RadarDowned",settings.radarDowned);boolean(L"CompactLabels",settings.compactLabels);boolean(L"Snaplines",settings.snaplines);
+    boolean(L"SkeletonArms",settings.skeletonArms);boolean(L"SkeletonHands",settings.skeletonHands);boolean(L"SkeletonFeet",settings.skeletonFeet);
     for(int i=0;i<ColorCount;++i){
         wchar_t value[32];swprintf_s(value,L"%08X",ImGui::ColorConvertFloat4ToU32(settings.colors[i]));
         if(save)WritePrivateProfileStringW(L"Colors",colorKeys[i],value,configPath.c_str());
@@ -133,6 +135,7 @@ static void SettingsFile(bool save) {
     };
     number(L"MapRange",settings.mapRange,1,1000);number(L"PlayerRange",settings.range,1,1000);number(L"IndicatorRange",settings.indicatorRange,50,1000);number(L"SnaplineFreeZone",settings.snaplineFreeZone,0,1000);number(L"MotionHz",settings.motionHz,10,60);
     number(L"RadarRange",settings.radarRange,10,1000);number(L"RadarSize",settings.radarSize,160,400);
+    number(L"RadarX",settings.radarX,0,100);number(L"RadarY",settings.radarY,0,100);
 }
 static void Pause(std::chrono::milliseconds time){
     auto end=Clock::now()+time;
@@ -2565,7 +2568,17 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
             ClearLabel(draw,{c.x,labelY},label,color(DistanceColor),outline,labelSize,compact);
         }
         if(meters>opts.range)continue;
+        // Bone-group filter: slots 8/9/16/17 = feet+toes, 13/21 = hands,
+        // 10-12/18-20 = arms (clav/uarm/larm). The box bottom still uses the
+        // foot slots regardless — this only affects drawn segments.
+        auto boneGroup=[&](int slot){
+            if(slot==8||slot==9||slot==16||slot==17)return 2; // feet
+            if(slot==13||slot==21)return 3; // hands
+            if(slot>=10&&slot<=21)return 1; // arms
+            return 0;};
         if(opts.skeleton)for(auto& edge:edges){
+            const int group=std::max(boneGroup(edge[0]),boneGroup(edge[1]));
+            if((group==2&&!opts.skeletonFeet)||(group==3&&!opts.skeletonHands)||(group==1&&!opts.skeletonArms))continue;
             if(!p.boneValid[edge[0]]||!p.boneValid[edge[1]])continue;
             double ax{},ay{},bx{},by{};
             if(projection.ProjectSegment(p.bones[edge[0]],p.bones[edge[1]],ax,ay,bx,by)){
@@ -2616,15 +2629,22 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
     }
     recentLabelPlayers=labelPlayers;
 }
+// Radar position is a percentage of the free screen area (0/0 = top-left,
+// 100/100 = bottom-right) so the widget can be parked anywhere — including
+// away from the in-game chat box it overlapped at the default corner.
+static ImVec2 RadarCenter(const Settings& opts,float width,float height,float radius){
+    return {24.f+radius+std::max(0.f,width-48.f-2*radius)*(opts.radarX/100.f),
+            48.f+radius+std::max(0.f,height-72.f-2*radius)*(opts.radarY/100.f)};
+}
 static void DrawRadar(const Wardogs::Frame* frame,const Settings& opts,float width,float height){
     if(!opts.radar)return;
     const float size=std::min(float(opts.radarSize),std::min(width-48.f,height-100.f));
     if(size<100)return;
     const float radius=size*.5f,plotRadius=radius-7.f;
-    const ImVec2 center{24.f+radius,48.f+radius};
+    const ImVec2 center=RadarCenter(opts,width,height,radius);
     auto draw=ImGui::GetBackgroundDrawList();
     const auto border=IM_COL32(117,149,176,230),grid=IM_COL32(117,149,176,95);
-    draw->AddText({24,24},IM_COL32(225,235,245,255),"RADAR");
+    draw->AddText({center.x-radius,center.y-radius-24},IM_COL32(225,235,245,255),"RADAR");
     draw->AddCircleFilled(center,radius,IM_COL32(12,19,29,245),96);
     draw->AddCircle(center,radius,border,96,1.5f);
     draw->AddCircle(center,plotRadius*.5f,grid,64);
@@ -2637,8 +2657,11 @@ static void DrawRadar(const Wardogs::Frame* frame,const Settings& opts,float wid
             if(!Wardogs::Radar::Visible(*frame,player,opts.radarDowned))continue;
             double x{},y{};if(!projection.Project(player.position,x,y))continue;
             const ImVec2 point{center.x+float(x)*plotRadius,center.y+float(y)*plotRadius};
-            draw->AddCircleFilled(point,5.f,IM_COL32(1,1,1,255),12);
-            draw->AddCircleFilled(point,3.5f,player.downed?PackedColor(opts.colors[DownedColor]):IM_COL32(255,95,105,255),12);
+            // Border ring uses the ESP outline color (thick enough to read as a
+            // deliberate edge at any rotation; the old hardcoded near-black 5px
+            // ring shimmered against the fill during camera rotation).
+            draw->AddCircleFilled(point,5.5f,PackedColor(opts.colors[OutlineColor]),16);
+            draw->AddCircleFilled(point,3.5f,player.downed?PackedColor(opts.colors[DownedColor]):IM_COL32(255,95,105,255),16);
         }
         // Fixed up-pointing arrow: the plot rotates with the selected frame's yaw.
         draw->AddTriangleFilled({center.x,center.y-8},{center.x-5,center.y+5},{center.x+5,center.y+5},IM_COL32(105,220,255,255));
@@ -2646,13 +2669,20 @@ static void DrawRadar(const Wardogs::Frame* frame,const Settings& opts,float wid
     char label[64];
     if(ready)std::snprintf(label,sizeof(label),"%d m / %s",opts.radarRange,opts.radarSmoothing?"Smoothed":"Latest");
     else std::snprintf(label,sizeof(label),"Waiting for position");
-    draw->AddText({24,center.y+radius+8},IM_COL32(225,235,245,255),label);
+    draw->AddText({center.x-radius,center.y+radius+8},IM_COL32(225,235,245,255),label);
 }
 static bool Menu(const std::string& message,float hz){
     if(!menu)return false;bool changed=false;Settings edit=GetSettings();
     ImGui::SetNextWindowSizeConstraints({430,0},{430,std::max(300.f,ImGui::GetIO().DisplaySize.y-60)});
     ImGui::SetNextWindowSize({430,0},ImGuiCond_Always);
-    const float menuX=edit.radar?std::min(float(edit.radarSize+48),std::max(30.f,ImGui::GetIO().DisplaySize.x-450.f)):30.f;
+    // Keep the menu clear of the radar only when the radar actually sits in
+    // the menu's top-left region; a moved radar frees the default spot.
+    float menuX=30.f;
+    if(edit.radar){
+        const float radius=edit.radarSize*.5f;
+        const ImVec2 rc=RadarCenter(edit,ImGui::GetIO().DisplaySize.x,ImGui::GetIO().DisplaySize.y,radius);
+        if(rc.x-radius<480.f&&rc.y-radius<360.f)menuX=std::min(rc.x+radius+10.f,std::max(30.f,ImGui::GetIO().DisplaySize.x-450.f));
+    }
     ImGui::SetNextWindowPos({menuX,30},ImGuiCond_FirstUseEver);
     ImGui::Begin("WARDOGS LITE",nullptr,ImGuiWindowFlags_NoCollapse|ImGuiWindowFlags_AlwaysAutoResize);
     ImGui::TextColored({.35f,.85f,1.f,1.f},"WARDOGS / LITE");
@@ -2663,6 +2693,12 @@ static bool Menu(const std::string& message,float hz){
     ImGui::Spacing();changed|=ImGui::Checkbox("Enable ESP",&edit.esp);ImGui::SeparatorText("Player visuals");
     changed|=ImGui::Checkbox("Black background",&edit.blackBackground);
     changed|=ImGui::Checkbox("Box",&edit.box);ImGui::SameLine(215);changed|=ImGui::Checkbox("Skeleton",&edit.skeleton);
+    if(edit.skeleton){
+        ImGui::Indent(16);ImGui::TextDisabled("Skeleton detail:");ImGui::SameLine();
+        changed|=ImGui::Checkbox("Arms",&edit.skeletonArms);ImGui::SameLine();
+        changed|=ImGui::Checkbox("Hands",&edit.skeletonHands);ImGui::SameLine();
+        changed|=ImGui::Checkbox("Feet",&edit.skeletonFeet);ImGui::Unindent(16);
+    }
     changed|=ImGui::Checkbox("Distance",&edit.distance);ImGui::SameLine(215);changed|=ImGui::Checkbox("Team check",&edit.team);
     changed|=ImGui::Checkbox("Player names",&edit.names);
     changed|=ImGui::Checkbox("Compact labels (faster)",&edit.compactLabels);
@@ -2698,6 +2734,9 @@ static bool Menu(const std::string& message,float hz){
         ImGui::TextWrapped(edit.radarSmoothing?"Smooth movement adds some delay.":"Latest readings respond sooner but may look stepped.");
         changed|=ImGui::SliderInt("Radar range",&edit.radarRange,10,1000,"%d m",ImGuiSliderFlags_AlwaysClamp);
         changed|=ImGui::SliderInt("Radar size",&edit.radarSize,160,400,"%d px",ImGuiSliderFlags_AlwaysClamp);
+        changed|=ImGui::SliderInt("Radar position X",&edit.radarX,0,100,"%d%%",ImGuiSliderFlags_AlwaysClamp);
+        changed|=ImGui::SliderInt("Radar position Y",&edit.radarY,0,100,"%d%%",ImGuiSliderFlags_AlwaysClamp);
+        if(ImGui::IsItemHovered())ImGui::SetTooltip("0/0 = top-left corner, 100/100 = bottom-right.");
         changed|=ImGui::Checkbox("Show downed enemies",&edit.radarDowned);
         ImGui::TextWrapped("Top follows your camera. Range is horizontal distance. Only confirmed enemies are shown.");
         ImGui::EndTabItem();
