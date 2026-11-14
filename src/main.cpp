@@ -2646,6 +2646,109 @@ static int WatchSpectateMode(int argc,char** argv){
     if(ranked.empty())Log("no offset correlated with marks; extend the session or verify the partner was actually spectating you.");
     return 0;
 }
+// --dump-vehicles: vehicle ESP survey. Finds persistent actors (two samples
+// 2 s apart, roster pawns excluded) that carry a skeletal-mesh-like component
+// (validated via the known SkinnedAsset/RawRefBoneInfo offsets — the same
+// shape Reader::Map trusts for player meshes). Groups hits by class pointer
+// and prints per-class geometry: bone count, reference-pose bounds, and the
+// extremity bones (wheels/corners) a simplified cage render would use. This
+// is the name-independent vehicle detector: players' pawns are excluded, so
+// whatever clusters remain (cars, turrets, drones) are the vehicle classes.
+static int DumpVehiclesMode(int argc,char** argv){
+    int maxActors=20000;
+    for(int i=2;i<argc;++i){
+        const std::string_view arg(argv[i]);
+        if(arg.starts_with("--max="))maxActors=std::atoi(std::string(arg.substr(6)).c_str());
+    }
+    const std::uint64_t base=AttachGame();
+    if(!base)return 1;
+    VmmGuard guard;
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
+        [&](const auto& ranges){memory.Prefetch(ranges);});
+    namespace O=Wardogs::Offsets;
+    memory.Clear();
+    auto frame=reader.Capture(true,1000.0,true,false);
+    if(!frame.valid){Log("ERROR: roster unreadable (enter a match).");return 1;}
+    std::unordered_set<std::uint64_t> pawns;
+    for(const auto& p:frame.players)if(p.pawn)pawns.insert(p.pawn);
+    const auto world=reader.Ptr(base+O::GWorld);
+    const auto path=FindActorArray(reader,world,{pawns.begin(),pawns.end()});
+    if(path.pawnHits<3){Log("ERROR: actor array not found (run --find-actors first).");return 1;}
+    const auto level=reader.Ptr(world+path.levelOffset);
+    auto snapshot=[&]{
+        Wardogs::Array arr{};std::unordered_set<std::uint64_t> out;
+        if(level&&reader.Read(level+path.arrayOffset,arr)&&Wardogs::Pointer(arr.data)&&arr.count>0&&arr.count<100000){
+            const int take=std::min(arr.count,maxActors);
+            std::vector<std::uint64_t> entries(take);
+            if(reader.ReadRaw(arr.data,entries.data(),take*8))out.insert(entries.begin(),entries.end());
+        }
+        return out;
+    };
+    const auto first=snapshot();
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    const auto second=snapshot();
+    std::vector<std::uint64_t> persistent;
+    for(const auto a:first)if(a&&second.count(a)&&!pawns.count(a))persistent.push_back(a);
+    Log("%zu persistent non-pawn actors (of %zu); probing for skeletal meshes...",persistent.size(),first.size());
+    struct Hit {std::uint64_t actor,cls,mesh;std::size_t meshOffset;int bones;Wardogs::Vector lo,hi;};
+    std::vector<Hit> hits;
+    int probed=0;
+    for(const auto actor:persistent){
+        if(!running)break;
+        if(++probed%500==0)Log("  probed %d/%zu, %zu hits",probed,persistent.size(),hits.size());
+        std::array<std::uint64_t,0x600/8> slab{};
+        if(!reader.ReadRaw(actor,slab.data(),sizeof(slab)))continue;
+        for(std::size_t o=0x200/8;o<slab.size();++o){ // components live past the UObject header region
+            const auto comp=slab[o];
+            if(comp<0x10000||comp>=0x800000000000)continue;
+            auto asset=reader.Ptr(comp+O::SkinnedAsset);
+            if(!asset)asset=reader.Ptr(comp+0x5A8);
+            if(!asset)continue;
+            Wardogs::Array info{};
+            if(!reader.Read(asset+O::RawRefBoneInfo,info)||!Wardogs::Pointer(info.data)||info.count<16||info.count>1024||info.capacity<info.count)continue;
+            Wardogs::Array refPose{};
+            std::vector<Wardogs::Vector> component;
+            if(reader.Read(asset+O::RawRefBoneInfo+0x10,refPose)&&Wardogs::Pointer(refPose.data)&&refPose.count==info.count){
+                struct Info {std::uint32_t name,number;std::int32_t parent;};
+                std::vector<Info> infos(info.count);
+                std::vector<Wardogs::Transform> local(refPose.count);
+                if(reader.ReadRaw(info.data,infos.data(),infos.size()*sizeof(Info))&&
+                   reader.ReadRaw(refPose.data,local.data(),local.size()*sizeof(Wardogs::Transform))){
+                    component.resize(info.count);
+                    for(int i=0;i<info.count;++i){
+                        if(infos[i].parent>=i||infos[i].parent<-1){component.clear();break;}
+                        Wardogs::Vector p=local[i].translation;
+                        for(int parent=infos[i].parent;parent>=0;parent=infos[parent].parent)
+                            p=local[parent].Apply(p);
+                        component[i]=p;
+                    }
+                }
+            }
+            Hit hit{actor,reader.Ptr(actor+0x10),comp,o*8,info.count,{1e9,1e9,1e9},{-1e9,-1e9,-1e9}};
+            for(const auto& p:component){
+                hit.lo.x=std::min(hit.lo.x,p.x);hit.lo.y=std::min(hit.lo.y,p.y);hit.lo.z=std::min(hit.lo.z,p.z);
+                hit.hi.x=std::max(hit.hi.x,p.x);hit.hi.y=std::max(hit.hi.y,p.y);hit.hi.z=std::max(hit.hi.z,p.z);
+            }
+            hits.push_back(hit);
+            break; // one mesh per actor is enough
+        }
+    }
+    Log("== %zu actors with skeletal meshes; grouped by class ==",hits.size());
+    std::unordered_map<std::uint64_t,std::vector<const Hit*>> byClass;
+    for(const auto& h:hits)byClass[h.cls].push_back(&h);
+    std::vector<std::pair<std::uint64_t,int>> classes;
+    for(const auto& [c,v]:byClass)classes.push_back({c,int(v.size())});
+    std::sort(classes.begin(),classes.end(),[](const auto& a,const auto& b){return a.second>b.second;});
+    for(const auto& [cls,n]:classes){
+        const auto& v=byClass[cls];const auto* h=v.front();
+        Log("class 0x%llX x%d | bones %d | mesh at actor+0x%03zX | bounds x[%.0f..%.0f] y[%.0f..%.0f] z[%.0f..%.0f] cm",
+            static_cast<unsigned long long>(cls),n,h->bones,h->meshOffset,
+            h->lo.x,h->hi.x,h->lo.y,h->hi.y,h->lo.z,h->hi.z);
+    }
+    if(hits.empty())Log("no skeletal-mesh actors found; vehicles may use static meshes (needs a bounds-based detector instead).");
+    return 0;
+}
 // --find-anchors: re-derive GNames/GUObjectArray/GWorld/GEngine from the live
 // process after a game update (read-only DMA). Optional --gnames=0x... skips
 // the signature scan when the pool RVA is already known.
@@ -3224,6 +3327,7 @@ int main(int argc,char** argv){
     if(argc>1&&std::string_view(argv[1])=="--find-actors") return FindActorsMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--watch-projectiles") return WatchProjectilesMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--watch-spectate") return WatchSpectateMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--dump-vehicles") return DumpVehiclesMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--find-teams") return FindTeamsMode(argc,argv);
     if(argc>1&&(std::string_view(argv[1])=="--verify-anchors"||std::string_view(argv[1])=="--dump-offsets"))
         return DumpMode(std::string_view(argv[1])=="--dump-offsets",argc,argv);
