@@ -2478,17 +2478,30 @@ static int FindActorsMode(int argc,char** argv){
     Log("record these in Offsets.h as WorldPersistentLevel / LevelActors.");
     return 0;
 }
-// --watch-projectiles: grenade/mortar discovery. Watches the level actor list
-// for spawns; the operator presses F8 the moment the cooperative partner
-// throws/fires, and actors spawned in [mark-1s, mark+3s] are tracked at 10 Hz
-// (class pointer, world position, memory slab). On despawn the tool reports
-// lifetime, displacement, ballistic fit, and float fields that counted down
-// toward the despawn moment — the fuse-timer candidates.
+// --watch-projectiles: grenade/mortar discovery via MOTION, not spawns. Live
+// finding 2026-11-14: grenades never appear as new pointers in the level actor
+// list — the game pools projectile actors and toggles them, so spawn-diff
+// detection sees nothing. Pooled grenades still teleport from the pool to the
+// thrower and fly ballistically, so this mode tracks every non-pawn actor's
+// position and flags anything that starts moving >5 m/s. Movers near the
+// operator get 10 Hz slab captures; when motion stops (detonation/rest),
+// float fields that counted down monotonically are reported as fuse-timer
+// candidates. F8 marks are logged for timeline correlation but are no longer
+// required for tracking.
 static int WatchProjectilesMode(int argc,char** argv){
-    int seconds=300;
+    int seconds=300;double radius=60;std::uint64_t hotClass=0;std::uint64_t hotPosOff=0x500;
     for(int i=2;i<argc;++i){
         const std::string_view arg(argv[i]);
         if(arg.starts_with("--seconds="))seconds=std::atoi(std::string(arg.substr(10)).c_str());
+        if(arg.starts_with("--radius="))radius=std::atof(std::string(arg.substr(9)).c_str());
+        if(arg.starts_with("--class=")){
+            const std::string value(arg.substr(8));char* end=nullptr;
+            hotClass=std::strtoull(value.c_str(),&end,16);
+        }
+        if(arg.starts_with("--posoff=")){
+            const std::string value(arg.substr(9));char* end=nullptr;
+            hotPosOff=std::strtoull(value.c_str(),&end,16);
+        }
     }
     const std::uint64_t base=AttachGame();
     if(!base)return 1;
@@ -2500,33 +2513,73 @@ static int WatchProjectilesMode(int argc,char** argv){
     memory.Clear();
     auto frame=reader.Capture(true,1000.0,true,false);
     if(!frame.valid){Log("ERROR: roster unreadable (enter a match).");return 1;}
-    std::vector<std::uint64_t> pawns;
-    for(const auto& p:frame.players)if(p.pawn)pawns.push_back(p.pawn);
+    std::unordered_set<std::uint64_t> pawns;
+    for(const auto& p:frame.players)if(p.pawn)pawns.insert(p.pawn);
     const auto world=reader.Ptr(base+O::GWorld);
-    const auto path=FindActorArray(reader,world,pawns);
+    const auto path=FindActorArray(reader,world,{pawns.begin(),pawns.end()});
     if(path.pawnHits<3){Log("ERROR: actor array not found (run --find-actors first).");return 1;}
     const auto level=reader.Ptr(world+path.levelOffset);
-    Log("actor array live: World+0x%02zX/level+0x%02zX, %d actors. Watching %d s.",path.levelOffset,path.arrayOffset,path.count,seconds);
-    Log("PROTOCOL: partner calls the throw, you press F8 as the grenade leaves their hand. Repeat 3-5 times.");
-    constexpr std::size_t slabSize=0x400,slotCount=slabSize/4;
+    Log("actor array live: World+0x%02zX/level+0x%02zX, %d actors. Watching %d s, motion radius %.0f m.",path.levelOffset,path.arrayOffset,path.count,seconds,radius);
+    Log("PROTOCOL: throw grenades as normal; anything that starts moving near you is logged and slabbed automatically. F8 optional (timeline marks).");
+    constexpr std::size_t slabSize=0x600,slotCount=slabSize/4;
     struct Tracked {
-        std::uint64_t cls{};double spawnedAt{};Wardogs::Vector first{},last{};
-        std::vector<std::array<float,slotCount>> slabs;std::vector<double> slabTimes;int samples{};
+        std::uint64_t cls{};double started{};Wardogs::Vector first{},last{};
+        std::vector<std::array<float,slotCount>> slabs;int samples{};
+        std::uint64_t posAddr{}; // pooled-projectile path: read position from the struct field directly
     };
     std::unordered_map<std::uint64_t,Tracked> tracked;
+    auto finalize=[&](std::uint64_t a,Tracked& t,double now,const char* reason){
+        const double life=now-t.started;
+        const double dist=(t.last-t.first).Length()/100.;
+        Log("%s 0x%llX class 0x%llX | %.1f s | moved %.1f m | samples %d",reason,
+            static_cast<unsigned long long>(a),static_cast<unsigned long long>(t.cls),life,dist,t.samples);
+        if(t.slabs.size()<3)return;
+        int reported=0;
+        for(std::size_t slot=0;slot<slotCount&&reported<8;++slot){
+            const float first=t.slabs.front()[slot],lastv=t.slabs.back()[slot];
+            if(!std::isfinite(first)||!std::isfinite(lastv)||first<=0.1f||first>1e5f)continue;
+            if(lastv>=first*0.5f)continue;
+            bool monotonic=true;
+            for(std::size_t k=1;k<t.slabs.size();++k)
+                if(t.slabs[k][slot]>t.slabs[k-1][slot]+first*0.05f){monotonic=false;break;}
+            if(monotonic){Log("  fuse candidate +0x%03zX: %.2f -> %.2f over %.1f s",slot*4,first,lastv,life);++reported;}
+        }
+        if(!reported)Log("  no clean countdown floats; check slab manually via --probe-addr");
+    };
+    struct ActorInfo {std::uint64_t root{},cls{};Wardogs::Vector pos{};bool primed{},moving{};double moveStart{};Wardogs::Vector moveFrom{};int fastSamples{};double traveled{};double lastSample{};};
+    std::unordered_map<std::uint64_t,ActorInfo> table;
+    std::unordered_map<std::uint64_t,ActorInfo>::iterator scanCursor=table.end();
     std::unordered_set<std::uint64_t> previous;
-    std::vector<std::pair<double,std::uint64_t>> pending; // mark window end -> 0
-    std::vector<double> marks;
-    bool f8Held=false;double lastBeat=0,lastList=0;
+    Wardogs::Vector localPos=frame.local.position;
+    bool f8Held=false;double lastBeat=0,lastList=0,lastRoster=0,watchNearUntil=0,markAt=0,lastHotDiag=0;
+    std::vector<double> pendingScans;
+    // Post-scan candidates are promoted straight into `tracked` (see addWatch).
     const auto deadline=Clock::now()+std::chrono::seconds(seconds);
     while(running&&Clock::now()<deadline){
         const double now=Seconds();
         const bool f8=(GetAsyncKeyState(VK_F8)&0x8000)!=0;
-        if(f8&&!f8Held){marks.push_back(now);Log("MARK: throw at t=%.1f",now);}
+        if(f8&&!f8Held){
+            Log("MARK: throw at t=%.1f",now);
+            watchNearUntil=now+3;markAt=now;pendingScans={0.3,1.0,1.8};
+            if(hotClass){int n=0;for(const auto& [a,info]:table)if(info.cls==hotClass)++n;
+                Log("  hot-class actors currently in table: %d",n);}
+            int nearCount=0;
+            for(const auto& [a,info]:table){
+                if(!info.root||!info.primed)continue;
+                const double d=(info.pos-localPos).Length()/100.;
+                if(d>25)continue;
+                if(nearCount++<10)Log("  near actor class 0x%llX at %.1f m",static_cast<unsigned long long>(info.cls),d);
+            }
+            Log("  %d rooted non-pawn actors within 25 m",nearCount);
+        }
         f8Held=f8;
-        // prune old marks
-        while(!marks.empty()&&marks.front()<now-30)marks.erase(marks.begin());
-        if(now-lastList>=0.5){ // actor list diff at 2 Hz (cheap; positions at 10 Hz below)
+        if(now-lastRoster>=2){ // refresh local position + roster pawns
+            lastRoster=now;memory.Clear();
+            frame=reader.Capture(true,1000.0,true,false);
+            if(frame.valid){localPos=frame.local.position;pawns.clear();
+                for(const auto& p:frame.players)if(p.pawn)pawns.insert(p.pawn);}
+        }
+        if(now-lastList>=0.5){
             lastList=now;
             Wardogs::Array arr{};
             if(level&&reader.Read(level+path.arrayOffset,arr)&&Wardogs::Pointer(arr.data)&&arr.count>0&&arr.count<100000){
@@ -2534,52 +2587,158 @@ static int WatchProjectilesMode(int argc,char** argv){
                 std::vector<std::uint64_t> entries(take);
                 if(reader.ReadRaw(arr.data,entries.data(),take*8)){
                     std::unordered_set<std::uint64_t> current(entries.begin(),entries.end());
-                    const bool marked=!marks.empty()&&now-marks.back()<=3.0;
-                    for(const auto a:current)if(!previous.count(a)&&marked&&a){
-                        auto& t=tracked[a];t.spawnedAt=now;
-                        if(const auto root=reader.Ptr(a+O::ActorRootComponent))
-                            reader.Read(root+O::SceneRelativeLocation,t.first);
-                        t.last=t.first;
+                    // Root pointers + class for newly seen actors (one-time reads).
+                    for(const auto a:current){
+                        if(!a||table.count(a)||pawns.count(a))continue;
+                        auto& info=table[a];
+                        info.cls=reader.Ptr(a+0x10);
+                        if(const auto root=reader.Ptr(a+O::ActorRootComponent))info.root=root;
                     }
-                    for(auto it=tracked.begin();it!=tracked.end();){
-                        if(!current.count(it->first)){
-                            auto& t=it->second;
-                            const double life=now-t.spawnedAt;
-                            const double dist=(t.last-t.first).Length()/100.;
-                            Log("despawn 0x%llX class 0x%llX | life %.1f s | moved %.1f m | samples %d",
-                                static_cast<unsigned long long>(it->first),static_cast<unsigned long long>(t.cls),life,dist,t.samples);
-                            if(t.slabs.size()>=3){
-                                int reported=0;
-                                for(std::size_t slot=0;slot<slotCount&&reported<8;++slot){
-                                    const float first=t.slabs.front()[slot],lastv=t.slabs.back()[slot];
-                                    if(!std::isfinite(first)||!std::isfinite(lastv)||first<=0.1f||first>1e5f)continue;
-                                    if(lastv>=first*0.5f)continue;
-                                    bool monotonic=true;
-                                    for(std::size_t k=1;k<t.slabs.size();++k)
-                                        if(t.slabs[k][slot]>t.slabs[k-1][slot]+first*0.05f){monotonic=false;break;}
-                                    if(monotonic){Log("  fuse candidate +0x%03zX: %.2f -> %.2f over %.1f s",slot*4,first,lastv,life);++reported;}
-                                }
-                                if(!reported)Log("  no clean countdown floats; check slab manually via --probe-addr");
-                            }
-                            it=tracked.erase(it);
-                        }else ++it;
+                    for(auto it=tracked.begin();it!=tracked.end();){ // vanished while tracked
+                        if(!current.count(it->first)){finalize(it->first,it->second,now,"vanished");it=tracked.erase(it);}else ++it;
                     }
                     previous=std::move(current);
                 }
             }
+            scanCursor=table.begin(); // diff may have rehashed the table
         }
-        for(auto& [a,t]:tracked){ // 10 Hz position + slab for tracked actors
-            if(!t.cls)t.cls=reader.Ptr(a+0x10);
-            if(const auto root=reader.Ptr(a+O::ActorRootComponent))reader.Read(root+O::SceneRelativeLocation,t.last);
+        // Chunked position pass: ~1/5 of the table per tick. A full sweep still
+        // takes ~0.5 s, but the 10 Hz tracked sampling below never starves
+        // behind thousands of reads in a single tick.
+        if(!table.empty()){
+            const std::size_t chunk=table.size()/5+1;
+            auto it=scanCursor;
+            for(std::size_t n=0;n<chunk;++n){
+                if(it==table.end())it=table.begin();
+                auto& [a,info]=*it;++it;
+                if(!info.root)continue;
+                Wardogs::Vector pos{};
+                if(!reader.Read(info.root+O::SceneRelativeLocation,pos)||!pos.Valid())continue;
+                const double adt=info.lastSample?now-info.lastSample:0;
+                info.lastSample=now;
+                if(!info.primed||adt<=0){info.pos=pos;info.primed=true;continue;}
+                const double delta=(pos-info.pos).Length()/100.;
+                if(delta>1&&now<watchNearUntil){ // diagnostic: anything near the operator that budged after a mark
+                    const double d=(pos-localPos).Length()/100.;
+                    if(d<30)Log("near-mover class 0x%llX delta %.1f m at %.0f m from you",static_cast<unsigned long long>(info.cls),delta,d);
+                }
+                if(delta>100){info.pos=pos;info.moving=false;info.fastSamples=0;info.traveled=0;continue;} // teleport, not motion
+                const double speed=delta/std::max(0.05,adt);
+                if(speed>=5&&speed<=60){ // plausible thrown/fired projectile band
+                    info.traveled+=delta;
+                    if(!info.moving&&++info.fastSamples>=2){ // sustained motion only
+                        info.moving=true;info.moveStart=now;info.moveFrom=pos;
+                        const double nearDist=(pos-localPos).Length()/100.;
+                        Log("motion start class 0x%llX at %.0f,%.0f,%.0f | %.0f m/s | %.0f m from you%s",
+                            static_cast<unsigned long long>(info.cls),pos.x,pos.y,pos.z,speed,nearDist,
+                            nearDist<=radius?" -> TRACKING":"");
+                        if(nearDist<=radius){
+                            auto& t=tracked[a];t.cls=info.cls;t.started=now;t.first=pos;t.last=pos;
+                        }
+                    }
+                }else if(info.moving&&speed<1){
+                    info.moving=false;
+                    Log("motion stop class 0x%llX after %.1f s, traveled %.1f m",
+                        static_cast<unsigned long long>(info.cls),now-info.moveStart,info.traveled);
+                    if(auto t=tracked.find(a);t!=tracked.end()){t->second.last=pos;finalize(a,t->second,now,"rest/detonation");tracked.erase(t);}
+                    info.fastSamples=0;info.traveled=0;
+                }else if(speed<1){info.fastSamples=0;info.traveled=0;}
+                info.pos=pos;
+            }
+            scanCursor=it;
+        }
+        // Unrooted-actor scan 0.4 s after a mark: the thrown projectile is at
+        // the operator's hand, so any component reading within 5 m of him that
+        // lives on an actor WITHOUT the standard root offset is the projectile.
+        if(!pendingScans.empty()&&now>=markAt+pendingScans.front()){
+            pendingScans.erase(pendingScans.begin());
+            // Promote every candidate straight into `tracked` (position + slab
+            // capture): the class pointer is not stable across matches, so the
+            // grenade is identified BEHAVIORALLY — it sits at the operator's
+            // hand, then snaps 13+ km back to the pool on detonation.
+            auto addWatch=[&](std::uint64_t actor,std::uint64_t addr,std::uint64_t cls,const Wardogs::Vector& p){
+                if(tracked.count(actor))return;
+                auto& t=tracked[actor];t.cls=cls;t.started=now;t.first=p;t.last=p;t.posAddr=addr;};
+            int scanned=0,hits=0;
+            for(const auto& [a,info]:table){
+                ++scanned;
+                std::array<std::uint64_t,0x600/8> slab{};
+                if(!reader.ReadRaw(a,slab.data(),sizeof(slab)))continue;
+                if(!info.root)for(std::size_t o=0;o<slab.size();++o){ // component hunt only for unrooted actors
+                    const auto comp=slab[o];
+                    if(comp<0x10000||comp>=0x800000000000)continue;
+                    Wardogs::Vector p{};
+                    if(!reader.Read(comp+O::SceneRelativeLocation,p)||!p.Valid())continue;
+                    const double d=(p-localPos).Length()/100.;
+                    if(d<5){Log("projectile-candidate: actor 0x%llX class 0x%llX | component at actor+0x%03zX | %.1f m from you",
+                        static_cast<unsigned long long>(a),static_cast<unsigned long long>(info.cls),o*8,d);
+                        addWatch(a,comp+O::SceneRelativeLocation,info.cls,p);++hits;}
+                }
+                // Direct struct scan: pooled projectiles often carry position in a
+                // replicated-movement field on the actor itself (no scene root).
+                const auto* bytes=reinterpret_cast<const std::uint8_t*>(slab.data());
+                for(std::size_t o=0;o+sizeof(Wardogs::Vector)<=sizeof(slab);o+=8){
+                    Wardogs::Vector p;std::memcpy(&p,bytes+o,sizeof(p));
+                    if(!p.Valid())continue;
+                    const double d=(p-localPos).Length()/100.;
+                    if(d<5){Log("projectile-candidate: actor 0x%llX class 0x%llX | position AT actor+0x%03zX | %.1f m from you%s",
+                        static_cast<unsigned long long>(a),static_cast<unsigned long long>(info.cls),o,d,
+                        hotClass&&info.cls==hotClass?" -> HOT CLASS, TRACKING":"");
+                        addWatch(a,a+o,info.cls,p);
+                        ++hits;}
+                }
+            }
+            Log("post-throw scan: %d actors checked, %d candidates at your position",scanned,hits);
+        }
+        if(hotClass&&now<watchNearUntil+2){ // poll hot-class actors directly for ~5s after each mark
+            int n=0,bad=0;double nearest=1e9;
+            for(const auto& [a,info]:table){
+                if(info.cls!=hotClass)continue;++n;
+                Wardogs::Vector p{};
+                if(!reader.Read(a+hotPosOff,p)||!p.Valid()){++bad;continue;}
+                const double d=(p-localPos).Length()/100.;
+                if(d<nearest)nearest=d;
+                if(d<25&&!tracked.count(a)){
+                    Log("HOT CLASS actor 0x%llX acquired at %.1f m",static_cast<unsigned long long>(a),d);
+                    auto& t=tracked[a];t.cls=info.cls;t.started=now;t.first=p;t.last=p;t.posAddr=a+hotPosOff;
+                }
+            }
+            if(now-lastHotDiag>=1){lastHotDiag=now;
+                if(n)Log("  hot-class: %d in table, nearest %.1f m%s",n,nearest,bad?" (some pos reads failed)":"");
+                else Log("  hot-class: NONE in table (class address stale? watch post-throw scan for the new class)");
+            }
+        }
+        for(auto it=tracked.begin();it!=tracked.end();){ // 10 Hz position + slab for tracked actors
+            auto& [a,t]=*it;
+            if(t.posAddr){
+                Wardogs::Vector prev=t.last,p{};
+                if(reader.Read(t.posAddr,p)&&p.Valid()){
+                    if(t.samples>0&&(p-prev).Length()/100.>100){ // snapped back to the pool: flight over
+                        finalize(a,t,now,"returned-to-pool");it=tracked.erase(it);continue;
+                    }
+                    t.last=p;
+                }
+            }
+            else if(const auto root=reader.Ptr(a+O::ActorRootComponent))reader.Read(root+O::SceneRelativeLocation,t.last);
             ++t.samples;
+            const double age=now-t.started,moved=(t.last-t.first).Length()/100.;
+            if(age>8&&moved<50){ // gear never leaves the operator: drop it
+                Log("  candidate 0x%llX class 0x%llX static after %.0f s (gear), dropping",
+                    static_cast<unsigned long long>(a),static_cast<unsigned long long>(t.cls),age);
+                it=tracked.erase(it);continue;
+            }
+            if(age>30){finalize(a,t,now,"lifetime-end");it=tracked.erase(it);continue;}
+            if(t.samples%5==1&&moved>2)Log("  traj 0x%llX: %.0f,%.0f,%.0f (%.1f m from start)",
+                static_cast<unsigned long long>(a),t.last.x,t.last.y,t.last.z,moved);
             std::array<float,slotCount> slab{};
-            if(reader.ReadRaw(a,slab.data(),slabSize)){t.slabs.push_back(slab);t.slabTimes.push_back(now);}
-            if(t.slabs.size()>400){t.slabs.erase(t.slabs.begin());t.slabTimes.erase(t.slabTimes.begin());}
+            if(reader.ReadRaw(a,slab.data(),slabSize))t.slabs.push_back(slab);
+            if(t.slabs.size()>400)t.slabs.erase(t.slabs.begin());
+            ++it;
         }
-        if(now-lastBeat>=15){Log("heartbeat: %d actors | %zu tracked projectiles | %zu marks",path.count,tracked.size(),marks.size());lastBeat=now;}
+        if(now-lastBeat>=15){Log("heartbeat: %d actors | %zu rooted | %zu tracked",path.count,table.size(),tracked.size());lastBeat=now;}
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
-    if(!tracked.empty())Log("%zu tracked actor(s) still alive at exit (detonation not observed).",tracked.size());
+    for(auto& [a,t]:tracked)finalize(a,t,Seconds(),"exit-cleanup");
     return 0;
 }
 // --watch-spectate: spectator-field discovery. Diffs GameState and the local

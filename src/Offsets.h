@@ -42,6 +42,13 @@ namespace Wardogs::Offsets {
     inline constexpr std::uint64_t WorldGameState = 0x01B0; // SDK 516586: UWorld.GameState (CppSDK\SDK\Engine_classes.hpp:12753)
     inline constexpr std::uint64_t WorldPersistentLevel = 0x0030; // live-verified 2026-11-14 via --find-actors: level actor TArray validated against 11/11 roster pawns
     inline constexpr std::uint64_t LevelActors = 0x00A0; // live-verified 2026-11-14 via --find-actors (2299 actors in-match)
+    // Grenade projectiles (pooled actors in the level list; class pointer is
+    // NOT stable across matches — detect behaviorally via the countdown).
+    inline constexpr std::uint64_t ProjectileFuseTime = 0x00FC; // live-verified 2026-11-14 via --watch-projectiles: float seconds-to-detonation, counts through 0 at the blast (twin timer at +0x104)
+    inline constexpr std::uint64_t ProjectileFuseTimeAlt = 0x0104; // live-verified 2026-11-14: second countdown float, same behavior
+    inline constexpr std::uint64_t ProjectilePositionA = 0x0108; // live-verified 2026-11-14: replicated position copy on the actor struct (flight tracked 46-60 m at 10 Hz)
+    inline constexpr std::uint64_t ProjectilePositionB = 0x0320; // live-verified 2026-11-14: second position copy
+    inline constexpr bool ProjectileOffsetsVerified = true;
     inline constexpr std::uint64_t GameStatePlayerArray = 0x02D0; // SDK 516586: AGameStateBase.PlayerArray (CppSDK\SDK\Engine_classes.hpp:33337)
     inline constexpr std::uint64_t UObjectClass = 0x10;
     inline constexpr std::uint64_t PawnPlayerState = 0x02D8; // SDK 516586: APawn.PlayerState (CppSDK\SDK\Engine_classes.hpp:27833)
