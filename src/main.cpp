@@ -70,8 +70,16 @@ static Settings GetSettings(){std::lock_guard lock(stateMutex);return settings;}
 static std::mutex consoleMutex;
 static void Log(const char* format,...){
     std::lock_guard lock(consoleMutex);SYSTEMTIME t;GetLocalTime(&t);
+    // Tee everything to a session log so live-test console output survives
+    // without shell redirection (truncated fresh each launch).
+    static FILE* tee=[]{FILE* f=nullptr;return fopen_s(&f,"WardogsLite-console.log","w")==0?f:nullptr;}();
     std::printf("[%02u:%02u:%02u] ",t.wHour,t.wMinute,t.wSecond);
     va_list args;va_start(args,format);std::vprintf(format,args);va_end(args);std::puts("");std::fflush(stdout);
+    if(tee){
+        std::fprintf(tee,"[%02u:%02u:%02u] ",t.wHour,t.wMinute,t.wSecond);
+        va_list args2;va_start(args2,format);std::vfprintf(tee,format,args2);va_end(args2);
+        std::fputc('\n',tee);std::fflush(tee);
+    }
 }
 static void Status(std::string s){
     bool changed;{std::lock_guard lock(stateMutex);changed=status!=s;status=s;}
@@ -2482,7 +2490,11 @@ static void GrenadeWorker(std::uint64_t base,std::stop_token stop){
     std::unordered_map<std::uint64_t,Track> live;
     struct Cand {float f1{},f2{};double when{};bool twin{};};
     std::unordered_map<std::uint64_t,Cand> candidates;
+    bool f8Held=false;
     while(running&&!stop.stop_requested()){
+        const bool f8=(GetAsyncKeyState(VK_F8)&0x8000)!=0;
+        if(f8&&!f8Held)Log("Grenades: MARK throw at t=%.1f",Seconds());
+        f8Held=f8;
         const auto opts=GetSettings();
         if(!opts.esp||!opts.grenades){
             {std::lock_guard lock(stateMutex);grenadeView=std::make_shared<const std::vector<GrenadeBlip>>();}
