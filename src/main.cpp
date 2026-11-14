@@ -16,6 +16,10 @@
 #include <cstdlib>
 #include <numeric>
 #include <algorithm>
+#include <unordered_map>
+#include <unordered_set>
+#include <functional>
+#include <cstring>
 #include "Dma.h"
 #include "MotionReader.h"
 #include "VisualMotion.h"
@@ -2194,6 +2198,7 @@ static int WatchLifeMode(int argc,char** argv){
     }
     return 0;
 }
+static std::string LowerStr(std::string s); // defined with the console-mode helpers below
 // --watch-visible: hunt for UPrimitiveComponent render-time fields, the offsets
 // behind a visibility check (a mesh that rendered recently is on someone's
 // screen). Reads a slab of each tracked enemy's SkinnedMeshComponent at ~5 Hz
@@ -2205,11 +2210,12 @@ static int WatchLifeMode(int argc,char** argv){
 // confirmed candidate at a VISIBLE mark is also the world time at that moment,
 // which later anchors the UWorld->TimeSeconds search.
 static int WatchVisibleMode(int argc,char** argv){
-    int seconds=180,playersWanted=6;
+    int seconds=180,playersWanted=6;std::string focus;
     for(int i=2;i<argc;++i){
         const std::string_view arg(argv[i]);
         if(arg.starts_with("--seconds="))seconds=std::atoi(std::string(arg.substr(10)).c_str());
         if(arg.starts_with("--players="))playersWanted=std::clamp(std::atoi(std::string(arg.substr(10)).c_str()),1,12);
+        if(arg.starts_with("--focus="))focus=std::string(arg.substr(8));
     }
     SetConsoleCtrlHandler(ConsoleControl,TRUE);
     Dma::vmm=OpenDma();
@@ -2255,8 +2261,14 @@ static int WatchVisibleMode(int argc,char** argv){
             auto frame=reader.Capture(true,1000.0,true,false);
             if(frame.valid){
                 std::vector<const Wardogs::Player*> enemies;
-                for(const auto& p:frame.players)
-                    if(!p.dead&&p.mesh&&Wardogs::TeamRelation(frame.local,p)==Wardogs::Relation::Enemy)enemies.push_back(&p);
+                const std::string needle=LowerStr(focus);
+                for(const auto& p:frame.players){
+                    if(p.dead||!p.mesh)continue;
+                    if(!needle.empty()){ // cooperative partner: track them by name, any team
+                        if(!p.name.empty()&&LowerStr(p.name).find(needle)!=std::string::npos)enemies.push_back(&p);
+                    }
+                    else if(Wardogs::TeamRelation(frame.local,p)==Wardogs::Relation::Enemy)enemies.push_back(&p);
+                }
                 std::sort(enemies.begin(),enemies.end(),[&](const auto* a,const auto* b){
                     return (a->position-frame.local.position).Length()<(b->position-frame.local.position).Length();});
                 order.clear();
@@ -2305,6 +2317,333 @@ static int WatchVisibleMode(int argc,char** argv){
     if(ranked.empty())Log("no offset separated visible from occluded; rerun with longer alternating windows");
     for(const auto& r:ranked)
         Log("mesh+0x%03zX: %.2f / %.2f | last %.2f",r.slot*4+slabBase,r.vRate,r.oRate,r.last);
+    return 0;
+}
+// Shared attach boilerplate for console DMA modes: open the device, wait for
+// the game process, return the module base (0 on failure/timeout).
+static std::uint64_t AttachGame(){
+    SetConsoleCtrlHandler(ConsoleControl,TRUE);
+    Dma::vmm=OpenDma();
+    if(!Dma::vmm)return 0;
+    std::uint64_t base{};
+    for(int tries=0;running&&tries<300&&!base;++tries){
+        DWORD pid{};
+        if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
+            base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
+            if(base)Dma::pid=pid;
+        }
+        if(!base){if(!tries)Log("Waiting for %s ...",Wardogs::ProcessName);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));}
+    }
+    if(!base){Log("ERROR: game process not found within 60 seconds.");return 0;}
+    Log("Game found: PID %lu, module 0x%llX",Dma::pid,static_cast<unsigned long long>(base));
+    return base;
+}
+struct VmmGuard {~VmmGuard(){if(Dma::vmm){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}}};
+static std::string LowerStr(std::string s){for(auto& c:s)c=char(std::tolower(static_cast<unsigned char>(c)));return s;}
+// Local PlayerState via the controller chain (same route as --find-teams).
+static std::uint64_t LocalPlayerState(Wardogs::Reader& reader,std::uint64_t world){
+    namespace O=Wardogs::Offsets;
+    const auto instance=world?reader.Ptr(world+O::GameInstance):0;
+    std::uint64_t controller=0;
+    if(instance)for(auto local:reader.Pointers(instance+O::LocalPlayers,16))
+        if((controller=reader.Ptr(local+O::LocalPlayerController)))break;
+    std::uint64_t pawn=0;
+    for(auto off:{O::ControllerPawnCurrent,O::ControllerPawn,O::ControllerPawnAlt})
+        if(controller&&(pawn=reader.Ptr(controller+off)))break;
+    std::uint64_t state=pawn?reader.Ptr(pawn+O::PawnPlayerState):0;
+    if(!state&&controller)state=reader.Ptr(controller+O::ControllerPlayerState);
+    return state;
+}
+// --find-squad --squadmate=<name>: locate the squad relation by comparing the
+// local player's PlayerState against a known squadmate's. Squad fields fail
+// the faction scan's shape filter (2-6 lobby-wide values) by design; the
+// squad signal is the opposite: a value — or a shared object pointer — held
+// by exactly the squad (2-8 players). Both shapes are reported; a shared
+// object pointer is the stronger find (pointer equality = same squad, no id
+// semantics needed).
+static int FindSquadMode(int argc,char** argv){
+    std::string mateName;
+    for(int i=2;i<argc;++i){
+        const std::string_view arg(argv[i]);
+        if(arg.starts_with("--squadmate="))mateName=std::string(arg.substr(12));
+    }
+    if(mateName.empty()){Log("usage: --find-squad --squadmate=<in-game name>");return 1;}
+    const std::uint64_t base=AttachGame();
+    if(!base)return 1;
+    VmmGuard guard;
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
+        [&](const auto& ranges){memory.Prefetch(ranges);});
+    namespace O=Wardogs::Offsets;
+    memory.Clear();
+    auto frame=reader.Capture(true,1000.0,true,false);
+    if(!frame.valid||frame.players.empty()){Log("ERROR: roster unreadable (enter a match).");return 1;}
+    const std::string needle=LowerStr(mateName);
+    std::uint64_t mateState=0;std::string mateFound;
+    for(const auto& p:frame.players)
+        if(!p.name.empty()&&p.state&&LowerStr(p.name).find(needle)!=std::string::npos){mateState=p.state;mateFound=p.name;break;}
+    if(!mateState){Log("ERROR: no player matching '%s' in the roster.",mateName.c_str());return 1;}
+    const auto world=reader.Ptr(base+O::GWorld);
+    const std::uint64_t localState=LocalPlayerState(reader,world);
+    if(!localState){Log("ERROR: local PlayerState unresolved.");return 1;}
+    Log("squadmate '%s' state 0x%llX | local state 0x%llX",mateFound.c_str(),
+        static_cast<unsigned long long>(mateState),static_cast<unsigned long long>(localState));
+    const auto gameState=world?reader.Ptr(world+O::WorldGameState):0;
+    Wardogs::Array roster{};
+    std::vector<std::uint64_t> states;
+    if(gameState&&reader.Read(gameState+O::GameStatePlayerArray,roster)&&Wardogs::Pointer(roster.data)&&roster.count>=10&&roster.count<=2048){
+        states.resize(roster.count);
+        if(!reader.ReadRaw(roster.data,states.data(),states.size()*8))states.clear();
+    }
+    constexpr std::size_t span=0x800;
+    std::vector<std::uint8_t> localBuf(span),mateBuf(span);
+    if(!reader.ReadRaw(localState,localBuf.data(),span)||!reader.ReadRaw(mateState,mateBuf.data(),span)){Log("ERROR: state slabs unreadable.");return 1;}
+    std::vector<std::vector<std::uint8_t>> all(states.size(),std::vector<std::uint8_t>(span));
+    std::vector<bool> ok(states.size());
+    for(std::size_t i=0;i<states.size();++i)ok[i]=states[i]&&reader.ReadRaw(states[i],all[i].data(),span);
+    auto u32=[&](const std::uint8_t* d,std::size_t o){std::uint32_t v;std::memcpy(&v,d+o,4);return v;};
+    auto u64=[&](const std::uint8_t* d,std::size_t o){std::uint64_t v;std::memcpy(&v,d+o,8);return v;};
+    int found=0;
+    Log("== scalar candidates (local==squadmate, rare across roster) ==");
+    for(std::size_t o=0;o+4<=span;o+=4){
+        const auto v=u32(localBuf.data(),o);
+        if(v<0x100||v>0x100000||v!=u32(mateBuf.data(),o))continue;
+        int count=0;
+        for(std::size_t i=0;i<states.size();++i)if(ok[i]&&u32(all[i].data(),o)==v)++count;
+        if(count>=2&&count<=8){Log("state+0x%03zX: 0x%X x%d",o,v,count);++found;}
+    }
+    Log("== shared-object candidates (same pointer on both states) ==");
+    for(std::size_t o=0;o+8<=span;o+=8){
+        const auto p=u64(localBuf.data(),o);
+        if(!Wardogs::Pointer(p)||p!=u64(mateBuf.data(),o))continue;
+        int count=0;
+        for(std::size_t i=0;i<states.size();++i)if(ok[i]&&u64(all[i].data(),o)==p)++count;
+        if(count>=2&&count<=8){Log("state+0x%03zX: shared object 0x%llX x%d (likely the squad object)",o,
+            static_cast<unsigned long long>(p),count);++found;}
+    }
+    if(!found)Log("no squad candidates; verify you are actually in a squad together and that the squadmate name matched exactly one player.");
+    return 0;
+}
+// Locates UWorld->PersistentLevel->Actors by validating TArray candidates
+// against the known roster pawns: the array that contains our pawns is the
+// level actor list. Returns the World-relative offsets of the level pointer
+// and the array field (0 when not found).
+struct ActorArrayPath {std::size_t levelOffset{},arrayOffset{};int count{};int pawnHits{};};
+static ActorArrayPath FindActorArray(Wardogs::Reader& reader,std::uint64_t world,const std::vector<std::uint64_t>& pawns){
+    ActorArrayPath best;
+    if(!world||pawns.empty())return best;
+    std::array<std::uint64_t,0x600/8> slab{};
+    if(!reader.ReadRaw(world,slab.data(),sizeof(slab)))return best;
+    auto heapLike=[](std::uint64_t v){return v>0x10000&&v<0x800000000000;};
+    for(std::size_t wo=0;wo<slab.size();++wo){
+        const auto level=slab[wo];
+        if(!heapLike(level))continue;
+        std::array<std::uint8_t,0x300> inner{};
+        if(!reader.ReadRaw(level,inner.data(),inner.size()))continue;
+        for(std::size_t ao=0;ao+16<=inner.size();ao+=8){
+            std::uint64_t data;std::int32_t count,capacity;
+            std::memcpy(&data,inner.data()+ao,8);std::memcpy(&count,inner.data()+ao+8,4);std::memcpy(&capacity,inner.data()+ao+12,4);
+            if(count<20||count>100000||capacity<count||!heapLike(data))continue;
+            const int take=std::min(count,8192);
+            std::vector<std::uint64_t> entries(take);
+            if(!reader.ReadRaw(data,entries.data(),take*8))continue;
+            int hits=0;
+            for(const auto pawn:pawns)
+                if(std::find(entries.begin(),entries.end(),pawn)!=entries.end())++hits;
+            if(hits>best.pawnHits)best={wo*8,ao,count,hits};
+        }
+    }
+    return best;
+}
+// --find-actors: standalone discovery run for the level actor array.
+static int FindActorsMode(int argc,char** argv){
+    const std::uint64_t base=AttachGame();
+    if(!base)return 1;
+    VmmGuard guard;
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
+        [&](const auto& ranges){memory.Prefetch(ranges);});
+    memory.Clear();
+    auto frame=reader.Capture(true,1000.0,true,false);
+    if(!frame.valid){Log("ERROR: roster unreadable (enter a match).");return 1;}
+    std::vector<std::uint64_t> pawns;
+    for(const auto& p:frame.players)if(p.pawn)pawns.push_back(p.pawn);
+    const auto world=reader.Ptr(base+Wardogs::Offsets::GWorld);
+    Log("scanning for the level actor array (%zu known pawns as validators)...",pawns.size());
+    const auto path=FindActorArray(reader,world,pawns);
+    if(path.pawnHits<3){Log("ERROR: no TArray contained the roster pawns (best hit %d).",path.pawnHits);return 1;}
+    Log("actor array: World+0x%02zX -> level, level+0x%02zX -> TArray | count %d | %d/%zu pawns inside",
+        path.levelOffset,path.arrayOffset,path.count,path.pawnHits,pawns.size());
+    Log("record these in Offsets.h as WorldPersistentLevel / LevelActors.");
+    return 0;
+}
+// --watch-projectiles: grenade/mortar discovery. Watches the level actor list
+// for spawns; the operator presses F8 the moment the cooperative partner
+// throws/fires, and actors spawned in [mark-1s, mark+3s] are tracked at 10 Hz
+// (class pointer, world position, memory slab). On despawn the tool reports
+// lifetime, displacement, ballistic fit, and float fields that counted down
+// toward the despawn moment — the fuse-timer candidates.
+static int WatchProjectilesMode(int argc,char** argv){
+    int seconds=300;
+    for(int i=2;i<argc;++i){
+        const std::string_view arg(argv[i]);
+        if(arg.starts_with("--seconds="))seconds=std::atoi(std::string(arg.substr(10)).c_str());
+    }
+    const std::uint64_t base=AttachGame();
+    if(!base)return 1;
+    VmmGuard guard;
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
+        [&](const auto& ranges){memory.Prefetch(ranges);});
+    namespace O=Wardogs::Offsets;
+    memory.Clear();
+    auto frame=reader.Capture(true,1000.0,true,false);
+    if(!frame.valid){Log("ERROR: roster unreadable (enter a match).");return 1;}
+    std::vector<std::uint64_t> pawns;
+    for(const auto& p:frame.players)if(p.pawn)pawns.push_back(p.pawn);
+    const auto world=reader.Ptr(base+O::GWorld);
+    const auto path=FindActorArray(reader,world,pawns);
+    if(path.pawnHits<3){Log("ERROR: actor array not found (run --find-actors first).");return 1;}
+    const auto level=reader.Ptr(world+path.levelOffset);
+    Log("actor array live: World+0x%02zX/level+0x%02zX, %d actors. Watching %d s.",path.levelOffset,path.arrayOffset,path.count,seconds);
+    Log("PROTOCOL: partner calls the throw, you press F8 as the grenade leaves their hand. Repeat 3-5 times.");
+    constexpr std::size_t slabSize=0x400,slotCount=slabSize/4;
+    struct Tracked {
+        std::uint64_t cls{};double spawnedAt{};Wardogs::Vector first{},last{};
+        std::vector<std::array<float,slotCount>> slabs;std::vector<double> slabTimes;int samples{};
+    };
+    std::unordered_map<std::uint64_t,Tracked> tracked;
+    std::unordered_set<std::uint64_t> previous;
+    std::vector<std::pair<double,std::uint64_t>> pending; // mark window end -> 0
+    std::vector<double> marks;
+    bool f8Held=false;double lastBeat=0,lastList=0;
+    const auto deadline=Clock::now()+std::chrono::seconds(seconds);
+    while(running&&Clock::now()<deadline){
+        const double now=Seconds();
+        const bool f8=(GetAsyncKeyState(VK_F8)&0x8000)!=0;
+        if(f8&&!f8Held){marks.push_back(now);Log("MARK: throw at t=%.1f",now);}
+        f8Held=f8;
+        // prune old marks
+        while(!marks.empty()&&marks.front()<now-30)marks.erase(marks.begin());
+        if(now-lastList>=0.5){ // actor list diff at 2 Hz (cheap; positions at 10 Hz below)
+            lastList=now;
+            Wardogs::Array arr{};
+            if(level&&reader.Read(level+path.arrayOffset,arr)&&Wardogs::Pointer(arr.data)&&arr.count>0&&arr.count<100000){
+                const int take=std::min(arr.count,20000);
+                std::vector<std::uint64_t> entries(take);
+                if(reader.ReadRaw(arr.data,entries.data(),take*8)){
+                    std::unordered_set<std::uint64_t> current(entries.begin(),entries.end());
+                    const bool marked=!marks.empty()&&now-marks.back()<=3.0;
+                    for(const auto a:current)if(!previous.count(a)&&marked&&a){
+                        auto& t=tracked[a];t.spawnedAt=now;
+                        if(const auto root=reader.Ptr(a+O::ActorRootComponent))
+                            reader.Read(root+O::SceneRelativeLocation,t.first);
+                        t.last=t.first;
+                    }
+                    for(auto it=tracked.begin();it!=tracked.end();){
+                        if(!current.count(it->first)){
+                            auto& t=it->second;
+                            const double life=now-t.spawnedAt;
+                            const double dist=(t.last-t.first).Length()/100.;
+                            Log("despawn 0x%llX class 0x%llX | life %.1f s | moved %.1f m | samples %d",
+                                static_cast<unsigned long long>(it->first),static_cast<unsigned long long>(t.cls),life,dist,t.samples);
+                            if(t.slabs.size()>=3){
+                                int reported=0;
+                                for(std::size_t slot=0;slot<slotCount&&reported<8;++slot){
+                                    const float first=t.slabs.front()[slot],lastv=t.slabs.back()[slot];
+                                    if(!std::isfinite(first)||!std::isfinite(lastv)||first<=0.1f||first>1e5f)continue;
+                                    if(lastv>=first*0.5f)continue;
+                                    bool monotonic=true;
+                                    for(std::size_t k=1;k<t.slabs.size();++k)
+                                        if(t.slabs[k][slot]>t.slabs[k-1][slot]+first*0.05f){monotonic=false;break;}
+                                    if(monotonic){Log("  fuse candidate +0x%03zX: %.2f -> %.2f over %.1f s",slot*4,first,lastv,life);++reported;}
+                                }
+                                if(!reported)Log("  no clean countdown floats; check slab manually via --probe-addr");
+                            }
+                            it=tracked.erase(it);
+                        }else ++it;
+                    }
+                    previous=std::move(current);
+                }
+            }
+        }
+        for(auto& [a,t]:tracked){ // 10 Hz position + slab for tracked actors
+            if(!t.cls)t.cls=reader.Ptr(a+0x10);
+            if(const auto root=reader.Ptr(a+O::ActorRootComponent))reader.Read(root+O::SceneRelativeLocation,t.last);
+            ++t.samples;
+            std::array<float,slotCount> slab{};
+            if(reader.ReadRaw(a,slab.data(),slabSize)){t.slabs.push_back(slab);t.slabTimes.push_back(now);}
+            if(t.slabs.size()>400){t.slabs.erase(t.slabs.begin());t.slabTimes.erase(t.slabTimes.begin());}
+        }
+        if(now-lastBeat>=15){Log("heartbeat: %d actors | %zu tracked projectiles | %zu marks",path.count,tracked.size(),marks.size());lastBeat=now;}
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    if(!tracked.empty())Log("%zu tracked actor(s) still alive at exit (detonation not observed).",tracked.size());
+    return 0;
+}
+// --watch-spectate: spectator-field discovery. Diffs GameState and the local
+// PlayerState slabs at 2 Hz and logs every u32 change; the operator presses
+// F8 when the partner starts spectating and F9 when they stop. Fields whose
+// changes cluster around the marks are spectator-list/count candidates.
+// Protocol needs several spectate/stop transitions (e.g. across rounds).
+static int WatchSpectateMode(int argc,char** argv){
+    int seconds=300;
+    for(int i=2;i<argc;++i){
+        const std::string_view arg(argv[i]);
+        if(arg.starts_with("--seconds="))seconds=std::atoi(std::string(arg.substr(10)).c_str());
+    }
+    const std::uint64_t base=AttachGame();
+    if(!base)return 1;
+    VmmGuard guard;
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
+        [&](const auto& ranges){memory.Prefetch(ranges);});
+    namespace O=Wardogs::Offsets;
+    const auto world=reader.Ptr(base+O::GWorld);
+    const auto gameState=world?reader.Ptr(world+O::WorldGameState):0;
+    const auto localState=LocalPlayerState(reader,world);
+    if(!gameState||!localState){Log("ERROR: GameState/local PlayerState unresolved (enter a match).");return 1;}
+    Log("GameState 0x%llX | local PlayerState 0x%llX",static_cast<unsigned long long>(gameState),static_cast<unsigned long long>(localState));
+    Log("PROTOCOL: partner dies and spectates you -> press F8. They stop/rejoin -> F9. Repeat across rounds. Watching %d s.",seconds);
+    constexpr std::size_t span=0x800,slotCount=span/4;
+    struct Slab {std::array<std::uint32_t,slotCount> values{};bool primed=false;};
+    Slab gs,ps;
+    bool f8Held=false,f9Held=false;int markState=0;
+    const auto deadline=Clock::now()+std::chrono::seconds(seconds);
+    std::unordered_map<std::uint64_t,int> nearMark; // (object<<32)|offset -> changes within 3 s of a mark
+    double lastMark=-100;
+    while(running&&Clock::now()<deadline){
+        const bool f8=(GetAsyncKeyState(VK_F8)&0x8000)!=0,f9=(GetAsyncKeyState(VK_F9)&0x8000)!=0;
+        if(f8&&!f8Held){markState=1;lastMark=Seconds();Log("MARK: spectating (t=%.1f)",lastMark);}
+        if(f9&&!f9Held){markState=0;lastMark=Seconds();Log("MARK: not spectating (t=%.1f)",lastMark);}
+        f8Held=f8;f9Held=f9;
+        const double now=Seconds();
+        auto sample=[&](std::uint64_t obj,int tag,Slab& s){
+            std::array<std::uint32_t,slotCount> cur{};
+            if(!reader.ReadRaw(obj,cur.data(),span))return;
+            if(!s.primed){s.values=cur;s.primed=true;return;}
+            for(std::size_t slot=0;slot<slotCount;++slot){
+                const auto a=s.values[slot],b=cur[slot];
+                if(a==b)continue;
+                // Skip floats-noise: report only small-int deltas and pointer-ish changes
+                const bool smallDelta=(a<4096&&b<4096);
+                if(smallDelta){
+                    Log("%s+0x%03zX: %u -> %u (t=%.1f, %s)",tag?"GS":"PS",slot*4,a,b,now,markState?"SPECTATING":"unmarked");
+                    if(std::abs(now-lastMark)<=3)++nearMark[(std::uint64_t(tag)<<32)|(slot*4)];
+                }
+            }
+            s.values=cur;
+        };
+        if(gameState)sample(gameState,1,gs);
+        if(localState)sample(localState,0,ps);
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    Log("== offsets that changed within 3 s of a spectate mark (count) ==");
+    std::vector<std::pair<std::uint64_t,int>> ranked(nearMark.begin(),nearMark.end());
+    std::sort(ranked.begin(),ranked.end(),[](const auto& a,const auto& b){return a.second>b.second;});
+    for(const auto& [key,n]:ranked)Log("%s+0x%03llX: %d",(key>>32)?"GS":"PS",key&0xFFFFFFFF,n);
+    if(ranked.empty())Log("no offset correlated with marks; extend the session or verify the partner was actually spectating you.");
     return 0;
 }
 // --find-anchors: re-derive GNames/GUObjectArray/GWorld/GEngine from the live
@@ -2881,6 +3220,10 @@ int main(int argc,char** argv){
     if(argc>1&&std::string_view(argv[1])=="--watch-health") return WatchHealthMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--watch-life") return WatchLifeMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--watch-visible") return WatchVisibleMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--find-squad") return FindSquadMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--find-actors") return FindActorsMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--watch-projectiles") return WatchProjectilesMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--watch-spectate") return WatchSpectateMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--find-teams") return FindTeamsMode(argc,argv);
     if(argc>1&&(std::string_view(argv[1])=="--verify-anchors"||std::string_view(argv[1])=="--dump-offsets"))
         return DumpMode(std::string_view(argv[1])=="--dump-offsets",argc,argv);
