@@ -2480,7 +2480,7 @@ static void GrenadeWorker(std::uint64_t base,std::stop_token stop){
     std::vector<std::uint64_t> actors;double lastList=0;std::size_t cursor=0;
     struct Track {Wardogs::Vector pos{};float fuse{};double updated{};};
     std::unordered_map<std::uint64_t,Track> live;
-    struct Cand {float f1{},f2{};double when{};};
+    struct Cand {float f1{},f2{};double when{};bool twin{};};
     std::unordered_map<std::uint64_t,Cand> candidates;
     while(running&&!stop.stop_requested()){
         const auto opts=GetSettings();
@@ -2540,14 +2540,20 @@ static void GrenadeWorker(std::uint64_t base,std::stop_token stop){
             std::memcpy(&f2,buf.data()+(O::ProjectileFuseTimeAlt-0xF0),sizeof(f2));
             const bool ok1=std::isfinite(f1)&&f1>0.05f&&f1<=15,ok2=std::isfinite(f2)&&f2>0.05f&&f2<=15;
             if(ok1&&!ok2)++rejTwin;else if(ok1&&ok2&&std::fabs(f1-f2)>3)++rejGap;
-            // Twin-timer signature (live capture: both countdown together,
-            // 0.3-1.1 s apart). Kills single-float decoys like vehicle timers.
-            if(!ok1||!ok2||std::fabs(f1-f2)>3)continue;
+            // Primary fuse +0xFC is the signature; the +0x104 twin corroborates
+            // when valid, but is NOT required — the 17:04 live session showed
+            // this match's grenade type counting on +0xFC alone (twin gate
+            // rejected every real grenade). Slow-drift decoys still fail the
+            // countdown-rate window below.
+            if(!ok1||(ok2&&std::fabs(f1-f2)>3))continue;
             if(auto it=candidates.find(a);it!=candidates.end()){
                 const auto& c=it->second;
                 const double dt=now-c.when;
                 const double r1=dt>0.01?(c.f1-f1)/dt:0,r2=dt>0.01?(c.f2-f2)/dt:0;
-                if(dt>0.05&&r1>0.5&&r1<1.5&&r2>0.5&&r2<1.5){ // both counting at ~1 s/s
+                const bool confirmed=dt>0.05&&(c.twin&&ok2
+                    ?(r1>0.5&&r1<1.6&&r2>0.5&&r2<1.6)   // twin present: both must count
+                    :(r1>0.7&&r1<1.6));                  // solo: tighter primary window
+                if(confirmed){
                     Wardogs::Vector pos{};
                     std::array<std::uint8_t,0x330> full{};
                     if(reader.ReadRaw(a,full.data(),full.size())){
@@ -2558,11 +2564,11 @@ static void GrenadeWorker(std::uint64_t base,std::stop_token stop){
                     if(dist<=100){Log("Grenades: LIVE 0x%llX fuse %.1f at %.0f m",static_cast<unsigned long long>(a),f1,dist);live[a]={pos,f1,now};}
                     else Log("Grenades: confirmed but rejected on position (%.0f m, valid=%d)",dist,pos.Valid()?1:0);
                     candidates.erase(it);
-                }else if(dt>4){Log("Grenades: candidate 0x%llX dropped (rates %.2f/%.2f)",static_cast<unsigned long long>(a),r1,r2);candidates.erase(it);}
-                else it->second={f1,f2,now};
+                }else if(dt>4){Log("Grenades: candidate 0x%llX dropped (rates %.2f/%.2f twin=%d)",static_cast<unsigned long long>(a),r1,r2,c.twin?1:0);candidates.erase(it);}
+                else it->second={f1,f2,now,ok2};
             }else{
                 if(candidates.size()>64)candidates.clear();
-                candidates[a]={f1,f2,now};
+                candidates[a]={f1,f2,now,ok2};
                 Log("Grenades: candidate 0x%llX f1=%.2f f2=%.2f",static_cast<unsigned long long>(a),f1,f2);
             }
         }
