@@ -36,7 +36,7 @@ struct Settings {
     bool names=true,weapon=false,playerValue=false,blackBackground=true,map=false,compactLabels=false;
     bool radar=true,radarSmoothing=true,radarDowned=false,snaplines=false;
     int radarRange=200,radarSize=240;
-    int range=1000,indicatorRange=300,mapRange=1000;
+    int range=1000,indicatorRange=300,mapRange=1000,snaplineFreeZone=200;
     std::array<ImVec4,ColorCount> colors{{
         {.39f,.86f,1,1},{.39f,.86f,1,1},{1,1,1,1},{1,1,1,1},{.39f,.86f,1,1},{1,.72f,.25f,1},
         {.2f,.9f,.25f,1},{1,.85f,.1f,1},{1,.15f,.15f,1},{.008f,.008f,.008f,.9f},
@@ -128,7 +128,7 @@ static void SettingsFile(bool save) {
         value=std::clamp(value,lo,hi);
         if(save)WritePrivateProfileStringW(L"ESP",key,std::to_wstring(value).c_str(),configPath.c_str());
     };
-    number(L"MapRange",settings.mapRange,1,1000);number(L"PlayerRange",settings.range,1,1000);number(L"IndicatorRange",settings.indicatorRange,50,1000);
+    number(L"MapRange",settings.mapRange,1,1000);number(L"PlayerRange",settings.range,1,1000);number(L"IndicatorRange",settings.indicatorRange,50,1000);number(L"SnaplineFreeZone",settings.snaplineFreeZone,0,1000);
     number(L"RadarRange",settings.radarRange,10,1000);number(L"RadarSize",settings.radarSize,160,400);
 }
 static void Pause(std::chrono::milliseconds time){
@@ -2431,8 +2431,12 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
         float y=float(std::min(ty,by)),end=float(std::max(ty,by));
         if(right<0||left>width||end<0||y>height)continue;
         if(opts.snaplines){
-            const ImVec2 anchor{width*.5f,height},target{center,end};
-            draw->AddLine(anchor,target,outline,3.f*scale);draw->AddLine(anchor,target,color(SnaplineColor),1.5f*scale);
+            const float zoneDx=center-width*.5f,zoneDy=end-height*.5f;
+            const float zone=float(opts.snaplineFreeZone);
+            if(zone<=0.f||zoneDx*zoneDx+zoneDy*zoneDy>=zone*zone){
+                const ImVec2 anchor{width*.5f,height},target{center,end};
+                draw->AddLine(anchor,target,outline,3.f*scale);draw->AddLine(anchor,target,color(SnaplineColor),1.5f*scale);
+            }
         }
         left=std::clamp(left,0.f,width);right=std::clamp(right,0.f,width);
         y=std::clamp(y,0.f,height);end=std::clamp(end,0.f,height);
@@ -2525,6 +2529,8 @@ static bool Menu(const std::string& message,float hz){
     changed|=ImGui::Checkbox("Indicator",&edit.indicator);
     changed|=ImGui::SliderInt("Indicator range",&edit.indicatorRange,50,1000,"%d m",ImGuiSliderFlags_AlwaysClamp);
     changed|=ImGui::Checkbox("Snaplines",&edit.snaplines);
+    changed|=ImGui::SliderInt("Snapline free zone",&edit.snaplineFreeZone,0,1000,"%d px",ImGuiSliderFlags_AlwaysClamp);
+    if(ImGui::IsItemHovered())ImGui::SetTooltip("Enemies this close to your crosshair get no snapline. 0 = lines for everyone.");
     changed|=ImGui::Checkbox("Health bar",&edit.health);
     if(!Wardogs::Offsets::CurrentHealthVerified)ImGui::TextDisabled("Live health unavailable for build 516586.");
     ImGui::EndTabItem();
