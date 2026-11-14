@@ -245,6 +245,11 @@ static void Worker() {
                 const auto namedCount=report?std::count_if(frame.players.begin(),frame.players.end(),[](const auto& p){return !p.name.empty();}):0;
                 const auto healthCount=report?std::count_if(frame.players.begin(),frame.players.end(),[](const auto& p){return p.health>=0;}):0;
                 const auto boneCount=report?std::count_if(frame.players.begin(),frame.players.end(),[](const auto& p){return p.boneValid[0];}):0;
+                // Full-skeleton coverage: the head-only metric passes even when
+                // limbs map wrong (both families share core indices), so count
+                // players with most of the 22 slots valid as the limb-health signal.
+                const auto fullBoneCount=report?std::count_if(frame.players.begin(),frame.players.end(),[](const auto& p){
+                    return std::count(p.boneValid.begin(),p.boneValid.end(),true)>=18;}):0;
                 const auto enemyCount=report?std::count_if(frame.players.begin(),frame.players.end(),[&](const auto& p){return Wardogs::TeamRelation(frame.local,p)==Wardogs::Relation::Enemy;}):0;
                 const auto friendlyCount=report?std::count_if(frame.players.begin(),frame.players.end(),[&](const auto& p){return Wardogs::TeamRelation(frame.local,p)==Wardogs::Relation::Friendly;}):0;
                 motion.Push(std::move(frame),now);
@@ -256,7 +261,7 @@ static void Worker() {
                 if(report){
                     Log("Reader: %.1f Hz | fresh players %zu | discovery %.0f ms | scatter batches %d / descriptors %d / bytes %zu / misses %d",
                         readHzEma,count,cost,memory.batches,memory.descriptors,memory.bytes,memory.failures);
-                    Log("Metadata: names %zu/%zu | verified health %zu/%zu | skeletons %zu/%zu | enemies %zu friendlies %zu",std::size_t(namedCount),count,std::size_t(healthCount),count,std::size_t(boneCount),count,std::size_t(enemyCount),std::size_t(friendlyCount));
+                    Log("Metadata: names %zu/%zu | verified health %zu/%zu | skeletons %zu/%zu (full %zu) | enemies %zu friendlies %zu",std::size_t(namedCount),count,std::size_t(healthCount),count,std::size_t(boneCount),count,std::size_t(fullBoneCount),std::size_t(enemyCount),std::size_t(friendlyCount));
                     lastReport=now;
                 }
                 last=now;
@@ -1961,13 +1966,47 @@ static int DumpBonesMode(int argc,char** argv){
     Wardogs::Transform component{};bool haveComponent=false;
     for(auto off:{0x1D0ULL,0x1E0ULL,0x210ULL})
         if(reader.Read(mesh+off,component)&&component.Valid()){haveComponent=true;break;}
-    Wardogs::Array poses{};bool havePoses=false;
-    for(auto off:{0xA18ULL,0x630ULL,0x620ULL}){
+    Wardogs::Array poses{};bool havePoses=false;std::uint64_t poseOffset=0;
+    for(auto off:{0xA18ULL,0x630ULL,0x620ULL,0xA08ULL}){
         Wardogs::Array t{};
-        if(reader.Read(mesh+off,t)&&Wardogs::Pointer(t.data)&&t.count>=a.count&&t.count<=1024&&t.capacity>=t.count){poses=t;havePoses=true;break;}
+        if(reader.Read(mesh+off,t)&&Wardogs::Pointer(t.data)&&t.count>0&&t.count<=1024&&t.capacity>=t.count){
+            Log("candidate pose array at 0x%llX: count %d capacity %d%s",static_cast<unsigned long long>(off),t.count,t.capacity,
+                t.count==a.count?" (matches ref skeleton)":t.count>=149?" (would pass the live >=149 gate!)":"");
+            if(!havePoses&&t.count>=a.count){poses=t;havePoses=true;poseOffset=off;}
+        }
     }
-    Log("%d bone(s); component transform %s; pose array %s",a.count,
-        haveComponent?"ok":"MISSING",havePoses?"ok":"MISSING");
+    // FReferenceSkeleton keeps RefBonePose (local-space reference transforms)
+    // immediately after RefBoneInfo. Accumulate through parents for component-
+    // space reference positions — this is the ground truth for geometric bone
+    // classification while the name pool is unreachable.
+    std::vector<Wardogs::Vector> refComponent(a.count);bool haveRef=false;
+    Wardogs::Array refPose{};
+    if(reader.Read(asset+Wardogs::Offsets::RawRefBoneInfo+0x10,refPose)&&Wardogs::Pointer(refPose.data)
+        &&refPose.count==a.count&&refPose.capacity>=refPose.count){
+        std::vector<Wardogs::Transform> local(refPose.count);
+        if(reader.ReadRaw(refPose.data,local.data(),local.size()*sizeof(Wardogs::Transform))){
+            haveRef=true;
+            for(int i=0;i<a.count;++i){
+                Wardogs::Vector p=local[i].translation;
+                // Torn live reads can carry a corrupt parent index; bound the
+                // walk the same way Reader::Map validates the table.
+                for(int parent=infos[i].parent;parent>=0&&parent<i;parent=infos[parent].parent)
+                    p=local[parent].Apply(p);
+                refComponent[i]=p;
+            }
+        }
+    }
+    // Annotate the slots the live fallback table selects.
+    std::array<int,256> slotOf{};slotOf.fill(-1);
+    for(int slot=0;slot<22;++slot)
+        if(Wardogs::FallbackBones[slot]>=0&&Wardogs::FallbackBones[slot]<256)slotOf[Wardogs::FallbackBones[slot]]=slot;
+    static const char* slotNames[22]={"head","neck","chest","spine3","spine1","pelvis",
+        "thigh_l","calf_l","foot_l","ball_l","clav_l","uarm_l","larm_l","hand_l",
+        "thigh_r","calf_r","foot_r","ball_r","clav_r","uarm_r","larm_r","hand_r"};
+    Log("%d bone(s); component transform %s; pose array %s; ref pose %s",a.count,
+        haveComponent?"ok":"MISSING",havePoses?"ok":"MISSING",haveRef?"ok":"MISSING");
+    if(havePoses)Log("live pose offset 0x%llX (%d transforms)",static_cast<unsigned long long>(poseOffset),poses.count);
+    Log("legend: [idx] parent p id 0xXXXXXX ref(x y z) live(x y z) <- slot name");
     for(int i=0;i<a.count;++i){
         std::string pos="-";
         if(haveComponent&&havePoses){
@@ -1977,7 +2016,111 @@ static int DumpBonesMode(int argc,char** argv){
                 if(p.Valid()){char b[96];std::snprintf(b,sizeof b,"%.0f %.0f %.0f",p.x,p.y,p.z);pos=b;}
             }
         }
-        Log("[%3d] parent %4d id 0x%06X  %s",i,infos[i].parent,infos[i].name,pos.c_str());
+        std::string ref="-";
+        if(haveRef&&refComponent[i].Valid(1e6)){char b[96];std::snprintf(b,sizeof b,"%.0f %.0f %.0f",refComponent[i].x,refComponent[i].y,refComponent[i].z);ref=b;}
+        Log("[%3d] parent %4d id 0x%06X ref(%s) live(%s)%s%s",i,infos[i].parent,infos[i].name,
+            ref.c_str(),pos.c_str(),slotOf[i]>=0?" <- ":"",slotOf[i]>=0?slotNames[slotOf[i]]:"");
+    }
+    return 0;
+}
+// --dump-skeletons: roster-wide skeleton survey. Groups every player by their
+// mesh's skeleton asset and, for each unique asset, validates the fixed
+// FallbackBones table against the asset's reference pose (spine z-order,
+// limb symmetry, extremity heights). Answers "do skeleton variants exist,
+// and does the fixed table fit them" without the name pool.
+static int DumpSkeletonsMode(int argc,char** argv){
+    SetConsoleCtrlHandler(ConsoleControl,TRUE);
+    Dma::vmm=OpenDma();
+    if(!Dma::vmm)return 1;
+    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    std::uint64_t base{};
+    for(int tries=0;running&&tries<300&&!base;++tries){
+        DWORD pid{};
+        if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
+            base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
+            if(base)Dma::pid=pid;
+        }
+        if(!base){if(!tries)Log("Waiting for %s ...",Wardogs::ProcessName);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));}
+    }
+    if(!base){Log("ERROR: game process not found within 60 seconds.");return 1;}
+    Log("Game found: PID %lu, module 0x%llX",Dma::pid,static_cast<unsigned long long>(base));
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
+        [&](const auto& ranges){memory.Prefetch(ranges);});
+    const auto world=reader.Ptr(base+Wardogs::Offsets::GWorld);
+    const auto gameState=world?reader.Ptr(world+Wardogs::Offsets::WorldGameState):0;
+    if(!gameState){Log("ERROR: no GameState (enter a match).");return 1;}
+    const auto states=reader.Pointers(gameState+Wardogs::Offsets::GameStatePlayerArray,256);
+    Log("%zu player state(s)",states.size());
+    std::map<std::uint64_t,int> assets;
+    for(auto state:states){
+        if(!Wardogs::Pointer(state))continue;
+        const auto pawn=reader.Ptr(state+Wardogs::Offsets::PlayerStatePawn);
+        const auto mesh=pawn?reader.Ptr(pawn+Wardogs::Offsets::MoverMesh):0;
+        auto asset=mesh?reader.Ptr(mesh+Wardogs::Offsets::SkinnedAsset):0;
+        if(!asset&&mesh)asset=reader.Ptr(mesh+0x5A8);
+        if(asset)assets[asset]++;
+    }
+    Log("%zu unique skeleton asset(s)",assets.size());
+    static const char* slotNames[22]={"head","neck","chest","spine3","spine1","pelvis",
+        "thigh_l","calf_l","foot_l","ball_l","clav_l","uarm_l","larm_l","hand_l",
+        "thigh_r","calf_r","foot_r","ball_r","clav_r","uarm_r","larm_r","hand_r"};
+    struct Info {std::uint32_t name,number;std::int32_t parent;};
+    static_assert(sizeof(Info)==12);
+    for(const auto& [asset,users]:assets){
+        Wardogs::Array a{};
+        if(!reader.Read(asset+Wardogs::Offsets::RawRefBoneInfo,a)||!Wardogs::Pointer(a.data)||a.count<16||a.count>1024||a.capacity<a.count){
+            Log("asset 0x%llX (%d users): RefBoneInfo unreadable",static_cast<unsigned long long>(asset),users);continue;}
+        std::vector<Info> infos(a.count);
+        if(!reader.ReadRaw(a.data,infos.data(),infos.size()*sizeof(Info))){
+            Log("asset 0x%llX (%d users): bone table unreadable",static_cast<unsigned long long>(asset),users);continue;}
+        Wardogs::Array rp{};std::vector<Wardogs::Vector> ref(a.count);bool haveRef=false;
+        if(reader.Read(asset+Wardogs::Offsets::RawRefBoneInfo+0x10,rp)&&Wardogs::Pointer(rp.data)&&rp.count==a.count&&rp.capacity>=rp.count){
+            std::vector<Wardogs::Transform> local(rp.count);
+            if(reader.ReadRaw(rp.data,local.data(),local.size()*sizeof(Wardogs::Transform))){
+                haveRef=true;
+                for(int i=0;i<a.count;++i){
+                    Wardogs::Vector p=local[i].translation;
+                    for(int parent=infos[i].parent;parent>=0&&parent<i;parent=infos[parent].parent)
+                        p=local[parent].Apply(p);
+                    ref[i]=p;
+                }
+            }
+        }
+        Log("asset 0x%llX: %d user(s), %d bones, ref pose %s",static_cast<unsigned long long>(asset),users,a.count,haveRef?"ok":"MISSING");
+        if(!haveRef)continue;
+        // --dump-skeletons=full: emit the complete bone table for the first
+        // asset of each distinct bone count — classifier development fixtures.
+        static std::set<int> dumped;
+        const bool full=argc>2&&std::string_view(argv[2])=="full";
+        if(full&&dumped.insert(a.count).second){
+            Log("  full table (%d bones):",a.count);
+            for(int i=0;i<a.count;++i)
+                Log("  [%3d] parent %4d ref(%.1f %.1f %.1f)",i,infos[i].parent,ref[i].x,ref[i].y,ref[i].z);
+        }
+        // Validate the fixed table against this skeleton's reference geometry:
+        // spine must ascend pelvis->head, paired limbs must mirror laterally,
+        // feet must sit at the bottom.
+        bool fits=a.count>148;
+        for(int slot=0;slot<22&&fits;++slot){
+            const int i=Wardogs::FallbackBones[slot];
+            if(i<0||i>=a.count||!ref[i].Valid(1e6))fits=false;
+        }
+        const auto& b=Wardogs::FallbackBones;
+        const bool spineOk=ref[b[5]].z<ref[b[4]].z&&ref[b[4]].z<ref[b[3]].z&&ref[b[3]].z<ref[b[2]].z&&ref[b[2]].z<ref[b[1]].z&&ref[b[1]].z<ref[b[0]].z;
+        const auto lateral=[&](int s){return ref[b[s]].x;};
+        const bool legsOk=ref[b[6]].z>ref[b[7]].z&&ref[b[7]].z>ref[b[8]].z&&ref[b[14]].z>ref[b[15]].z&&ref[b[15]].z>ref[b[16]].z
+            &&lateral(6)*lateral(14)<0; // thighs on opposite sides
+        const bool armsOk=lateral(13)*lateral(21)<0; // hands on opposite sides
+        const auto spine=(ref[b[0]]-ref[b[5]]).Length();
+        Log("  table fit: %s | spine z-order %s (%.0f cm) | legs %s | arms %s",
+            fits?"indices in range":"INDEX OUT OF RANGE",spineOk?"ok":"BROKEN",spine,legsOk?"ok":"BROKEN",armsOk?"ok":"BROKEN");
+        for(int slot=0;slot<22;++slot){
+            const int i=Wardogs::FallbackBones[slot];
+            if(i>=0&&i<a.count)
+                Log("  slot %-8s [%3d] parent %4d ref(%.0f %.0f %.0f)",slotNames[slot],i,infos[i].parent,ref[i].x,ref[i].y,ref[i].z);
+        }
     }
     return 0;
 }
@@ -2462,6 +2605,7 @@ int main(int argc,char** argv){
     if(argc>1&&std::string_view(argv[1])=="--find-comppool") return FindCompPoolMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--find-anchors") return AnchorsMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--dump-bones") return DumpBonesMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--dump-skeletons") return DumpSkeletonsMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--dump-factions") return DumpFactionsMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--watch-health") return WatchHealthMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--find-teams") return FindTeamsMode(argc,argv);

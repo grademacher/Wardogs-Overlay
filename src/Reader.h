@@ -129,6 +129,89 @@ struct MotionSource {
     std::vector<int> parents;
 };
 inline constexpr std::array<int,22> FallbackBones{9,7,6,4,2,1,145,146,147,148,10,11,12,22,122,123,124,125,64,65,66,76};
+// Geometric, name-independent semantic bone mapping. Wardogs skeletons share a
+// fixed core (indices 0-9: root..head, a contiguous chain rising to the head);
+// appendage ordering varies per character skeleton (live survey 2026-11-13:
+// 356- and 448-bone families with identical cores but different limb indices,
+// which is why the fixed table above renders scrambled limbs on the 448
+// family). The reference pose is a standing pose, so limbs are identifiable
+// structurally: legs are pelvis-child chains reaching the ground, arms are
+// chest-child chains reaching lateral extrema, and the hand is the chain node
+// that branches into fingers (>=3 children). +x is the character's left.
+// parents/ref are the reference skeleton table (RefBoneInfo/RefBonePose
+// accumulated to component space). Returns false when the topology does not
+// match the expected humanoid layout; selected keeps -1 for any slot that
+// could not be identified.
+inline bool ClassifyBones(const std::vector<int>& parents,const std::vector<Vector>& ref,std::array<int,22>& selected) {
+    selected.fill(-1);
+    const int n=static_cast<int>(parents.size());
+    if(n<16||static_cast<int>(ref.size())!=n)return false;
+    for(int i=0;i<n;++i)if(parents[i]>=i||parents[i]<-1)return false;
+    for(int i=1;i<10;++i)if(parents[i]!=i-1)return false; // fixed core chain
+    if(!ref[1].Valid(1e6)||!ref[9].Valid(1e6)||ref[9].z<ref[1].z+50)return false; // standing pose
+    // Fixed core slots: head, neck, chest, spine3, spine1, pelvis.
+    selected[0]=9;selected[1]=7;selected[2]=6;selected[3]=4;selected[4]=2;selected[5]=1;
+    std::vector<std::vector<int>> children(n);
+    for(int i=0;i<n;++i)if(parents[i]>=0)children[parents[i]].push_back(i);
+    auto extremum=[&](int start,bool lowest){
+        int best=start;std::vector<int> stack{start};
+        while(!stack.empty()){
+            const int i=stack.back();stack.pop_back();
+            if(lowest?ref[i].z<ref[best].z:std::abs(ref[i].x)>std::abs(ref[best].x))best=i;
+            for(int c:children[i])stack.push_back(c);
+        }
+        return best;
+    };
+    auto chainFrom=[&](int tip,int stop){ // [child-of-stop ... tip]
+        std::vector<int> chain;
+        for(int i=tip;i>=0&&i!=stop;i=parents[i])chain.push_back(i);
+        std::reverse(chain.begin(),chain.end());return chain;
+    };
+    // Legs: pelvis children near pelvis height whose subtree reaches the ground.
+    std::vector<std::vector<int>> legs;
+    for(int c:children[1]){
+        if(c<10||std::abs(ref[c].x)<3||std::abs(ref[c].x)>40||std::abs(ref[c].z-ref[1].z)>25)continue;
+        if(const int low=extremum(c,true);ref[low].z<25){
+            auto chain=chainFrom(low,1);
+            if(chain.size()>=3)legs.push_back(chain);
+        }
+    }
+    if(legs.size()==2){
+        std::sort(legs.begin(),legs.end(),[&](const auto& a,const auto& b){return ref[a[0]].x>ref[b[0]].x;}); // +x = left first
+        for(int side=0;side<2;++side){
+            const auto& chain=legs[side];const int base=side?14:6;
+            selected[base]=chain[0];selected[base+1]=chain[1];selected[base+2]=chain[2];
+            if(chain.size()>=4)selected[base+3]=chain[3];
+        }
+    }
+    // Arms: chest children whose subtree reaches a lateral extremity.
+    std::vector<std::vector<int>> arms;
+    for(int c:children[6]){
+        if(c<10)continue;
+        if(const int tip=extremum(c,false);std::abs(ref[tip].x)>40){
+            auto chain=chainFrom(tip,6);
+            if(chain.size()>=3)arms.push_back(chain);
+        }
+    }
+    if(arms.size()==2){
+        std::sort(arms.begin(),arms.end(),[&](const auto& a,const auto& b){return ref[a[0]].x>ref[b[0]].x;});
+        for(int side=0;side<2;++side){
+            const auto& chain=arms[side];const int base=side?18:10;
+            selected[base]=chain[0];
+            if(chain.size()>=2)selected[base+1]=chain[1];
+            if(chain.size()>=3)selected[base+2]=chain[2];
+            // Hand: the last link with substantial lateral growth. Twist
+            // helper bones branch off every arm link, so child-count rules
+            // misfire; growth does not (uarm->larm->hand advance ~10-20 cm,
+            // finger segments extend the chain by only ~2 cm each).
+            int hand=-1;
+            for(size_t k=1;k<chain.size();++k)
+                if(std::abs(ref[chain[k]].x)-std::abs(ref[chain[k-1]].x)>5)hand=static_cast<int>(k);
+            if(hand>=0&&std::abs(ref[chain[hand]].x)>=15&&std::abs(ref[chain[hand]].x)<=100)selected[base+3]=chain[hand];
+        }
+    }
+    return true;
+}
 inline std::vector<int> RequiredBones(const std::array<int,22>& selected,const std::vector<int>& parents,int count,bool local) {
     std::vector<int> indices;
     for(int index:selected) {
@@ -640,6 +723,33 @@ private:
         std::vector<Info> infos(a.count);
         if(!read_(a.data,infos.data(),infos.size()*sizeof(Info))) return nullptr;
         BoneMap map;map.selected.fill(-1);
+        // Preferred path: geometric classification from the reference pose.
+        // Name-independent and adapts to every skeleton variant (the 356/448
+        // families share a core but order limbs differently). RefBonePose sits
+        // immediately after RefBoneInfo in FReferenceSkeleton.
+        {
+            Array refPose{};
+            if(Read(asset+Offsets::RawRefBoneInfo+0x10,refPose)&&Pointer(refPose.data)
+                &&refPose.count==a.count&&refPose.capacity>=refPose.count){
+                std::vector<Transform> local(refPose.count);
+                if(read_(refPose.data,local.data(),local.size()*sizeof(Transform))){
+                    std::vector<Vector> component(a.count);bool ok=true;
+                    for(int i=0;i<a.count&&ok;++i){
+                        if(infos[i].parent>=i||infos[i].parent<-1){ok=false;break;}
+                        map.parents.push_back(infos[i].parent);
+                        Vector p=local[i].translation;
+                        for(int parent=infos[i].parent;parent>=0;parent=infos[parent].parent)
+                            p=local[parent].Apply(p);
+                        component[i]=p;
+                    }
+                    if(ok&&ClassifyBones(map.parents,component,map.selected)){
+                        if(maps_.size()>256) maps_.clear();
+                        return &maps_.emplace(asset,std::move(map)).first->second;
+                    }
+                    map.parents.clear();
+                }
+            }
+        }
         std::unordered_map<std::string,int> lookup;
         for(int i=0;i<a.count;++i) {
             if(infos[i].parent>=i||infos[i].parent< -1) return nullptr;
