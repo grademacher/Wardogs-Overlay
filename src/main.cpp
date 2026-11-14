@@ -2486,7 +2486,7 @@ static void GrenadeWorker(std::uint64_t base,std::stop_token stop){
     namespace O=Wardogs::Offsets;
     std::uint64_t level=0;std::size_t arrayOffset=0;int listMisses=0,rejTwin=0,rejGap=0;double lastBeat=0;
     std::vector<std::uint64_t> actors;double lastList=0;std::size_t cursor=0;
-    struct Track {Wardogs::Vector pos{};float fuse{};double updated{};std::uint64_t posOff{};double lastTraj{};};
+    struct Track {Wardogs::Vector pos{};float fuse{};double updated{};std::uint64_t posOff{};double lastTraj{};int zeroReads{};};
     std::unordered_map<std::uint64_t,Track> live;
     struct Cand {float f1{},f2{};double when{};bool twin{};};
     std::unordered_map<std::uint64_t,Cand> candidates;
@@ -2562,7 +2562,7 @@ static void GrenadeWorker(std::uint64_t base,std::stop_token stop){
                     const double d=(p-localPos).Length()/100.;
                     if(d<best){best=d;pos=p;posOff=off;}
                 }
-                if(posOff&&best<=300){Log("Grenades: LIVE 0x%llX fuse %.1f at %.0f m (pos +0x%02llX)",static_cast<unsigned long long>(a),f1,best,static_cast<unsigned long long>(posOff));live[a]={pos,f1,now,posOff,0};}
+                if(posOff&&best<=120){Log("Grenades: LIVE 0x%llX fuse %.1f at %.0f m (pos +0x%02llX)",static_cast<unsigned long long>(a),f1,best,static_cast<unsigned long long>(posOff));live[a]={pos,f1,now,posOff,0,0};}
                 else{
                     Log("Grenades: confirmed but no near position (valid=%d)",got?1:0);
                     if(got)for(const auto off:posOffsets){
@@ -2619,10 +2619,13 @@ static void GrenadeWorker(std::uint64_t base,std::stop_token stop){
             }
             const bool blast=!std::isfinite(fuse)||fuse<-2.f;
             const bool zeroPos=pos.x==0&&pos.y==0&&pos.z==0;
+            t.zeroReads=zeroPos?t.zeroReads+1:0;
             const bool snapped=!zeroPos&&pos.Valid()&&(pos-t.pos).Length()/100.>100;
-            if(blast||snapped||now-t.updated>3){
+            // zeroReads: real grenades never blank their position mid-flight;
+            // recurring system-timer decoys flip to 0,0,0 right after confirming
+            if(blast||snapped||now-t.updated>3||t.zeroReads>=5){
                 Log("Grenades: drop 0x%llX (%s, fuse %.1f)",static_cast<unsigned long long>(it->first),
-                    blast?"blast":snapped?"pool-snap":"stalled",fuse);
+                    blast?"blast":snapped?"pool-snap":t.zeroReads>=5?"position-blanked":"stalled",fuse);
                 it=live.erase(it);continue;
             }
             if(pos.Valid()&&!zeroPos)t.pos=pos;
