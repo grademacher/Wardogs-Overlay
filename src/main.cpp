@@ -14,6 +14,8 @@
 #include <thread>
 #include <cstdio>
 #include <cstdlib>
+#include <numeric>
+#include <algorithm>
 #include "Dma.h"
 #include "MotionReader.h"
 #include "VisualMotion.h"
@@ -37,6 +39,7 @@ struct Settings {
     bool radar=true,radarSmoothing=true,radarDowned=false,snaplines=false;
     int radarRange=200,radarSize=240;
     int range=1000,indicatorRange=300,mapRange=1000,snaplineFreeZone=200;
+    int motionHz=30;
     std::array<ImVec4,ColorCount> colors{{
         {.39f,.86f,1,1},{.39f,.86f,1,1},{1,1,1,1},{1,1,1,1},{.39f,.86f,1,1},{1,.72f,.25f,1},
         {.2f,.9f,.25f,1},{1,.85f,.1f,1},{1,.15f,.15f,1},{.008f,.008f,.008f,.9f},
@@ -128,7 +131,7 @@ static void SettingsFile(bool save) {
         value=std::clamp(value,lo,hi);
         if(save)WritePrivateProfileStringW(L"ESP",key,std::to_wstring(value).c_str(),configPath.c_str());
     };
-    number(L"MapRange",settings.mapRange,1,1000);number(L"PlayerRange",settings.range,1,1000);number(L"IndicatorRange",settings.indicatorRange,50,1000);number(L"SnaplineFreeZone",settings.snaplineFreeZone,0,1000);
+    number(L"MapRange",settings.mapRange,1,1000);number(L"PlayerRange",settings.range,1,1000);number(L"IndicatorRange",settings.indicatorRange,50,1000);number(L"SnaplineFreeZone",settings.snaplineFreeZone,0,1000);number(L"MotionHz",settings.motionHz,10,60);
     number(L"RadarRange",settings.radarRange,10,1000);number(L"RadarSize",settings.radarSize,160,400);
 }
 static void Pause(std::chrono::milliseconds time){
@@ -276,7 +279,7 @@ static void Worker() {
                         elapsed,memory.waitMs,memory.transferMs,memory.transferFailures,memory.failures,count,memory.descriptors,memory.bytes);
                     lastStallReport=now;
                 }
-                const auto idle=std::chrono::duration<double,std::milli>(std::max(1000./30-elapsed,cooldown));
+                const auto idle=std::chrono::duration<double,std::milli>(std::max(1000./std::clamp(opts.motionHz,10,60)-elapsed,cooldown));
                 const auto deadline=Clock::now()+idle;
                 while(running&&Clock::now()<deadline)std::this_thread::sleep_until(std::min(deadline,Clock::now()+std::chrono::duration<double,std::milli>(5)));
             }
@@ -2188,6 +2191,119 @@ static int WatchLifeMode(int argc,char** argv){
     }
     return 0;
 }
+// --watch-visible: hunt for UPrimitiveComponent render-time fields, the offsets
+// behind a visibility check (a mesh that rendered recently is on someone's
+// screen). Reads a slab of each tracked enemy's SkinnedMeshComponent at ~5 Hz
+// and tracks which float fields keep ticking (tracking world time) vs freeze.
+// Operator marks ground truth with F8 = "looking at tracked enemies now" and
+// F9 = "tracked enemies occluded now". At the end, offsets are ranked by how
+// well their tick pattern matches the marked windows: a LastRenderTimeOnScreen
+// candidate ticks while visible and freezes while occluded. The value of a
+// confirmed candidate at a VISIBLE mark is also the world time at that moment,
+// which later anchors the UWorld->TimeSeconds search.
+static int WatchVisibleMode(int argc,char** argv){
+    int seconds=180,playersWanted=6;
+    for(int i=2;i<argc;++i){
+        const std::string_view arg(argv[i]);
+        if(arg.starts_with("--seconds="))seconds=std::atoi(std::string(arg.substr(10)).c_str());
+        if(arg.starts_with("--players="))playersWanted=std::clamp(std::atoi(std::string(arg.substr(10)).c_str()),1,12);
+    }
+    SetConsoleCtrlHandler(ConsoleControl,TRUE);
+    Dma::vmm=OpenDma();
+    if(!Dma::vmm)return 1;
+    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    std::uint64_t base{};
+    for(int tries=0;running&&tries<300&&!base;++tries){
+        DWORD pid{};
+        if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
+            base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
+            if(base)Dma::pid=pid;
+        }
+        if(!base){if(!tries)Log("Waiting for %s ...",Wardogs::ProcessName);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));}
+    }
+    if(!base){Log("ERROR: game process not found within 60 seconds.");return 1;}
+    Log("Game found: PID %lu, module 0x%llX",Dma::pid,static_cast<unsigned long long>(base));
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
+        [&](const auto& ranges){memory.Prefetch(ranges);});
+    constexpr std::uint64_t slabBase=0x100;constexpr std::size_t slabSize=0xB00; // mesh+0x100 .. +0xC00
+    constexpr std::size_t slotCount=slabSize/4;
+    struct Track {std::uint64_t mesh{};std::string name;std::array<float,slotCount> values{};bool primed=false;};
+    std::unordered_map<std::uint64_t,Track> tracks; // keyed by pawn
+    // tick = value rose >0.05 since the previous sample (world time advances
+    // ~0.2 per 5 Hz sample); stats aggregate per slab offset across all meshes.
+    struct OffsetStat {unsigned visibleTick{},visibleTotal{},occludedTick{},occludedTotal{};float last{};};
+    std::array<OffsetStat,slotCount> stats{};
+    int markState=0;bool f8Held=false,f9Held=false; // 0 unknown, 1 visible, 2 occluded
+    Log("Watching mesh render-time candidates for %d s on up to %d nearest enemies.",seconds,playersWanted);
+    Log("Mark ground truth: F8 = tracked enemies VISIBLE | F9 = OCCLUDED. Alternate cover/open sightlines during the session.");
+    const auto deadline=Clock::now()+std::chrono::seconds(seconds);
+    double lastRoster=0,lastBeat=0;std::vector<std::uint64_t> order;
+    while(running&&Clock::now()<deadline){
+        const bool f8=(GetAsyncKeyState(VK_F8)&0x8000)!=0,f9=(GetAsyncKeyState(VK_F9)&0x8000)!=0;
+        if(f8&&!f8Held){markState=1;Log("OPERATOR MARK: visible (t=%.1f)",Seconds());}
+        if(f9&&!f9Held){markState=2;Log("OPERATOR MARK: occluded (t=%.1f)",Seconds());}
+        f8Held=f8;f9Held=f9;
+        const double now=Seconds();
+        if(now-lastRoster>=2){ // refresh tracked set from the roster
+            lastRoster=now;
+            memory.Clear();
+            auto frame=reader.Capture(true,1000.0,true,false);
+            if(frame.valid){
+                std::vector<const Wardogs::Player*> enemies;
+                for(const auto& p:frame.players)
+                    if(!p.dead&&p.mesh&&Wardogs::TeamRelation(frame.local,p)==Wardogs::Relation::Enemy)enemies.push_back(&p);
+                std::sort(enemies.begin(),enemies.end(),[&](const auto* a,const auto* b){
+                    return (a->position-frame.local.position).Length()<(b->position-frame.local.position).Length();});
+                order.clear();
+                for(const auto* p:enemies){
+                    if(int(order.size())>=playersWanted)break;
+                    order.push_back(p->pawn);
+                    auto& t=tracks[p->pawn];
+                    if(t.mesh!=p->mesh){t={};t.mesh=p->mesh;} // mesh object changed: re-prime
+                    if(!p->name.empty()&&p->name!=t.name){t.name=p->name;Log("tracking %s (pawn 0x%llX, mesh 0x%llX)",t.name.c_str(),
+                        static_cast<unsigned long long>(p->pawn),static_cast<unsigned long long>(p->mesh));}
+                }
+            }
+        }
+        for(const auto pawn:order){
+            auto it=tracks.find(pawn);
+            if(it==tracks.end()||!it->second.mesh)continue;
+            auto& t=it->second;
+            std::array<float,slotCount> sample{};
+            if(!memory.Read(t.mesh+slabBase,sample.data(),slabSize))continue;
+            if(!t.primed){t.values=sample;t.primed=true;continue;}
+            for(std::size_t slot=0;slot<slotCount;++slot){
+                const float v=sample[slot];
+                if(!std::isfinite(v)||v<=0.f||v>1e6f)continue;
+                const bool tick=v>t.values[slot]+0.05f;
+                auto& s=stats[slot];
+                if(markState==1){++s.visibleTotal;if(tick)++s.visibleTick;}
+                else if(markState==2){++s.occludedTotal;if(tick)++s.occludedTick;}
+                if(tick)s.last=v;
+            }
+            t.values=sample;
+        }
+        if(now-lastBeat>=15){Log("heartbeat: %zu meshes tracked | mark state %s | F8/F9 to mark",order.size(),
+            markState==1?"VISIBLE":markState==2?"OCCLUDED":"unmarked");lastBeat=now;}
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+    struct Ranked {std::size_t slot;double vRate,oRate;float last;};
+    std::vector<Ranked> ranked;
+    for(std::size_t slot=0;slot<slotCount;++slot){
+        const auto& s=stats[slot];
+        if(s.visibleTotal<10||s.occludedTotal<10)continue;
+        const double vRate=double(s.visibleTick)/s.visibleTotal,oRate=double(s.occludedTick)/s.occludedTotal;
+        if(vRate>=0.6&&vRate-oRate>=0.4)ranked.push_back({slot,vRate,oRate,s.last});
+    }
+    std::sort(ranked.begin(),ranked.end(),[](const auto& a,const auto& b){return (a.vRate-a.oRate)>(b.vRate-b.oRate);});
+    Log("== render-time candidates (mesh+offset | tick rate visible/occluded | last value ~ world time when visible) ==");
+    if(ranked.empty())Log("no offset separated visible from occluded; rerun with longer alternating windows");
+    for(const auto& r:ranked)
+        Log("mesh+0x%03zX: %.2f / %.2f | last %.2f",r.slot*4+slabBase,r.vRate,r.oRate,r.last);
+    return 0;
+}
 // --find-anchors: re-derive GNames/GUObjectArray/GWorld/GEngine from the live
 // process after a game update (read-only DMA). Optional --gnames=0x... skips
 // the signature scan when the pool RVA is already known.
@@ -2381,9 +2497,46 @@ static bool DrawMap(const Wardogs::Frame& frame,const Settings& opts,float width
     }
     draw->PopClipRect();return true;
 }
+// Frame-time telemetry: rolling per-stage samples logged every 15 s so render
+// dips can be attributed to CPU (draw/radar/menu) vs composition (present).
+// Render thread only; overhead is a few clock reads and vector pushes per frame.
+struct FrameProfiler {
+    enum Stage { DrawStage, RadarStage, MenuStage, RenderStage, PresentStage, CameraStage, StageCount };
+    static constexpr const char* names[StageCount]={"draw","radar","menu","render","present","camera"};
+    std::array<std::vector<float>,StageCount> samples{};
+    double windowStart=0;
+    void Add(Stage stage,Clock::time_point begin){
+        samples[stage].push_back(float(std::chrono::duration<double,std::milli>(Clock::now()-begin).count()));
+    }
+    void Report(double now){
+        if(!windowStart){windowStart=now;return;}
+        if(now-windowStart<15||samples[DrawStage].empty())return;
+        std::string line;
+        for(int s=0;s<StageCount;++s){
+            auto& v=samples[s];
+            if(v.empty())continue;
+            std::sort(v.begin(),v.end());
+            const double avg=std::accumulate(v.begin(),v.end(),0.)/v.size();
+            const double p95=v[std::min(v.size()-1,size_t(v.size()*.95))];
+            char part[64];std::snprintf(part,sizeof(part),"%s %.2f/%.2f  ",names[s],avg,p95);
+            line+=part;
+        }
+        Log("Frame ms avg/p95 over %.0f s (%zu frames): %s",now-windowStart,samples[DrawStage].size(),line.c_str());
+        for(auto& v:samples)v.clear();
+        windowStart=now;
+    }
+};
 static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,float height){
     if(!opts.esp||!frame.valid)return;
     if(DrawMap(frame,opts,width,height))return;
+    // Adaptive label quality: ClearLabel's outlined text is the biggest CPU item
+    // at high player counts, so switch to the compact style when crowded. Uses
+    // last frame's boxed-player count (with hysteresis) to avoid a pre-pass
+    // duplicating the filter chain; the manual setting remains a force-on override.
+    static int recentLabelPlayers=0;static bool autoCompact=false;
+    if(recentLabelPlayers>40)autoCompact=true;else if(recentLabelPlayers<32)autoCompact=false;
+    const bool compact=opts.compactLabels||autoCompact;
+    int labelPlayers=0;
     const Wardogs::ProjectionContext projection(frame.camera,width,height);
     auto draw=ImGui::GetBackgroundDrawList();
     const float scale=std::clamp(height/1080.f,1.f,1.5f),labelSize=18.f*scale;
@@ -2409,7 +2562,7 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
             draw->AddTriangle(tip,baseA,baseB,outline,2.f*scale);
             char label[24];std::snprintf(label,sizeof(label),"%.0f m",meters);
             const float labelY=std::min({tip.y,baseA.y,baseB.y})-labelSize-7.f*scale;
-            ClearLabel(draw,{c.x,labelY},label,color(DistanceColor),outline,labelSize,opts.compactLabels);
+            ClearLabel(draw,{c.x,labelY},label,color(DistanceColor),outline,labelSize,compact);
         }
         if(meters>opts.range)continue;
         if(opts.skeleton)for(auto& edge:edges){
@@ -2440,17 +2593,18 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
         }
         left=std::clamp(left,0.f,width);right=std::clamp(right,0.f,width);
         y=std::clamp(y,0.f,height);end=std::clamp(end,0.f,height);
+        ++labelPlayers;
         const float h=end-y;const ImVec2 top{std::clamp(center,40.f,width-40.f),y};
         const float below=std::min(end+5*scale,height-2*labelSize-10*scale);
         const float above=std::max(y-labelSize-5*scale,labelSize+5*scale);
         if(opts.box){draw->AddRect({left,y},{right,end},outline,0,0,3);draw->AddRect({left,y},{right,end},color(BoxColor),0,0,1);}
-        if(opts.distance){char label[24];std::snprintf(label,sizeof(label),"%.0f m",meters);ClearLabel(draw,{top.x,below},label,color(DistanceColor),outline,labelSize,opts.compactLabels);}
+        if(opts.distance){char label[24];std::snprintf(label,sizeof(label),"%.0f m",meters);ClearLabel(draw,{top.x,below},label,color(DistanceColor),outline,labelSize,compact);}
         const bool hasWeapon=opts.weapon&&!p.weapon.empty();
-        if(opts.names&&!p.name.empty())ClearLabel(draw,{top.x,above-(hasWeapon?labelSize+3*scale:0)},p.name.c_str(),color(NameColor),outline,labelSize,opts.compactLabels);
-        if(hasWeapon)ClearLabel(draw,{top.x,above},p.weapon.c_str(),PackedColor(opts.colors[WeaponOther+int(p.weaponKind)]),outline,labelSize,opts.compactLabels);
+        if(opts.names&&!p.name.empty())ClearLabel(draw,{top.x,above-(hasWeapon?labelSize+3*scale:0)},p.name.c_str(),color(NameColor),outline,labelSize,compact);
+        if(hasWeapon)ClearLabel(draw,{top.x,above},p.weapon.c_str(),PackedColor(opts.colors[WeaponOther+int(p.weaponKind)]),outline,labelSize,compact);
         if(opts.playerValue&&std::isfinite(p.playerValue)&&p.playerValue>=0){
             char value[48];std::snprintf(value,sizeof(value),"$%.0f",p.playerValue);
-            ClearLabel(draw,{top.x,below+(opts.distance?labelSize+3*scale:0)},value,color(ValueColor),outline,labelSize,opts.compactLabels);
+            ClearLabel(draw,{top.x,below+(opts.distance?labelSize+3*scale:0)},value,color(ValueColor),outline,labelSize,compact);
         }
         if(opts.health&&p.health>=0){
             const float hp=std::clamp(p.health/100.f,0.f,1.f);const ImU32 hc=PackedColor(hp>.5f?Blend(opts.colors[HealthMid],opts.colors[HealthHigh],(hp-.5f)*2):Blend(opts.colors[HealthLow],opts.colors[HealthMid],hp*2));
@@ -2460,6 +2614,7 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
         }
 
     }
+    recentLabelPlayers=labelPlayers;
 }
 static void DrawRadar(const Wardogs::Frame* frame,const Settings& opts,float width,float height){
     if(!opts.radar)return;
@@ -2511,6 +2666,8 @@ static bool Menu(const std::string& message,float hz){
     changed|=ImGui::Checkbox("Distance",&edit.distance);ImGui::SameLine(215);changed|=ImGui::Checkbox("Team check",&edit.team);
     changed|=ImGui::Checkbox("Player names",&edit.names);
     changed|=ImGui::Checkbox("Compact labels (faster)",&edit.compactLabels);
+    changed|=ImGui::SliderInt("Motion update rate",&edit.motionHz,10,60,"%d Hz",ImGuiSliderFlags_AlwaysClamp);
+    if(ImGui::IsItemHovered())ImGui::SetTooltip("Player position read rate. Higher = smoother motion, more DMA load. Default 30.");
     changed|=ImGui::Checkbox("Current weapon",&edit.weapon);
     changed|=ImGui::Checkbox("M map markers (experimental)",&edit.map);
     if(edit.map){
@@ -2684,6 +2841,7 @@ int main(int argc,char** argv){
     if(argc>1&&std::string_view(argv[1])=="--dump-factions") return DumpFactionsMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--watch-health") return WatchHealthMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--watch-life") return WatchLifeMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--watch-visible") return WatchVisibleMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--find-teams") return FindTeamsMode(argc,argv);
     if(argc>1&&(std::string_view(argv[1])=="--verify-anchors"||std::string_view(argv[1])=="--dump-offsets"))
         return DumpMode(std::string_view(argv[1])=="--dump-offsets",argc,argv);
@@ -2731,6 +2889,7 @@ int main(int argc,char** argv){
     Log("Overlay running. Use borderless/windowed mode on the display containing this overlay.");
     Wardogs::PlaybackClock playback;double dirtyAt{},testStart=Seconds();int frames=0;bool captureOk=true;int backgroundMode=-1;
     Wardogs::Frame frame; // reused across rendered frames so SampleInto retains vector capacity
+    FrameProfiler profiler;
     while(running){
         auto start=Clock::now();MSG msg;while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageW(&msg);if(msg.message==WM_QUIT)running=false;}
         static bool deleteHeld=false,endHeld=false;
@@ -2757,7 +2916,9 @@ int main(int argc,char** argv){
             auto [world,pawn]=snapshots->Identity();
             const auto targetTime=playback.Advance(renderNow,snapshots->Delay(.025,true),world,pawn);
             if(renderSettings.esp||(renderSettings.radar&&renderSettings.radarSmoothing))snapshots->SampleInto(frame,renderNow,.025,true,targetTime);
+            const auto cameraStart=Clock::now();
             RefreshCamera(frame); // project with the live view; player smoothing untouched
+            profiler.Add(FrameProfiler::CameraStage,cameraStart);
         }
         if(radarTest){
             frame.players.resize(8);frame.camera.rotation.y=45.;
@@ -2767,18 +2928,30 @@ int main(int argc,char** argv){
                 frame.players[i].downed=false;
             }
         }
+        auto stageStart=Clock::now();
         Draw(frame,renderSettings,io.DisplaySize.x,io.DisplaySize.y);
+        profiler.Add(FrameProfiler::DrawStage,stageStart);
         const auto* radarFrame=(test||renderSettings.radarSmoothing)?&frame:snapshots->Latest(renderNow);
+        stageStart=Clock::now();
         DrawRadar(radarFrame,renderSettings,io.DisplaySize.x,io.DisplaySize.y);
-        if(Menu(message,hz)&&!test)dirtyAt=Seconds();
+        profiler.Add(FrameProfiler::RadarStage,stageStart);
+        stageStart=Clock::now();
+        const bool menuChanged=Menu(message,hz);
+        profiler.Add(FrameProfiler::MenuStage,stageStart);
+        if(menuChanged&&!test)dirtyAt=Seconds();
         if(!test&&dirtyAt&&Seconds()-dirtyAt>1){std::lock_guard lock(stateMutex);SettingsFile(true);dirtyAt=0;}
         const bool blackBackground=GetSettings().blackBackground;
         // Per-pixel alpha does the switch: the clear color below is all that
         // changes between transparent and black-background modes now.
         if(backgroundMode!=int(blackBackground)){backgroundMode=int(blackBackground);Log("Overlay background: %s",blackBackground?"black":"transparent");}
+        stageStart=Clock::now();
         ImGui::Render();const float clear[4]={0,0,0,blackBackground?1.f:0.f};context->OMSetRenderTargets(1,target.GetAddressOf(),nullptr);context->ClearRenderTargetView(target.Get(),clear);ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        profiler.Add(FrameProfiler::RenderStage,stageStart);
         if(test&&frames==59)captureOk=CapturePng(std::filesystem::temp_directory_path()/L"WardogsLite-self-test.png",blackBackground)&&captureOk;
+        stageStart=Clock::now();
         if(GraphicsError(swap->Present(1,0),"Present")){captureOk=false;running=false;}
+        profiler.Add(FrameProfiler::PresentStage,stageStart);
+        profiler.Report(Seconds());
         if(overlayTest&&(frames==19||frames==39||frames==59)){
             DwmFlush();HDC screen=GetDC(nullptr);
             auto outside=GetPixel(screen,10,10),inside=GetPixel(screen,60,150);ReleaseDC(nullptr,screen);

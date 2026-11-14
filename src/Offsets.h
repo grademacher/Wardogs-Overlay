@@ -51,6 +51,14 @@ namespace Wardogs::Offsets {
     inline constexpr std::uint64_t LocalPlayers = 0x0038; // SDK 516586: UGameInstance.LocalPlayers (CppSDK\SDK\Engine_classes.hpp:33075)
     inline constexpr std::uint64_t LocalPlayerController = 0x0030; // SDK 516586: UPlayer.PlayerController (CppSDK\SDK\Engine_classes.hpp:2237)
     inline constexpr std::uint64_t SkinnedAsset = 0x05B0; // SDK 516586: USkinnedMeshComponent.SkinnedAsset (CppSDK\SDK\Engine_classes.hpp:2722)
+
+    // Visibility check: a mesh whose LastRenderTime tracks world time is on
+    // someone's screen. Offsets discovered via --watch-visible (ticks while
+    // visible, freezes while occluded); both must be live-verified before the
+    // render path tints by visibility.
+    inline constexpr bool MeshLastRenderVerified = false;
+    inline constexpr std::uint64_t MeshLastRenderTime = 0; // UPrimitiveComponent render-time float on the mesh we already read (Player.mesh); TBD via --watch-visible
+    inline constexpr std::uint64_t WorldTimeSeconds = 0; // UWorld.TimeSeconds or GameState equivalent; TBD (candidate value at a VISIBLE mark = world time at that moment)
     inline constexpr std::uint64_t RawRefBoneInfo = 0x2E0;
     inline constexpr std::uint64_t NamePoolBlocks = 0x20; // SDK 516586: Basic.hpp / GObjects-Dump.txt, build 516586
 }
