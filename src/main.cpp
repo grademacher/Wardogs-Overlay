@@ -2525,10 +2525,44 @@ static void GrenadeWorker(std::uint64_t base,std::stop_token stop){
             }else{
                 listMisses=0;actors.clear();
                 for(const auto a:entries)if(a)actors.push_back(a);
-                cursor=0;
+                if(cursor>=actors.size())cursor=0; // keep position: a reset here stranded the back half of the table (sweep takes ~4 s under DMA contention, refresh is 2 s)
             }
         }
         if(actors.empty()){std::this_thread::sleep_for(std::chrono::milliseconds(500));continue;}
+        // Recheck pending candidates EVERY tick: a grenade fuse is 4-6 s and a
+        // full sweep is ~2-4 s, so waiting for the next sweep to confirm meant
+        // the grenade had usually detonated (live log 17:12: both real grenades
+        // were sighted once, then exploded unconfirmed). A handful of small
+        // reads per tick is cheap; confirmation lands ~0.3 s after discovery.
+        for(auto it=candidates.begin();it!=candidates.end();){
+            const auto a=it->first;const auto& c=it->second;
+            std::array<std::uint8_t,0x30> buf{};
+            if(!reader.ReadRaw(a+0xF0,buf.data(),buf.size())){++it;continue;}
+            float f1,f2;
+            std::memcpy(&f1,buf.data()+(O::ProjectileFuseTime-0xF0),sizeof(f1));
+            std::memcpy(&f2,buf.data()+(O::ProjectileFuseTimeAlt-0xF0),sizeof(f2));
+            const bool ok1=std::isfinite(f1)&&f1>0.05f&&f1<=15,ok2=std::isfinite(f2)&&f2>0.05f&&f2<=15;
+            if(!ok1){it=candidates.erase(it);continue;} // detonated or left range before confirming
+            const double dt=now-c.when;
+            const double r1=dt>0.01?(c.f1-f1)/dt:0,r2=dt>0.01?(c.f2-f2)/dt:0;
+            const bool confirmed=dt>=0.25&&(c.f1-f1)>=0.2&&(c.twin&&ok2
+                ?(r1>0.5&&r1<1.6&&r2>0.5&&r2<1.6)
+                :(r1>0.7&&r1<1.6));
+            if(confirmed){
+                Wardogs::Vector pos{};
+                std::array<std::uint8_t,0x330> full{};
+                if(reader.ReadRaw(a,full.data(),full.size())){
+                    std::memcpy(&pos,full.data()+O::ProjectilePositionA,sizeof(pos));
+                    if(!pos.Valid())std::memcpy(&pos,full.data()+O::ProjectilePositionB,sizeof(pos));
+                }
+                const double dist=pos.Valid()?(pos-localPos).Length()/100.:1e9;
+                if(dist<=100){Log("Grenades: LIVE 0x%llX fuse %.1f at %.0f m",static_cast<unsigned long long>(a),f1,dist);live[a]={pos,f1,now};}
+                else Log("Grenades: confirmed but rejected on position (%.0f m, valid=%d)",dist,pos.Valid()?1:0);
+                it=candidates.erase(it);continue;
+            }
+            if(dt>4){Log("Grenades: candidate 0x%llX dropped (rates %.2f/%.2f twin=%d)",static_cast<unsigned long long>(a),r1,r2,c.twin?1:0);it=candidates.erase(it);continue;}
+            ++it;
+        }
         // Batch-prefetch the chunk's fuse pages in one scatter pass; per-actor
         // reads afterwards are cache hits. (Individual reads each triggered a
         // scatter round trip, stretching the full sweep to 5-10 s in testing —
@@ -2539,7 +2573,7 @@ static void GrenadeWorker(std::uint64_t base,std::stop_token stop){
         for(std::size_t n=0;n<chunk;++n){
             if(cursor>=actors.size())cursor=0;
             const auto a=actors[cursor++];
-            if(live.count(a))continue;
+            if(live.count(a)||candidates.count(a))continue;
             chunkActors.push_back(a);
             ranges.push_back({a+0xF0,0x30}); // fuse pair +0xFC/+0x104 with margin
         }
@@ -2556,33 +2590,11 @@ static void GrenadeWorker(std::uint64_t base,std::stop_token stop){
             // when valid, but is NOT required — the 17:04 live session showed
             // this match's grenade type counting on +0xFC alone (twin gate
             // rejected every real grenade). Slow-drift decoys still fail the
-            // countdown-rate window below.
+            // countdown-rate window at recheck time.
             if(!ok1||(ok2&&std::fabs(f1-f2)>3))continue;
-            if(auto it=candidates.find(a);it!=candidates.end()){
-                const auto& c=it->second;
-                const double dt=now-c.when;
-                const double r1=dt>0.01?(c.f1-f1)/dt:0,r2=dt>0.01?(c.f2-f2)/dt:0;
-                const bool confirmed=dt>0.05&&(c.twin&&ok2
-                    ?(r1>0.5&&r1<1.6&&r2>0.5&&r2<1.6)   // twin present: both must count
-                    :(r1>0.7&&r1<1.6));                  // solo: tighter primary window
-                if(confirmed){
-                    Wardogs::Vector pos{};
-                    std::array<std::uint8_t,0x330> full{};
-                    if(reader.ReadRaw(a,full.data(),full.size())){
-                        std::memcpy(&pos,full.data()+O::ProjectilePositionA,sizeof(pos));
-                        if(!pos.Valid())std::memcpy(&pos,full.data()+O::ProjectilePositionB,sizeof(pos));
-                    }
-                    const double dist=pos.Valid()?(pos-localPos).Length()/100.:1e9;
-                    if(dist<=100){Log("Grenades: LIVE 0x%llX fuse %.1f at %.0f m",static_cast<unsigned long long>(a),f1,dist);live[a]={pos,f1,now};}
-                    else Log("Grenades: confirmed but rejected on position (%.0f m, valid=%d)",dist,pos.Valid()?1:0);
-                    candidates.erase(it);
-                }else if(dt>4){Log("Grenades: candidate 0x%llX dropped (rates %.2f/%.2f twin=%d)",static_cast<unsigned long long>(a),r1,r2,c.twin?1:0);candidates.erase(it);}
-                else it->second={f1,f2,now,ok2};
-            }else{
-                if(candidates.size()>64)candidates.clear();
-                candidates[a]={f1,f2,now,ok2};
-                Log("Grenades: candidate 0x%llX f1=%.2f f2=%.2f",static_cast<unsigned long long>(a),f1,f2);
-            }
+            if(candidates.size()>64)candidates.clear();
+            candidates[a]={f1,f2,now,ok2};
+            Log("Grenades: candidate 0x%llX f1=%.2f f2=%.2f",static_cast<unsigned long long>(a),f1,f2);
         }
         for(auto it=live.begin();it!=live.end();){
             auto& t=it->second;
