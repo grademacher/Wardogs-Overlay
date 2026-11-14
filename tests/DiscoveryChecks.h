@@ -23,10 +23,16 @@ inline void LifeChecks() {
     Check(run(-1,2,false,0).dead,"giving-up bleedout without a tag should mean dead");
     Check(!run(-1,1,false,0).dead&&run(-1,1,false,0).downed,"holding-on bleedout without a tag should mean downed");
     Check(!run(-1,0,true,50).dead&&!run(-1,0,true,50).downed,"bleeding-out with positive health should stay active");
-    Check(!run(-1,-1,true,80).dead&&!run(-1,-1,true,80).downed,"positive health without any tag should stay active");
+    Check(!run(-1,-1,true,80).dead&&!run(-1,-1,true,80).downed,"positive health without any tag should stay active (fresh player)");
     {Player p;p.lifeKind=-1;p.dead=true;ResolveLife(p,false,0,0);Check(p.dead,"bleeding-out without health must not clear a confirmed death");}
     {Player p;p.lifeKind=-1;ResolveLife(p,false,0,0);Check(!p.dead&&!p.downed,"bleeding-out alone must not change state");}
-    std::cout<<"PASS: ResolveLife tag precedence, bleedout fallback and health interactions\n";
+    // Sticky states: a missing byte must never re-resolve from health alone
+    // (the downed-ESP flicker). Genuine transitions flip the byte positively.
+    {Player p;p.lifeKind=-1;p.downed=true;ResolveLife(p,true,40,-1);Check(p.downed&&!p.dead,"byte miss must not wake a downed player with positive HP");}
+    {Player p;p.lifeKind=-1;p.dead=true;ResolveLife(p,true,100,-1);Check(p.dead,"byte miss must not resurrect a dead player");}
+    {Player p;p.lifeKind=-1;p.downed=true;ResolveLife(p,true,40,0);Check(!p.downed&&!p.dead,"positively read bleeding-out byte plus HP means revived");}
+    {Player p;p.lifeKind=-1;ResolveLife(p,true,100,1);Check(p.downed,"holding-on byte wins over positive HP");}
+    std::cout<<"PASS: ResolveLife tag precedence, bleedout fallback, health interactions and sticky-state hardening\n";
 }
 
 inline void RelationChecks() {

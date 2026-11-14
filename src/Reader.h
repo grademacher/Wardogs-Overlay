@@ -267,7 +267,12 @@ inline void ResolveLife(Player& p,bool hasHealth,float current,int bleedout) {
     else if(bleedout==static_cast<int>(BleedoutState::HoldingOn)) {p.dead=false;p.downed=true;}
     else if(bleedout==static_cast<int>(BleedoutState::BleedingOut)) {
         if(hasHealth&&current>0.01f) {p.dead=false;p.downed=false;}
-    } else if(hasHealth&&current>0.01f) {p.dead=false;p.downed=false;}
+    }
+    // An unknown/unreadable byte (-1) or an unrecognized value must NOT
+    // re-resolve from health alone: downed players can carry positive bleedout
+    // HP, and flipping them "alive" on a transient byte miss was the observed
+    // ESP/radar flicker. Only a positively read byte or tag contradicts the
+    // previous state; genuine revives flip the byte to BleedingOut.
     if(p.dead)p.health=0;
 }
 enum class Relation { Unknown, Friendly, Enemy };
@@ -705,7 +710,30 @@ private:
             if(address&&Tag(address)==life&&recognized(life)) {p.lifeAddress=address;Read(address,p.lifeId);break;}
         }
         if(p.lifeId&&recognized(life))lifeTags_[life=="State.Player.Vitality.Alive"?0:life=="State.Player.Vitality.Critical"?1:2]=p.lifeId;
+        // Name-independent tag learning: the bleedout byte plus health
+        // positively identify the state a raw tag id accompanied, so remember
+        // the association. The motion stream then classifies by id alone
+        // (frame.lifeTags), which keeps working through byte-read misses and
+        // needs no name pool. Vitality tag ids are per-state globals, so every
+        // player confirms the same mapping.
+        if(p.lifeId&&hasBleedout){
+            const int learned=bleedout==static_cast<std::uint8_t>(BleedoutState::HoldingOn)?1:
+                bleedout==static_cast<std::uint8_t>(BleedoutState::GivingUp)?2:
+                bleedout==static_cast<std::uint8_t>(BleedoutState::BleedingOut)&&hasHealth&&h.current>0.01f?0:-1;
+            if(learned>=0){
+                // Learn only unseen ids; never relabel. Tag ids are per-state
+                // globals shared by the whole roster, so a mid-transition read
+                // (byte flipped, tag not yet updated) must not move an id and
+                // misclassify every player in that state.
+                if(std::find(lifeTags_.begin(),lifeTags_.end(),p.lifeId)==lifeTags_.end())
+                    lifeTags_[learned]=p.lifeId;
+            }
+        }
         p.lifeKind=life=="State.Player.Vitality.Dead"?2:life=="State.Player.Vitality.Critical"?1:life=="State.Player.Vitality.Alive"?0:-1;
+        if(p.lifeKind<0&&p.lifeId){
+            const auto learned=std::find(lifeTags_.begin(),lifeTags_.end(),p.lifeId);
+            if(learned!=lifeTags_.end())p.lifeKind=static_cast<int>(learned-lifeTags_.begin());
+        }
         if(p.lifeKind>=0)p.lifeObservedAt=captureStarted_;
         if(auto it=finalDeaths_.find(p.pawn);it!=finalDeaths_.end())p.dead=it->second;
         ResolveLife(p,hasHealth,h.current,hasBleedout?bleedout:-1);

@@ -2124,6 +2124,70 @@ static int DumpSkeletonsMode(int argc,char** argv){
     }
     return 0;
 }
+// --watch-life: sample the whole roster's life fields at ~2 Hz and log every
+// transition with raw values. Built to diagnose downed players leaking through
+// the ESP/radar filter and pose flicker: shows whether the bleedout byte,
+// vitality health, and life tag id are stable for downed players or flip.
+static int WatchLifeMode(int argc,char** argv){
+    int seconds=120;
+    for(int i=2;i<argc;++i){
+        const std::string_view arg(argv[i]);
+        if(arg.starts_with("--seconds="))seconds=std::atoi(std::string(arg.substr(10)).c_str());
+    }
+    SetConsoleCtrlHandler(ConsoleControl,TRUE);
+    Dma::vmm=OpenDma();
+    if(!Dma::vmm)return 1;
+    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    std::uint64_t base{};
+    for(int tries=0;running&&tries<300&&!base;++tries){
+        DWORD pid{};
+        if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
+            base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
+            if(base)Dma::pid=pid;
+        }
+        if(!base){if(!tries)Log("Waiting for %s ...",Wardogs::ProcessName);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));}
+    }
+    if(!base){Log("ERROR: game process not found within 60 seconds.");return 1;}
+    Log("Game found: PID %lu, module 0x%llX",Dma::pid,static_cast<unsigned long long>(base));
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
+        [&](const auto& ranges){memory.Prefetch(ranges);});
+    struct Seen {bool downed,dead;int health,bleedout,bones;std::uint32_t lifeId;bool init;};
+    std::unordered_map<std::uint64_t,Seen> seen;
+    Log("Watching roster life fields for %d s; down someone (or watch a downed player) now.",seconds);
+    const auto deadline=Clock::now()+std::chrono::seconds(seconds);double lastSummary=0;
+    while(running&&Clock::now()<deadline){
+        memory.Clear();
+        auto frame=reader.Capture(true,1000.0,true,false);
+        if(!frame.valid){std::this_thread::sleep_for(std::chrono::milliseconds(400));continue;}
+        int downed=0,downedHpPos=0,downedByteOdd=0;
+        for(const auto& p:frame.players){
+            Seen s{p.downed,p.dead,p.health,p.bleedoutState,
+                int(std::count(p.boneValid.begin(),p.boneValid.end(),true)),p.lifeId,true};
+            if(p.downed){
+                ++downed;
+                if(p.health>0)++downedHpPos;
+                if(p.bleedoutState!=1)++downedByteOdd;
+            }
+            auto it=seen.find(p.pawn);
+            if(it==seen.end()){seen.emplace(p.pawn,s);continue;}
+            const auto& o=it->second;
+            if(o.downed!=s.downed||o.dead!=s.dead||o.health!=s.health||o.bleedout!=s.bleedout||o.lifeId!=s.lifeId)
+                Log("pawn 0x%llX: downed %d->%d | dead %d->%d | hp %d->%d | bleedout %d->%d | lifeId 0x%X->0x%X | bones %d->%d",
+                    static_cast<unsigned long long>(p.pawn),o.downed,s.downed,o.dead,s.dead,o.health,s.health,
+                    o.bleedout,s.bleedout,o.lifeId,s.lifeId,o.bones,s.bones);
+            it->second=s;
+        }
+        if(Seconds()-lastSummary>=15){
+            Log("summary: %zu players | %d downed | downed with hp>0: %d | downed with bleedout!=1: %d",
+                frame.players.size(),downed,downedHpPos,downedByteOdd);
+            lastSummary=Seconds();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    return 0;
+}
 // --find-anchors: re-derive GNames/GUObjectArray/GWorld/GEngine from the live
 // process after a game update (read-only DMA). Optional --gnames=0x... skips
 // the signature scan when the pool RVA is already known.
@@ -2608,6 +2672,7 @@ int main(int argc,char** argv){
     if(argc>1&&std::string_view(argv[1])=="--dump-skeletons") return DumpSkeletonsMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--dump-factions") return DumpFactionsMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--watch-health") return WatchHealthMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--watch-life") return WatchLifeMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--find-teams") return FindTeamsMode(argc,argv);
     if(argc>1&&(std::string_view(argv[1])=="--verify-anchors"||std::string_view(argv[1])=="--dump-offsets"))
         return DumpMode(std::string_view(argv[1])=="--dump-offsets",argc,argv);
