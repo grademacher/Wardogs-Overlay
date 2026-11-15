@@ -2440,6 +2440,104 @@ static int FindSquadMode(int argc,char** argv){
     if(!found)Log("no squad candidates; verify you are actually in a squad together and that the squadmate name matched exactly one player.");
     return 0;
 }
+// --find-downed [--focus=<name>] [--seconds=N]: re-derive the downed indicator.
+// The season build broke the vitality read (2026-11-15: zero downed observed
+// roster-wide across 14 min of an 80-player match), so the ESP exclusion died
+// with it. This mode watches ONE focus pawn (default: the local player — "me")
+// at 1 Hz and logs every byte that changes on the pawn and PlayerState slabs.
+// Flag fields flip exactly once at the down; position bytes change every
+// sample, so a per-byte change-count filter silences them automatically.
+// F8 takes a rarity snapshot: bytes that changed since start AND are shared
+// by <=15% of the roster are the downed-flag candidates.
+static int FindDownedMode(int argc,char** argv){
+    int seconds=300;std::string focus;
+    for(int i=2;i<argc;++i){
+        const std::string_view arg(argv[i]);
+        if(arg.starts_with("--seconds="))seconds=std::atoi(std::string(arg.substr(10)).c_str());
+        if(arg.starts_with("--focus="))focus=std::string(arg.substr(8));
+    }
+    const std::uint64_t base=AttachGame();
+    if(!base)return 1;
+    VmmGuard guard;
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
+        [&](const auto& ranges){memory.Prefetch(ranges);});
+    memory.Clear();
+    auto frame=reader.Capture(true,1000.0,true,false);
+    if(!frame.valid){Log("ERROR: roster unreadable (enter a match).");return 1;}
+    std::uint64_t targetPawn=0,targetState=0;std::string targetName;
+    if(focus.empty()||LowerStr(focus)=="me"||LowerStr(focus)=="local"){
+        targetPawn=frame.local.pawn;targetState=frame.local.state;
+        targetName=frame.local.name.empty()?"local player":frame.local.name;
+    }else{
+        const std::string needle=LowerStr(focus);
+        for(const auto& p:frame.players)if(LowerStr(p.name).find(needle)!=std::string::npos){
+            if(targetPawn){Log("ERROR: '%s' matches multiple players; be more specific.",focus.c_str());return 1;}
+            targetPawn=p.pawn;targetState=p.state;targetName=p.name;
+        }
+    }
+    if(!targetPawn){Log("ERROR: focus player '%s' not found on the roster.",focus.c_str());return 1;}
+    Log("Watching '%s' pawn 0x%llX state 0x%llX for %d s. Get them downed — every field change logs itself. F8 = roster-rarity snapshot.",
+        targetName.c_str(),static_cast<unsigned long long>(targetPawn),static_cast<unsigned long long>(targetState),seconds);
+    constexpr std::uint64_t slabSize=0x800,stateSize=0x600;
+    std::vector<std::uint8_t> start(slabSize),cur(slabSize),sStart(stateSize),sCur(stateSize);
+    std::array<int,slabSize> changes{};std::array<int,stateSize> sChanges{};
+    if(!reader.ReadRaw(targetPawn,start.data(),slabSize)){Log("ERROR: pawn slab unreadable.");return 1;}
+    cur=start;
+    if(targetState&&!reader.ReadRaw(targetState,sStart.data(),stateSize))targetState=0;
+    sCur=sStart;
+    bool f8Held=false;double lastSample=0;
+    const auto deadline=Clock::now()+std::chrono::seconds(seconds);
+    while(running&&Clock::now()<deadline){
+        const double now=Seconds();
+        const bool f8=(GetAsyncKeyState(VK_F8)&0x8000)!=0;
+        if(f8&&!f8Held){
+            Log("MARK: rarity snapshot at t=%.1f",now);
+            memory.Clear();
+            auto snap=reader.Capture(true,1000.0,true,false);
+            if(!snap.valid){Log("  roster snapshot failed; try again");}
+            else{
+                std::vector<std::vector<std::uint8_t>> others;
+                for(const auto& p:snap.players){
+                    if(!p.pawn||p.pawn==targetPawn)continue;
+                    std::vector<std::uint8_t> s(slabSize);
+                    if(reader.ReadRaw(p.pawn,s.data(),slabSize))others.push_back(std::move(s));
+                }
+                reader.ReadRaw(targetPawn,cur.data(),slabSize);
+                int reported=0;
+                for(std::uint64_t o=0;o<slabSize&&reported<40;++o){
+                    if(cur[o]==start[o])continue;
+                    int share=0;for(const auto& s:others)if(s[o]==cur[o])++share;
+                    const double pct=others.empty()?0:100.*share/others.size();
+                    if(pct<=15){Log("  pawn+0x%03llX: %d -> %d | shared by %.0f%% of %zu pawns",
+                        static_cast<unsigned long long>(o),(int)start[o],(int)cur[o],pct,others.size());++reported;}
+                }
+                if(!reported)Log("  no rare changed bytes (down happened a while ago? mark right at the transition)");
+            }
+        }
+        f8Held=f8;
+        if(now-lastSample>=1){
+            lastSample=now;
+            if(reader.ReadRaw(targetPawn,cur.data(),slabSize)){
+                for(std::uint64_t o=0;o<slabSize;++o){
+                    if(cur[o]==start[o])continue;
+                    if(++changes[o]<=3)Log("  pawn+0x%03llX: %d -> %d",static_cast<unsigned long long>(o),(int)start[o],(int)cur[o]);
+                    start[o]=cur[o]; // rolling baseline: only fresh changes log
+                }
+            }
+            if(targetState&&reader.ReadRaw(targetState,sCur.data(),stateSize)){
+                for(std::uint64_t o=0;o<stateSize;++o){
+                    if(sCur[o]==sStart[o])continue;
+                    if(++sChanges[o]<=3)Log("  state+0x%03llX: %d -> %d",static_cast<unsigned long long>(o),(int)sStart[o],(int)sCur[o]);
+                    sStart[o]=sCur[o];
+                }
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    Log("done. The downed flag is a byte that flipped exactly at the down (typically 0->1 or 0->2), shared by few pawns at F8, ideally near the health/vitality fields.");
+    return 0;
+}
 // Locates UWorld->PersistentLevel->Actors by validating TArray candidates
 // against the known roster pawns: the array that contains our pawns is the
 // level actor list. Returns the World-relative offsets of the level pointer
@@ -3701,6 +3799,7 @@ int main(int argc,char** argv){
     if(argc>1&&std::string_view(argv[1])=="--dump-factions") return DumpFactionsMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--watch-health") return WatchHealthMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--watch-life") return WatchLifeMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--find-downed") return FindDownedMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--watch-visible") return WatchVisibleMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--find-squad") return FindSquadMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--find-actors") return FindActorsMode(argc,argv);
