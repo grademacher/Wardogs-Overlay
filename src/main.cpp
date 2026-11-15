@@ -2538,6 +2538,50 @@ static int FindDownedMode(int argc,char** argv){
     Log("done. The downed flag is a byte that flipped exactly at the down (typically 0->1 or 0->2), shared by few pawns at F8, ideally near the health/vitality fields.");
     return 0;
 }
+// --verify-downed [--seconds=N]: roster-wide distribution check for the
+// downed-flag candidates found 2026-11-15 (--find-downed, three down/revive
+// cycles): pawn+0x254 bit 0x08 (set=alive, clear=downed) and pawn+0x274
+// (0=alive, 1=downed). Confirms the discriminator is universal, not
+// per-player, before wiring it into the Reader life pipeline.
+static int VerifyDownedMode(int argc,char** argv){
+    int seconds=30;
+    for(int i=2;i<argc;++i){
+        const std::string_view arg(argv[i]);
+        if(arg.starts_with("--seconds="))seconds=std::atoi(std::string(arg.substr(10)).c_str());
+    }
+    const std::uint64_t base=AttachGame();
+    if(!base)return 1;
+    VmmGuard guard;
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
+        [&](const auto& ranges){memory.Prefetch(ranges);});
+    memory.Clear();
+    auto frame=reader.Capture(true,1000.0,true,false);
+    if(!frame.valid){Log("ERROR: roster unreadable (enter a match).");return 1;}
+    Log("Sampling %zu pawns for %d s: bit3(pawn+0x254) and pawn+0x274 distributions...",frame.players.size(),seconds);
+    const auto deadline=Clock::now()+std::chrono::seconds(seconds);double lastReport=0;
+    while(running&&Clock::now()<deadline){
+        const double now=Seconds();
+        if(now-lastReport>=5){
+            lastReport=now;memory.Clear();
+            frame=reader.Capture(true,1000.0,true,false);
+            if(!frame.valid)continue;
+            int bitSet=0,bitClear=0,b274Zero=0,b274One=0,b274Other=0,readFail=0;
+            for(const auto& p:frame.players){
+                if(!p.pawn)continue;
+                std::array<std::uint8_t,0x280> slab{};
+                if(!reader.ReadRaw(p.pawn,slab.data(),slab.size())){++readFail;continue;}
+                (slab[0x254]&0x08)?++bitSet:++bitClear;
+                if(slab[0x274]==0)++b274Zero;else if(slab[0x274]==1)++b274One;else ++b274Other;
+            }
+            Log("pawns: bit3(0x254) set %d / clear %d | 0x274: zero %d / one %d / other %d | unreadable %d",
+                bitSet,bitClear,b274Zero,b274One,b274Other,readFail);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+    Log("done. Expect: nearly all alive pawns with bit3 set and 0x274==0. Anyone downed during the window should appear in clear/one.");
+    return 0;
+}
 // Locates UWorld->PersistentLevel->Actors by validating TArray candidates
 // against the known roster pawns: the array that contains our pawns is the
 // level actor list. Returns the World-relative offsets of the level pointer
@@ -3800,6 +3844,7 @@ int main(int argc,char** argv){
     if(argc>1&&std::string_view(argv[1])=="--watch-health") return WatchHealthMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--watch-life") return WatchLifeMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--find-downed") return FindDownedMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--verify-downed") return VerifyDownedMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--watch-visible") return WatchVisibleMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--find-squad") return FindSquadMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--find-actors") return FindActorsMode(argc,argv);
