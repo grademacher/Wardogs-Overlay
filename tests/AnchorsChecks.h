@@ -77,6 +77,17 @@ namespace Fixture {
         Poke(text,fileOffset+5,rel);
         Poke(text,fileOffset+9,std::uint8_t{0xEB});Poke(text,fileOffset+10,std::uint8_t{0x16});
     }
+    // UE 5.4.4+ inlined lazy-init pair: 4C 8D 05 <rel32> (lea r8) followed
+    // within the pair window by 48 8D 0D <rel32> (lea rcx), both targeting
+    // the same pool address. RIP-relative: each LEA ends at its own hit+7.
+    inline void PlantLazyPair(std::vector<std::uint8_t>& text,std::uint64_t fileOffset,std::uint64_t targetRva){
+        Poke(text,fileOffset,std::uint8_t{0x4C});Poke(text,fileOffset+1,std::uint8_t{0x8D});Poke(text,fileOffset+2,std::uint8_t{0x05});
+        Poke(text,fileOffset+3,std::int32_t(targetRva-(textRva+fileOffset)-7));
+        Poke(text,fileOffset+7,std::uint8_t{0x90});Poke(text,fileOffset+8,std::uint8_t{0x90}); // filler
+        const auto j=fileOffset+9;
+        Poke(text,j,std::uint8_t{0x48});Poke(text,j+1,std::uint8_t{0x8D});Poke(text,j+2,std::uint8_t{0x0D});
+        Poke(text,j+3,std::int32_t(targetRva-(textRva+j)-7));
+    }
     inline void PlantName(Memory& m,std::uint32_t id,const std::string& text){
         const auto entry=BlockForShard(id>>16)+std::uint64_t(id&0xFFFF)*8;
         PutAt(m,entry+8,std::uint16_t(text.size()<<6));
@@ -231,6 +242,21 @@ inline void AnchorsChecks() {
                Wardogs::Anchors::GObjectsCandidate{objectsRva,0,0,24},log)==0,
            "bootstrap guessed a pool with no live objects");}
 
-    std::cout<<"PASS: PE parse, AOB scan with decoy rejection, GObjects structural scan, live-instance value scans, menu, blank-module bootstrap and barren-object paths\n";
+    // UE 5.4.4+ module whose .text carries only the inlined lazy-init pair:
+    // the legacy pattern scan finds nothing and the pair scan recovers the
+    // pool, rejecting a decoy pair target first.
+    {Memory modern;Build(modern);
+     auto& text=modern.data[base+textRva];
+     text.assign(textSize,0); // blank .text, then plant pairs only
+     PlantLazyPair(text,0x80,badPoolRva);  // decoy pair: validation must reject it
+     PlantLazyPair(text,0x180,poolRva);
+     Reader r(base,[&](auto a,auto d,auto n){return modern.Read(a,d,n);});
+     Check(Wardogs::Anchors::FindGNames(r,base,sections,log)==0,"legacy scan matched a lazy-init-only module");
+     Check(Wardogs::Anchors::FindGNamesLazyInit(r,base,sections,log)==poolRva,"lazy-init pair scan missed the pool");
+     Check(r.Name(nameWorld)=="World","name resolution broken after lazy-init anchor switch");
+     const auto res=Wardogs::Anchors::FindAnchors(r,base,0,log);
+     Check(res.gnames==poolRva&&res.gobjects==objectsRva,"FindAnchors failed on a lazy-init-only module");}
+
+    std::cout<<"PASS: PE parse, AOB scan with decoy rejection, GObjects structural scan, live-instance value scans, menu, blank-module bootstrap, barren-object and lazy-init pair paths\n";
 }
 }

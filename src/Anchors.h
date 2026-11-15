@@ -9,9 +9,11 @@
 //
 //   1. GNames/FNamePool — AOB-scan the .text section for the LEA instruction
 //      that references the pool, resolve its rel32 target, and validate each
-//      candidate by sampling name entries through Reader::Name. If no
-//      signature matches (new compiler, new codegen), fall back to the
-//      bootstrap in step 3.
+//      candidate by sampling name entries through Reader::Name. UE 5.4.4+
+//      inlines the pool lazy-init at every AppendString site instead, so a
+//      second pass scans for the 'lea r8'/'lea rcx' same-target pair
+//      (FindGNamesLazyInit). If no signature matches (new compiler, new
+//      codegen), fall back to the bootstrap in step 3.
 //   2. GUObjectArray — structural scan of .data: any qword-aligned address
 //      whose header fields pass sanity checks and whose entries resolve to
 //      objects with a self-referential metaclass chain ("Class" is its own
@@ -207,6 +209,72 @@ inline std::size_t ReadSectionBuffered(Reader& reader,std::uint64_t base,const P
         if(reader.ReadRaw(base+section.rva+at,buffer.data()+at,length)) covered+=length;
     }
     return covered;
+}
+
+// UE 5.4.4+ inlines the FNamePool lazy init at every FName::AppendString
+// site, producing a 'lea r8, [GFNamePool]' (4C 8D 05) and 'lea rcx,
+// [GFNamePool]' (48 8D 0D) pair referencing the SAME writable-section
+// address within a few bytes of each other (pattern from Dumper-7's
+// TryFindNamePoolLazyInit_Windows). The legacy 48 8D 15 scan above finds
+// nothing on such builds. Scan .text in one buffered pass (per-hit DMA
+// reads would number in the thousands), collect same-target pairs, and
+// validate each unique target by sampling names through it.
+inline std::uint64_t FindGNamesLazyInit(Reader& reader,std::uint64_t base,
+                                        const std::vector<PeSection>& sections,
+                                        const std::function<void(const std::string&)>& log) {
+    const PeSection* text=nullptr;
+    for(const auto& s:sections) if(s.name==".text") {text=&s;break;}
+    if(!text) {log("GNames lazy-init scan: no .text section.");return 0;}
+    std::vector<std::uint8_t> image;
+    if(!ReadSectionBuffered(reader,base,*text,image)) {
+        log("GNames lazy-init scan: .text unreadable.");return 0;
+    }
+    const auto inWritable=[&](std::uint64_t va){
+        if(va<base) return false;
+        const auto rva=va-base;
+        return std::any_of(sections.begin(),sections.end(),[&](const PeSection& s){
+            return s.name!=".text"&&rva>=s.rva&&rva<s.rva+s.size;});
+    };
+    std::vector<std::uint64_t> targets;
+    constexpr std::size_t kPairWindow=0x20;
+    for(std::size_t i=0;i+7<=image.size();++i) {
+        const bool leaR8 =image[i]==0x4C&&image[i+1]==0x8D&&image[i+2]==0x05;
+        const bool leaRcx=image[i]==0x48&&image[i+1]==0x8D&&image[i+2]==0x0D;
+        if(!leaR8&&!leaRcx) continue;
+        std::int32_t rel;
+        std::memcpy(&rel,image.data()+i+3,4);
+        const auto target=base+text->rva+i+7+rel;
+        if(!inWritable(target)) continue;
+        const auto windowEnd=std::min(image.size()>=7?image.size()-7:std::size_t{0},i+7+kPairWindow);
+        for(std::size_t j=i+7;j<windowEnd;++j) {
+            const bool pairR8 =image[j]==0x4C&&image[j+1]==0x8D&&image[j+2]==0x05;
+            const bool pairRcx=image[j]==0x48&&image[j+1]==0x8D&&image[j+2]==0x0D;
+            if(leaR8?!pairRcx:!pairR8) continue;
+            std::int32_t rel2;
+            std::memcpy(&rel2,image.data()+j+3,4);
+            if(base+text->rva+j+7+rel2!=target) continue;
+            if(std::find(targets.begin(),targets.end(),target)==targets.end())
+                targets.push_back(target);
+            break;
+        }
+    }
+    char line[160];
+    std::snprintf(line,sizeof(line),"GNames lazy-init pair scan: %zu unique target(s)",targets.size());
+    log(line);
+    for(const auto target:targets) {
+        const auto rva=target-base;
+        reader.SetGNamesAnchor(rva);
+        const int resolved=SampleNames(reader);
+        std::snprintf(line,sizeof(line),"  candidate 0x%llX: %d/256 sampled names resolved%s",
+            static_cast<unsigned long long>(rva),resolved,resolved>=kMinNameResolutions?"  <-- VALID":"");
+        log(line);
+        if(resolved>=kMinNameResolutions) {
+            reader.SetGNamesAnchor(rva,DetectPoolLayout(reader,{}));
+            return rva;
+        }
+    }
+    reader.SetGNamesAnchor(Offsets::GNames); // restore the compiled-in anchor
+    return 0;
 }
 
 // An object participates in the class system if its class chain reaches a
@@ -536,6 +604,7 @@ inline Result FindAnchors(Reader& reader,std::uint64_t base,std::uint64_t gnames
         else log("Hint rejected; falling back to signature scan.");
     }
     if(!result.gnames) result.gnames=FindGNames(reader,base,sections,log,progress);
+    if(!result.gnames) result.gnames=FindGNamesLazyInit(reader,base,sections,log);
     if(!result.gnames)
         log("GNames signatures matched nothing; will bootstrap from live object name ids after GUObjectArray.");
 
