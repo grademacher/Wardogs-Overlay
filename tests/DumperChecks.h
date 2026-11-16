@@ -1,6 +1,6 @@
 #pragma once
 #include "DiscoveryChecks.h"
-#include "../src/Dumper.h"
+#include "../src/tools/Dumper.h"
 
 // Reflection/dumper checks over synthetic GUObjectArray + FNamePool memory.
 // Layouts are layout-faithful to the stock UE5 reflection model the dumper

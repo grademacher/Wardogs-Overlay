@@ -1,8 +1,8 @@
 #pragma once
 
-#include "Offsets.h"
-#include "Target.h"
-#include "Equipment.h"
+#include "core/Offsets.h"
+#include "core/Target.h"
+#include "core/Equipment.h"
 #include <algorithm>
 #include <array>
 #include <cmath>

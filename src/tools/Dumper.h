@@ -1,6 +1,6 @@
 #pragma once
-#include "Reader.h"
-#include "MapProbe.h"
+#include "core/Reader.h"
+#include "core/MapProbe.h"
 #include <array>
 #include <cctype>
 #include <functional>

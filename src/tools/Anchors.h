@@ -1,5 +1,5 @@
 #pragma once
-#include "Dumper.h"
+#include "tools/Dumper.h"
 
 // Anchor rediscovery over DMA, used by the --find-anchors console mode.
 //

@@ -1,5 +1,6 @@
 # Generated application and local settings; retain bundled dependencies.
 /bin/WardogsLite.exe
+/bin/WardogsTools.exe
 /bin/WardogsLite.ini
 /bin/*.pdb
 /bin/*.ilk
@@ -14,3 +15,5 @@
 /bin/WardogsLite-dump.txt
 bin/WardogsLite-console.log
 WardogsLite-console.log
+WardogsTools-console.log
+bin/WardogsTools-console.log

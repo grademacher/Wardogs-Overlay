@@ -1,5 +1,5 @@
 #pragma once
-#include "MapProbe.h"
+#include "core/MapProbe.h"
 
 namespace Wardogs::MapOverlay {
 struct View {

@@ -1,5 +1,5 @@
 #pragma once
-#include "../../src/Reader.h"
+#include "../../src/core/Reader.h"
 namespace Wardogs {
 inline bool BaselineProject(const Camera& c, Vector world, double width, double height, double& x, double& y) {
     if (!c.location.Valid()||!c.rotation.Valid(361)||!world.Valid()||width<=0||height<=0

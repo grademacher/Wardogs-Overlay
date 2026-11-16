@@ -1,6 +1,6 @@
 // Frozen pre-optimization implementation for differential regression tests.
 #pragma once
-#include "../../src/Reader.h"
+#include "../../src/core/Reader.h"
 #include <deque>
 #include <memory>
 

@@ -1,5 +1,5 @@
 #pragma once
-#include "Reader.h"
+#include "core/Reader.h"
 
 namespace Wardogs {
 // Only dynamic fields: no names, class discovery, inventory, map lookup or level scan.

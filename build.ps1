@@ -12,9 +12,13 @@ if ($Toolset -eq 'Auto') {
     }
     if ($Toolset -eq 'Auto') { throw 'No supported x64 toolset found. Install v143 or v145.' }
 }
-$project = if ($PerformanceTests) { 'tests\performance.vcxproj' } else { 'WardogsLite.vcxproj' }
+$projects = if ($PerformanceTests) { @('tests\performance.vcxproj') } else { @('WardogsLite.vcxproj','WardogsTools.vcxproj') }
 Write-Host "Building with $Toolset"
 # These builds always rebuild fully; incremental file tracking is unnecessary
 # and can fail under restricted filesystem permissions.
-& $builder (Join-Path $PSScriptRoot $project) /nologo /t:Rebuild /m:1 /p:Configuration=Release /p:Platform=x64 "/p:PlatformToolset=$Toolset" /p:TrackFileAccess=false /verbosity:minimal
-exit $LASTEXITCODE
+foreach ($project in $projects) {
+    Write-Host "Building $project"
+    & $builder (Join-Path $PSScriptRoot $project) /nologo /t:Rebuild /m:1 /p:Configuration=Release /p:Platform=x64 "/p:PlatformToolset=$Toolset" /p:TrackFileAccess=false /verbosity:minimal
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+exit 0

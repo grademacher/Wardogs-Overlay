@@ -1,5 +1,5 @@
 #pragma once
-#include "../src/MotionReader.h"
+#include "../src/overlay/MotionReader.h"
 #include "fixtures/BaselineMotionReader.h"
 #include "fixtures/BaselineProjection.h"
 #include <map>

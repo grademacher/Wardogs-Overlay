@@ -8,7 +8,7 @@
 #include <atomic>
 #include <thread>
 #include <condition_variable>
-#include "Reader.h"
+#include "core/Reader.h"
 namespace Dma {
 inline VMM_HANDLE vmm{};
 inline DWORD pid{};

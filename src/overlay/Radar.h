@@ -1,5 +1,5 @@
 #pragma once
-#include "Reader.h"
+#include "core/Reader.h"
 
 namespace Wardogs::Radar {
 // Horizontal distances in metres; output coordinates are normalized to the

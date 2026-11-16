@@ -1,5 +1,5 @@
-#include "../src/VisualMotion.h"
-#include "../src/Radar.h"
+#include "../src/overlay/VisualMotion.h"
+#include "../src/overlay/Radar.h"
 #include "fixtures/BaselineVisualMotion.h"
 #include <iostream>
 #include <stdexcept>

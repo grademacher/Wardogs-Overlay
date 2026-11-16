@@ -1,6 +1,6 @@
 #pragma once
 #include "DiscoveryChecks.h"
-#include "../src/Anchors.h"
+#include "../src/tools/Anchors.h"
 
 // Anchor-discovery checks over a synthetic module image. PE headers, .text
 // (with a decoy and a real FNamePool LEA pattern) and .data (name pool,
