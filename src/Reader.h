@@ -582,7 +582,14 @@ private:
     // at junk.
     std::string NameDecode(std::uint32_t id,int which) {
         struct Layout {int table,stride,header,data;};
-        static const Layout layouts[4]{{int(Offsets::NamePoolBlocks),8,8,0xC},{0,1,0,2},{0x10,8,8,0xC},{0x10,2,0,2}};
+        // Layout #0 is live-verified on the current build (2026-11-15, manual
+        // block decode): custom FNameEntry format [8-byte hash][4-byte header:
+        // len<<6][name], entries 8-aligned, id = byte offset / 8, block
+        // pointers from pool+0x10. It MUST be tried first: the 516586 layout
+        // (table at NamePoolBlocks=0x20) reads real blocks too and decodes
+        // plausible-but-wrong names, so an unordered first-match fallback
+        // silently returns garbage for some ids (dump owners, 'd', etc.).
+        static const Layout layouts[4]{{0x10,8,8,0xC},{int(Offsets::NamePoolBlocks),8,8,0xC},{0,1,0,2},{0x10,2,0,2}};
         if(which<0||which>=4) return {};
         const auto& layout=layouts[which];
         auto block=Ptr(base_+gnamesRva_+layout.table+std::uint64_t(id>>16)*8);

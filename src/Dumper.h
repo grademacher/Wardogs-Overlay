@@ -32,7 +32,12 @@ namespace Wardogs::Dump {
 namespace Refl {
     // UObject / UStruct / FField / FProperty field offsets (stock UE4.25-5.7).
     inline constexpr std::uint64_t ObjectClass=0x10, ObjectName=0x18;
-    inline constexpr std::uint64_t StructSuper=0x30, StructChildProperties=0x40, StructPropertiesSize=0x48;
+    // UStruct on this custom build, live-verified 2026-11-15 via --probe-obj
+    // chains: Object.super=null, World.super=Object (UWorld derives DIRECTLY
+    // from UObject here — flattened hierarchy), PlayerStart.super=
+    // NavigationObjectBase. +0x30/+0x38 hold a custom per-class map+count
+    // where stock has Super/Children; Children(UField)=0x48.
+    inline constexpr std::uint64_t StructSuper=0x40, StructChildProperties=0x50, StructPropertiesSize=0x58;
     inline constexpr std::uint64_t FFieldClass=0x08, FFieldNext=0x18, FFieldName=0x20;
     inline constexpr std::uint64_t FFieldClassName=0x00; // FFieldClass.NamePrivate
     inline constexpr std::uint64_t PropertyArrayDim=0x30, PropertyElementSize=0x34, PropertyOffset=0x44;

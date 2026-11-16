@@ -513,6 +513,76 @@ static int ProbeAddrMode(int argc,char** argv){
     }
     return 0;
 }
+// --probe-obj=0x<abs>: object inspector. Prints the object's own name and
+// class, then every qword of the first 0x100 bytes annotated: pointers that
+// land on UObject-looking addresses get '<name>' : class '<class>', and lone
+// name ids get resolved. Diagnostic; read-only.
+static int ProbeObjMode(int argc,char** argv){
+    std::uint64_t addr=0;
+    {const std::string value(argv[1]+12);char* end=nullptr;
+     addr=std::strtoull(value.c_str(),&end,16);
+     if(!end||*end!='\0'||!addr){Log("ERROR: --probe-obj=0x<abs> expected");return 1;}}
+    SetConsoleCtrlHandler(ConsoleControl,TRUE);
+    Dma::vmm=OpenDma();
+    if(!Dma::vmm)return 1;
+    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    std::uint64_t base{};
+    for(int tries=0;running&&tries<300&&!base;++tries){
+        DWORD pid{};
+        if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
+            base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
+            if(base)Dma::pid=pid;
+        }
+        if(!base){if(!tries)Log("Waiting for %s ...",Wardogs::ProcessName);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));}
+    }
+    if(!base){Log("ERROR: game process not found within 60 seconds.");return 1;}
+    Log("Game found: PID %lu, module 0x%llX; probing object 0x%llX",Dma::pid,
+        static_cast<unsigned long long>(base),static_cast<unsigned long long>(addr));
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
+        [&](const auto& ranges){memory.Prefetch(ranges);});
+    auto className=[&](std::uint64_t klass){
+        std::uint32_t id{};
+        return reader.Read(klass+0x18,id)?reader.Name(id):std::string{};
+    };
+    auto plausible=[&](std::uint64_t p){
+        if(p<0x10000||p>=0x0000800000000000) return false;
+        std::uint64_t probe{};
+        return reader.Read(p,probe);
+    };
+    std::uint64_t klass{};std::uint32_t nameId{};
+    if(reader.Read(addr+0x10,klass)&&plausible(klass)&&reader.Read(addr+0x18,nameId))
+        Log("object: '%s' : class '%s'",reader.Name(nameId).c_str(),className(klass).c_str());
+    for(std::size_t off=0;off<0x100;off+=8){
+        std::uint64_t q{};
+        if(!reader.Read(addr+off,q)){Log("+0x%02zX: <unreadable>",off);continue;}
+        if(plausible(q)){
+            std::uint64_t tk{};std::uint32_t tn{};
+            if(reader.Read(q+0x10,tk)&&plausible(tk)&&reader.Read(q+0x18,tn)){
+                const auto n=reader.Name(tn);
+                if(!n.empty()){
+                    Log("+0x%02zX: 0x%016llX -> '%s' : class '%s'",off,
+                        static_cast<unsigned long long>(q),n.c_str(),className(tk).c_str());
+                    continue;
+                }
+            }
+            Log("+0x%02zX: 0x%016llX -> (pointer)",off,static_cast<unsigned long long>(q));
+            continue;
+        }
+        if(q&&q<0x100000000){
+            const auto n=reader.Name(std::uint32_t(q));
+            if(!n.empty()){
+                Log("+0x%02zX: 0x%016llX  (name id 0x%llX = '%s')",off,
+                    static_cast<unsigned long long>(q),
+                    static_cast<unsigned long long>(q&0xFFFFFFFF),n.c_str());
+                continue;
+            }
+        }
+        Log("+0x%02zX: 0x%016llX",off,static_cast<unsigned long long>(q));
+    }
+    return 0;
+}
 // --scan-blocks: heuristic hunt for FNamePool entry blocks. Finds runs of
 // consecutive same-arena heap pointers in .data (block-table shape), reads
 // each run slot's target, and prints the most name-like blocks as ASCII
@@ -3827,6 +3897,7 @@ int main(int argc,char** argv){
     }
     if(argc>1&&std::string_view(argv[1]).starts_with("--probe=")) return ProbeMode(argc,argv);
     if(argc>1&&std::string_view(argv[1]).starts_with("--probe-addr=")) return ProbeAddrMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1]).starts_with("--probe-obj=")) return ProbeObjMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--scan-blocks") return ScanBlocksMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--find-pool") return FindPoolMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--vad-scan") return VadScanMode(argc,argv);
