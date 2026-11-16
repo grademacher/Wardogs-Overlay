@@ -2549,7 +2549,9 @@ static int FindDownedMode(int argc,char** argv){
     if(!targetPawn){Log("ERROR: focus player '%s' not found on the roster.",focus.c_str());return 1;}
     Log("Watching '%s' pawn 0x%llX state 0x%llX for %d s. Get them downed — every field change logs itself. F8 = roster-rarity snapshot.",
         targetName.c_str(),static_cast<unsigned long long>(targetPawn),static_cast<unsigned long long>(targetState),seconds);
-    constexpr std::uint64_t slabSize=0x800,stateSize=0x600;
+    // Pawn slab must reach the reflected vitality struct at +0x80C..+0x834
+    // (WDCharacterVitalityState) and the state slab the life tag at +0x6C4.
+    constexpr std::uint64_t slabSize=0xA00,stateSize=0x800;
     std::vector<std::uint8_t> start(slabSize),cur(slabSize),sStart(stateSize),sCur(stateSize);
     std::array<int,slabSize> changes{};std::array<int,stateSize> sChanges{};
     if(!reader.ReadRaw(targetPawn,start.data(),slabSize)){Log("ERROR: pawn slab unreadable.");return 1;}

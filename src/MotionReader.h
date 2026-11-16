@@ -137,28 +137,29 @@ public:
             }
             // Vitality component is structural metadata discovered by the slow
             // scan. Cache it in the seed; only its health pair is dynamic.
-            if(Offsets::CurrentHealthVerified&&Pointer(p.vitality)) {
-                ranges.push_back({p.vitality+Offsets::VitalityCurrent,sizeof(float)});
-                ranges.push_back({p.vitality+Offsets::VitalityMax,sizeof(float)});
-            }
+            // Inline pawn health floats (live-verified 2026-11-15). The
+            // vitality component pair stays an on-demand fallback: no prefetch.
+            ranges.push_back({p.pawn+Offsets::PawnHealthCurrent,sizeof(float)});
+            ranges.push_back({p.pawn+Offsets::PawnHealthMax,sizeof(float)});
         }
         prefetch_(ranges);ranges.clear();
         for(auto& p:frame.players) {
             struct Health {float current,max;} health{};
             auto valid=[](Health h){return std::isfinite(h.current)&&std::isfinite(h.max)&&h.max>0&&h.max<1e6&&h.current>=0&&h.current<=h.max*2;};
-            bool hasHealth=false;
-            if(Offsets::CurrentHealthVerified&&p.vitality) {
+            bool hasHealth=Read(p.pawn+Offsets::PawnHealthCurrent,health.current)&&Read(p.pawn+Offsets::PawnHealthMax,health.max)&&valid(health);
+            p.healthSource=hasHealth?2:0;
+            if(!hasHealth&&Offsets::CurrentHealthVerified&&p.vitality) {
                 const bool currentOk=Read(p.vitality+Offsets::VitalityCurrent,health.current);
                 const bool maxOk=Read(p.vitality+Offsets::VitalityMax,health.max);
                 hasHealth=currentOk&&maxOk&&valid(health);
+                if(hasHealth)p.healthSource=1;
             }
-            p.healthSource=hasHealth?1:0;
             p.health=-1;p.rawHealth=p.rawMaxHealth=0;
             if(hasHealth){p.rawHealth=health.current;p.rawMaxHealth=health.max;}
             if(hasHealth)
                 p.health=static_cast<int>(std::clamp(health.current/health.max*100.f,0.f,100.f));
             std::uint8_t bleedout{};
-            const bool hasBleedout=Read(p.pawn+Offsets::BleedoutState,bleedout);
+            const bool hasBleedout=Offsets::BleedoutByteVerified&&Read(p.pawn+Offsets::BleedoutState,bleedout);
             ResolveLife(p,hasHealth,health.current,hasBleedout?bleedout:-1);
             lastLife_[p.pawn]={p.state,p.mesh,p.motion->root,p.motion->type,p.lifeId,p.lifeKind,p.dead,p.downed,p.lifeObservedAt};
         }

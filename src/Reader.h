@@ -695,15 +695,16 @@ private:
         p.vitality=vitality;
         struct Health {float current,max;} h{};
         auto validHealth=[](Health h){return std::isfinite(h.current)&&std::isfinite(h.max)&&h.current>=0&&h.max>0&&h.max<1e6&&h.current<=h.max*2;};
-        bool hasHealth=Offsets::CurrentHealthVerified&&vitality&&Read(vitality+Offsets::VitalityCurrent,h.current)&&Read(vitality+Offsets::VitalityMax,h.max)&&validHealth(h);
-        p.healthSource=hasHealth?1:0;
+        bool hasHealth=Read(p.pawn+Offsets::PawnHealthCurrent,h.current)&&Read(p.pawn+Offsets::PawnHealthMax,h.max)&&validHealth(h);
+        p.healthSource=hasHealth?2:0; // inline pawn floats (live-verified 2026-11-15): one less pointer hop; vitality component is the fallback
+        if(!hasHealth&&Offsets::CurrentHealthVerified&&vitality&&Read(vitality+Offsets::VitalityCurrent,h.current)&&Read(vitality+Offsets::VitalityMax,h.max)&&validHealth(h)){hasHealth=true;p.healthSource=1;}
         p.health=-1;p.rawHealth=p.rawMaxHealth=0;
         // CurrentDeathState+0x10/0x14 are bleedout time and fall alpha, not HP.
         if(hasHealth){p.rawHealth=h.current;p.rawMaxHealth=h.max;}
         if(hasHealth)
             p.health=static_cast<int>(std::clamp(h.current/h.max*100.f,0.f,100.f));
         std::uint8_t bleedout{};
-        const bool hasBleedout=Read(p.pawn+Offsets::PawnVitalityState+Offsets::VitalityStateBleedoutByte,bleedout);
+        const bool hasBleedout=Offsets::BleedoutByteVerified&&Read(p.pawn+Offsets::PawnVitalityState+Offsets::VitalityStateBleedoutByte,bleedout);
         // Only accept decoded vitality tags from known tag fields. Offset 0x7FC
         // is part of FWDCharacterVitalityState, not a proven FName source.
         std::string life;

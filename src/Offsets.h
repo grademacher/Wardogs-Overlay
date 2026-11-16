@@ -9,7 +9,7 @@ namespace Wardogs::Offsets {
     // Replicated FString on AWDPlayerState, alongside OnRep_PublicName.
     inline constexpr std::uint64_t PlayerPublicName = 0x0430;
     inline constexpr std::uint64_t PlayerName = 0x0350; // SDK 516586: APlayerState.PlayerNamePrivate (FString)
-    inline constexpr std::uint64_t PlayerStateLifeTag = 0x674; // AWDPlayerStateSession.VitalityStateTag
+    inline constexpr std::uint64_t PlayerStateLifeTag = 0x6C4; // live-verified 2026-11-15: ids decode to State.Player.Vitality.Alive/Critical/Dead (0x21E69/0x21E5E/0x21E64 this build) and flip exactly at down/death (was 0x674 pre-season)
     inline constexpr bool CurrentHealthVerified = true; // live-verified 2026-11-13 via --watch-health: 0->100 at spawn, 100->0 exactly when the bleedout byte flipped to downed
     inline constexpr std::uint64_t VitalityCurrent = 0x0174; // live-verified 2026-11-13 via --watch-health (UWDVitalityComponent current health)
     inline constexpr std::uint64_t VitalityMax = 0x0130; // live-verified 2026-11-13: stable 100.0 while current moved; +0x12C is an identical-looking alternate if max ever misbehaves (SDK's 0x0134 now holds 10.0, not max health)
@@ -20,14 +20,17 @@ namespace Wardogs::Offsets {
     inline constexpr std::uint64_t SceneRelativeLocation = 0x168;
     inline constexpr std::uint64_t MoverMesh = 0x03A0; // SDK 516586: ABHMoverPawn.CharacterMeshComponent (CppSDK\SDK\BHMover_classes.hpp:392)
     inline constexpr std::uint64_t VitalityComponent = 0x0748; // SDK 516586: AWDMoverCharacter.VitalityComponent (CppSDK\SDK\WDGame_classes.hpp:13986)
-    inline constexpr std::uint64_t PawnVitalityState = 0x0804; // SDK 516586: AWDMoverCharacter.CurrentDeathState (CppSDK\SDK\WDGame_classes.hpp:13986)
-    inline constexpr std::uint64_t BleedoutState = 0x820;              // Updated from 0x810
+    inline constexpr std::uint64_t PawnVitalityState = 0x080C; // live-verified 2026-11-15 via reflection + downed watch: FWDCharacterVitalityState on the pawn (was 0x804 pre-season)
+    inline constexpr std::uint64_t BleedoutState = 0x829; // live 2026-11-15: pawn vitality enum byte (0 alive / 2 at down); was 0x820, which read a float byte (always 0x3F) post-season
+    inline constexpr std::uint64_t PawnHealthCurrent = 0x81C; // live-verified 2026-11-15: inline health float on the pawn (360 full, 308 after damage)
+    inline constexpr std::uint64_t PawnHealthMax = 0x838; // live-verified 2026-11-15: inline max health float (360.0 on full-health pawns)
     inline constexpr std::uint64_t PlayerStateFactionComponent = 0x0240; // live-verified 2026-11-13 via --find-teams (post-season update; was 0x05A0 on build 516586, SDK: AWDPlayerStateSession.FactionComponent)
-    inline constexpr std::uint64_t PlayerStateSquad = 0x05A8; // STALE: build 516586 value; post-season reads produce garbage squad ids (would falsely mark enemies friendly). Guarded by SquadOffsetsVerified.
-    inline constexpr bool SquadOffsetsVerified = false;
+    inline constexpr std::uint64_t PlayerStateSquad = 0x05F8; // live-verified 2026-11-15 in-match: per-player UWDSquadComponent instance (was 0x05A8 pre-season)
+    inline constexpr bool SquadOffsetsVerified = true; // squad Guids matched across the 4-man squad, member array count == squad size
     inline constexpr std::uint64_t FactionData = 0; // post-season: the faction object at FactionComponentFaction holds the tag directly (no AWDFaction -> UWDFactionData hop; was 0x02D0 on build 516586)
-    inline constexpr std::uint64_t SquadId = 0x0140; // STALE: build 516586 value; re-derive with --find-teams
-    inline constexpr std::uint64_t VitalityStateBleedoutByte = 0x001C; // live-confirmed 2026-11-13 (flipped 0->1 HoldingOn at down); SDK 516586: FWDCharacterVitalityState.CurrentBleedoutState
+    inline constexpr std::uint64_t SquadId = 0x0140; // live-verified 2026-11-15: 16-byte squad Guid on UWDSquadComponent (duplicated at +0x168); members array (count == squad size) at +0x1A0
+    inline constexpr std::uint64_t VitalityStateBleedoutByte = 0x001D; // live 2026-11-15: pawn+0x80C+0x1D flipped 0->2 at down, back at revive; enum mapping unconfirmed, gated by BleedoutByteVerified
+    inline constexpr bool BleedoutByteVerified = false; // enum semantics of the new byte unknown (2 at down); tag path (PlayerStateLifeTag) is the primary discriminator
     inline constexpr std::uint64_t PawnLifeTag = 0x80C;                // Updated from 0x7FC
     inline constexpr std::uint64_t FactionComponentFaction = 0x0080; // live-verified 2026-11-13 via --find-teams: faction component -> faction object (was 0x0128 CachedFaction on build 516586)
     inline constexpr std::uint64_t FactionComponentTag = 0x0110; // fallback only; SDK 516586: UWDFactionComponent.FactionTag
