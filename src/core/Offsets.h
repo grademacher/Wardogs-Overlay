@@ -14,7 +14,7 @@ namespace Wardogs::Offsets {
     inline constexpr std::uint64_t VitalityCurrent = 0x0174; // live-verified 2026-11-13 via --watch-health (UWDVitalityComponent current health)
     inline constexpr std::uint64_t VitalityMax = 0x0130; // live-verified 2026-11-13: stable 100.0 while current moved; +0x12C is an identical-looking alternate if max ever misbehaves (SDK's 0x0134 now holds 10.0, not max health)
     inline constexpr std::uint64_t GNames = 0x0D13DE40; // live-verified 2026-11-16 via --find-anchors lazy-init pair scan after hotfix (was 0x0D121E40 pre-hotfix; uniform +0x1C000 data slide). 116/256 sampled names resolve.
-    inline constexpr std::uint64_t GWorld = 0x0D39CE08; // PROVISIONAL 2026-11-16: hotfix shifted all data anchors +0x1C000 uniformly; verify in-match with --find-anchors (was 0x0D380E08)
+    inline constexpr std::uint64_t GWorld = 0x0D39CE08; // live-verified 2026-11-16 in-match (points to UWorld 'NorthAmerica'); hotfix applied uniform +0x1C000 slide (was 0x0D380E08)
     inline constexpr std::uint64_t GEngine = 0x0D2B2EC0; // STALE: build 516586 value; post-season scan found no engine-side instance at the main menu. Only used as a controller-lookup fallback; re-derive in a match with --find-anchors.
     inline constexpr std::uint64_t ActorRootComponent = 0x01C0; // SDK 516586: AActor.RootComponent (CppSDK\SDK\Engine_classes.hpp:496)
     inline constexpr std::uint64_t SceneRelativeLocation = 0x168;
