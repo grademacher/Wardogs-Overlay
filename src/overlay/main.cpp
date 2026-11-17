@@ -31,16 +31,16 @@
 #include "imgui_impl_win32.h"
 #include "imgui_impl_dx11.h"
 using Microsoft::WRL::ComPtr;
-enum ColorSlot {BoxColor,BoneColor,DistanceColor,NameColor,IndicatorColor,DownedColor,HealthHigh,HealthMid,HealthLow,OutlineColor,ValueColor,WeaponOther,WeaponSMG,WeaponPistol,WeaponSniper,WeaponMarksman,WeaponAssault,WeaponLMG,WeaponShotgun,WeaponLauncher,MapLonestar,MapValkyra,MapManticore,MapUnknown,SnaplineColor,GrenadeColor,SquadColor,RadarBorderColor,ColorCount};
-static const char* colorLabels[ColorCount]={"Box","Skeleton","Distance","Player names","Indicator","Downed players","Health - high","Health - medium","Health - low","Outline","Player value","Weapon - Other","Weapon - SMG","Weapon - Pistol","Weapon - Sniper","Weapon - Marksman","Weapon - Assault","Weapon - LMG","Weapon - Shotgun","Weapon - Launcher","Map - Lonestar","Map - Valkyra","Map - Manticore","Map - Unknown","Snaplines","Grenades","Squad","Radar blip border"};
-static const wchar_t* colorKeys[ColorCount]={L"Box",L"Skeleton",L"Distance",L"Names",L"Indicator",L"Downed",L"HealthHigh",L"HealthMid",L"HealthLow",L"Outline",L"PlayerValue",L"WeaponOther",L"WeaponSMG",L"WeaponPistol",L"WeaponSniper",L"WeaponMarksman",L"WeaponAssault",L"WeaponLMG",L"WeaponShotgun",L"WeaponLauncher",L"MapLonestar",L"MapValkyra",L"MapManticore",L"MapUnknown",L"Snaplines",L"Grenades",L"Squad",L"RadarBorder"};
+enum ColorSlot {BoxColor,BoneColor,DistanceColor,NameColor,IndicatorColor,DownedColor,HealthHigh,HealthMid,HealthLow,OutlineColor,ValueColor,WeaponOther,WeaponSMG,WeaponPistol,WeaponSniper,WeaponMarksman,WeaponAssault,WeaponLMG,WeaponShotgun,WeaponLauncher,MapLonestar,MapValkyra,MapManticore,MapUnknown,SnaplineColor,GrenadeColor,SquadColor,ColorCount};
+static const char* colorLabels[ColorCount]={"Box","Skeleton","Distance","Player names","Indicator","Downed players","Health - high","Health - medium","Health - low","Outline","Player value","Weapon - Other","Weapon - SMG","Weapon - Pistol","Weapon - Sniper","Weapon - Marksman","Weapon - Assault","Weapon - LMG","Weapon - Shotgun","Weapon - Launcher","Map - Lonestar","Map - Valkyra","Map - Manticore","Map - Unknown","Snaplines","Grenades","Squad"};
+static const wchar_t* colorKeys[ColorCount]={L"Box",L"Skeleton",L"Distance",L"Names",L"Indicator",L"Downed",L"HealthHigh",L"HealthMid",L"HealthLow",L"Outline",L"PlayerValue",L"WeaponOther",L"WeaponSMG",L"WeaponPistol",L"WeaponSniper",L"WeaponMarksman",L"WeaponAssault",L"WeaponLMG",L"WeaponShotgun",L"WeaponLauncher",L"MapLonestar",L"MapValkyra",L"MapManticore",L"MapUnknown",L"Snaplines",L"Grenades",L"Squad"};
 struct Settings {
     bool esp=true,box=true,skeleton=true,distance=true,team=true,downed=false,indicator=true,health=true,healthHideFull=false,grenades=true,grenadeRadar=true;
     bool names=true,weapon=false,playerValue=false,blackBackground=true,map=false,compactLabels=false;
     bool radar=true,radarSmoothing=true,radarDowned=false,snaplines=false;
     bool skeletonArms=true,skeletonHands=true,skeletonFeet=false;
-    bool compass=true,squadPanel=true;
-    int radarRange=200,radarSize=240,radarX=0,radarY=0;
+    bool compass=true,squadPanel=true,squadEsp=true,squadRadar=true;
+    int radarRange=200,radarSize=240,radarX=0,radarY=0,radarBlipBorder=2;
     int squadX=0,squadY=30;
     int range=1000,indicatorRange=300,mapRange=1000,snaplineFreeZone=200;
     int motionHz=30;
@@ -48,7 +48,7 @@ struct Settings {
         {.39f,.86f,1,1},{.39f,.86f,1,1},{1,1,1,1},{1,1,1,1},{.39f,.86f,1,1},{1,.72f,.25f,1},
         {.2f,.9f,.25f,1},{1,.85f,.1f,1},{1,.15f,.15f,1},{.008f,.008f,.008f,.9f},
         {.35f,1,.55f,1},{1,1,1,1},{.25f,.85f,1,1},{1,.85f,.35f,1},{1,.35f,.5f,1},{.8f,.55f,1,1},{.4f,1,.5f,1},{1,.6f,.2f,1},{.9f,.5f,.8f,1},{1,.3f,.2f,1}, {.15f,.6f,1,1},{1,.2f,.2f,1},{.15f,.9f,.3f,1},{.7f,.7f,.7f,1},{.39f,.86f,1.f,.75f},{1,.55f,.15f,1},
-        {.25f,1,.55f,1},{.008f,.008f,.008f,1}
+        {.25f,1,.55f,1}
     }};
 };
 static Settings settings;
@@ -82,7 +82,7 @@ static void SettingsFile(bool save) {
     boolean(L"Grenades",settings.grenades);boolean(L"GrenadeRadar",settings.grenadeRadar);
     boolean(L"Radar",settings.radar);boolean(L"RadarSmoothing",settings.radarSmoothing);boolean(L"RadarDowned",settings.radarDowned);boolean(L"CompactLabels",settings.compactLabels);boolean(L"Snaplines",settings.snaplines);
     boolean(L"SkeletonArms",settings.skeletonArms);boolean(L"SkeletonHands",settings.skeletonHands);boolean(L"SkeletonFeet",settings.skeletonFeet);
-    boolean(L"Compass",settings.compass);boolean(L"SquadPanel",settings.squadPanel);
+    boolean(L"Compass",settings.compass);boolean(L"SquadPanel",settings.squadPanel);boolean(L"SquadEsp",settings.squadEsp);boolean(L"SquadRadar",settings.squadRadar);
     for(int i=0;i<ColorCount;++i){
         wchar_t value[32];swprintf_s(value,L"%08X",ImGui::ColorConvertFloat4ToU32(settings.colors[i]));
         if(save)WritePrivateProfileStringW(L"Colors",colorKeys[i],value,configPath.c_str());
@@ -98,7 +98,7 @@ static void SettingsFile(bool save) {
         if(save)WritePrivateProfileStringW(L"ESP",key,std::to_wstring(value).c_str(),configPath.c_str());
     };
     number(L"MapRange",settings.mapRange,1,1000);number(L"PlayerRange",settings.range,1,1000);number(L"IndicatorRange",settings.indicatorRange,50,1000);number(L"SnaplineFreeZone",settings.snaplineFreeZone,0,1000);number(L"MotionHz",settings.motionHz,10,60);
-    number(L"RadarRange",settings.radarRange,10,1000);number(L"RadarSize",settings.radarSize,160,400);
+    number(L"RadarRange",settings.radarRange,10,1000);number(L"RadarSize",settings.radarSize,160,400);number(L"RadarBlipBorder",settings.radarBlipBorder,0,6);
     number(L"RadarX",settings.radarX,0,100);number(L"RadarY",settings.radarY,0,100);
     number(L"SquadPanelX",settings.squadX,0,100);number(L"SquadPanelY",settings.squadY,0,100);
 }
@@ -569,8 +569,7 @@ static bool DrawMap(const Wardogs::Frame& frame,const Settings& opts,float width
         double x{},y{};if(!map.Project(p.position,x,y))continue;
         int slot=MapUnknown;if(p.team>=0&&p.team<3)slot=MapLonestar+p.team;
         const ImVec2 point{float(x),float(y)};
-        draw->AddCircleFilled(point,5.5f,PackedOpaque(opts.colors[RadarBorderColor]),12);
-        draw->AddCircleFilled(point,3.5f,PackedColor(opts.colors[slot]),12);
+        draw->AddCircleFilled(point,3.5f+float(opts.radarBlipBorder),PackedColor(opts.colors[slot]),12);
     }
     draw->PopClipRect();return true;
 }
@@ -617,13 +616,17 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
     const Wardogs::ProjectionContext projection(frame.camera,width,height);
     auto draw=ImGui::GetBackgroundDrawList();
     const float scale=std::clamp(height/1080.f,1.f,1.5f),labelSize=18.f*scale;
-    constexpr int edges[][2]={{0,1},{1,2},{2,3},{3,4},{4,5},{5,6},{6,7},{7,8},{8,9},{3,10},{10,11},{11,12},{12,13},{5,14},{14,15},{15,16},{16,17},{3,18},{18,19},{19,20},{20,21}};
+    // Arm chains anchor at the neck and run straight out to the upper arm —
+    // the old clavicle segments ({3,10}/{10,11} and {3,18}/{18,19}) drew the
+    // shoulder line up along the spine (live feedback 2026-11-17). Slots:
+    // 0-5 core, 6-9 left leg, 10-13 left arm, 14-17 right leg, 18-21 right arm.
+    constexpr int edges[][2]={{0,1},{1,2},{2,3},{3,4},{4,5},{5,6},{6,7},{7,8},{8,9},{1,11},{11,12},{12,13},{5,14},{14,15},{15,16},{16,17},{1,19},{19,20},{20,21}};
     for(const auto& p:frame.players){
         if(p.dead||(!opts.downed&&p.downed))continue;
         // Squad members render even when team check hides friendlies, and
         // always in the squad color — they are the friendlies you actually
-        // need to track.
-        const bool squad=IsSquadMember(frame,p);
+        // need to track. Toggleable: off treats them as ordinary players.
+        const bool squad=opts.squadEsp&&IsSquadMember(frame,p);
         if(opts.team&&!squad&&Wardogs::TeamRelation(frame.local,p)!=Wardogs::Relation::Enemy)continue;
         const float meters=float((p.position-frame.local.position).Length()/100.);
         if(!std::isfinite(meters))continue;
@@ -773,26 +776,23 @@ static void DrawRadar(const Wardogs::Frame* frame,const Settings& opts,float wid
         for(const auto& player:frame->players){
             // Squad members always show (in the squad color; orange when
             // downed — you want to find them for the revive). Enemies follow
-            // the standard visibility filter.
-            const bool squad=IsSquadMember(*frame,player);
+            // the standard visibility filter. Toggleable: off treats
+            // squadmates as ordinary players.
+            const bool squad=opts.squadRadar&&IsSquadMember(*frame,player);
             if(squad){if(player.dead)continue;}
             else if(!Wardogs::Radar::Visible(*frame,player,opts.radarDowned))continue;
             double x{},y{};if(!projection.Project(player.position,x,y))continue;
             const ImVec2 point{center.x+float(x)*plotRadius,center.y+float(y)*plotRadius};
-            // Border ring: dedicated radar-border color, forced opaque — the
-            // ESP outline color with alpha read as "no border" on the
-            // premultiplied swap chain, and reusing it coupled ESP outline
-            // changes to the radar.
-            draw->AddCircleFilled(point,5.5f,PackedOpaque(opts.colors[RadarBorderColor]),16);
-            draw->AddCircleFilled(point,3.5f,player.downed?PackedColor(opts.colors[DownedColor]):squad?PackedColor(opts.colors[SquadColor]):IM_COL32(255,95,105,255),16);
+            // Blip + border share the blip's own color; the border slider
+            // just grows the dot (live feedback 2026-11-17).
+            draw->AddCircleFilled(point,3.5f+float(opts.radarBlipBorder),player.downed?PackedColor(opts.colors[DownedColor]):squad?PackedColor(opts.colors[SquadColor]):IM_COL32(255,95,105,255),16);
         }
         if(opts.grenades&&opts.grenadeRadar){
             std::shared_ptr<const std::vector<GrenadeBlip>> nades;{std::lock_guard lock(stateMutex);nades=grenadeView;}
             for(const auto& n:*nades){
                 double x{},y{};if(!projection.Project(n.position,x,y))continue;
                 const ImVec2 point{center.x+float(x)*plotRadius,center.y+float(y)*plotRadius};
-                draw->AddCircleFilled(point,4.5f,PackedOpaque(opts.colors[RadarBorderColor]),12);
-                draw->AddCircleFilled(point,3.f,PackedColor(opts.colors[GrenadeColor]),12);
+                draw->AddCircleFilled(point,3.f+float(opts.radarBlipBorder),PackedColor(opts.colors[GrenadeColor]),12);
             }
         }
         // Fixed up-pointing arrow: the plot rotates with the selected frame's yaw.
@@ -911,13 +911,15 @@ static bool Menu(const std::string& message,float hz){
         ImGui::TextWrapped(edit.radarSmoothing?"Smooth movement adds some delay.":"Latest readings respond sooner but may look stepped.");
         changed|=ImGui::SliderInt("Radar range",&edit.radarRange,10,1000,"%d m",ImGuiSliderFlags_AlwaysClamp);
         changed|=ImGui::SliderInt("Radar size",&edit.radarSize,160,400,"%d px",ImGuiSliderFlags_AlwaysClamp);
+        changed|=ImGui::SliderInt("Blip border size",&edit.radarBlipBorder,0,6,"%d px",ImGuiSliderFlags_AlwaysClamp);
+        if(ImGui::IsItemHovered())ImGui::SetTooltip("Extra thickness around radar/map dots, drawn in the dot's own color.");
         changed|=ImGui::SliderInt("Radar position X",&edit.radarX,0,100,"%d%%",ImGuiSliderFlags_AlwaysClamp);
         changed|=ImGui::SliderInt("Radar position Y",&edit.radarY,0,100,"%d%%",ImGuiSliderFlags_AlwaysClamp);
         if(ImGui::IsItemHovered())ImGui::SetTooltip("0/0 = top-left corner, 100/100 = bottom-right.");
         changed|=ImGui::Checkbox("Show downed enemies",&edit.radarDowned);
         changed|=ImGui::Checkbox("Compass rose",&edit.compass);
-        if(ImGui::IsItemHovered())ImGui::SetTooltip("Rotating N/E/S/W ring around the radar edge. N = camera yaw 0.");
-        ImGui::SeparatorText("Squad panel");
+        if(ImGui::IsItemHovered())ImGui::SetTooltip("Rotating N/E/S/W ring around the radar edge. N = in-game north.");
+        ImGui::SeparatorText("Squad");
         changed|=ImGui::Checkbox("Squad status panel",&edit.squadPanel);
         if(ImGui::IsItemHovered())ImGui::SetTooltip("Squadmate names + health bars. Only appears when you are in a squad.");
         if(edit.squadPanel){
@@ -925,6 +927,10 @@ static bool Menu(const std::string& message,float hz){
             changed|=ImGui::SliderInt("Squad panel Y",&edit.squadY,0,100,"%d%%",ImGuiSliderFlags_AlwaysClamp);
             if(ImGui::IsItemHovered())ImGui::SetTooltip("0/0 = top-left corner, 100/100 = bottom-right.");
         }
+        changed|=ImGui::Checkbox("Squad members on ESP",&edit.squadEsp);
+        if(ImGui::IsItemHovered())ImGui::SetTooltip("Squadmates render in the squad color even with team check on. Off: treated as ordinary players.");
+        changed|=ImGui::Checkbox("Squad members on radar",&edit.squadRadar);
+        if(ImGui::IsItemHovered())ImGui::SetTooltip("Squadmates always show on the radar in the squad color. Off: standard visibility rules.");
         ImGui::TextWrapped("Top follows your camera. Range is horizontal distance. Only confirmed enemies are shown.");
         ImGui::EndTabItem();
     }

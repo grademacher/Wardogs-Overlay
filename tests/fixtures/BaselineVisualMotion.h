@@ -1,13 +1,16 @@
 // Frozen reference implementation for differential regression tests.
-// Re-frozen 2026-11-17 for pose-aware bone interpolation.
+// Re-frozen 2026-11-17 for capped bone-velocity extrapolation.
 #pragma once
 #include "core/Reader.h"
 #include <deque>
 #include <memory>
 #include <iterator>
 
-// Render-only interpolation. No prediction, no resurrecting missing actors and
-// no feeding held/interpolated bones into the input path.
+// Render-only smoothing. Positions interpolate between real capture samples
+// only — no prediction, no resurrecting missing actors, and no feeding
+// held/interpolated bones into the input path. Bones may additionally
+// extrapolate <=150 ms (displacement-capped) from the last two posed samples
+// while waiting for the next pose under the reader's budget rotation.
 namespace Wardogs {
 class BaselinePlaybackClock {
     double target_{},last_{};std::uint64_t world_{},pawn_{};
@@ -190,33 +193,51 @@ public:
             // skeleton rigidly following the root. Walk to this player's own
             // posed samples on each side of the target instead, bridging read
             // misses and unposed captures; removals and identity/life changes
-            // remain hard boundaries. Both endpoints are real samples, so this
-            // stays interpolation — never extrapolation.
-            auto posedEndpoint=[&](auto start,bool backwards)->const Sample* {
+            // remain hard boundaries. Returns samples_.end() when none.
+            auto posedEndpoint=[&](auto start,bool backwards){
                 auto it=start;
                 for(int steps=0;steps<48;++steps) {
                     const auto& sample=**it;
-                    if(std::abs(sample.time-(*start)->time)>(adaptive?.75:.3))return nullptr;
+                    if(std::abs(sample.time-(*start)->time)>(adaptive?.75:.3))return samples_.end();
                     if(auto found=sample.Find(player)) {
-                        if(!SameSource(found->motion,player.motion))return nullptr;
-                        if(found->hasBones)return &sample;
+                        if(!SameSource(found->motion,player.motion))return samples_.end();
+                        if(found->hasBones)return it;
                     } else {
                         const bool missed=std::any_of(sample.frame.unreadPlayers.begin(),sample.frame.unreadPlayers.end(),[&](const Player& missing){return Same(missing,player)&&SameSource(missing.motion,player.motion);});
-                        if(!missed)return nullptr;
+                        if(!missed)return samples_.end();
                     }
                     if(backwards){if(it==samples_.begin())break;--it;}else{++it;if(it==samples_.end())break;}
                 }
-                return nullptr;
+                return samples_.end();
             };
-            const auto boneBefore=posedEndpoint(beforeIt,true),boneAfter=posedEndpoint(afterIt,false);
+            const auto boneBeforeIt=posedEndpoint(beforeIt,true),boneAfterIt=posedEndpoint(afterIt,false);
+            const Sample* boneBefore=boneBeforeIt!=samples_.end()?boneBeforeIt->get():nullptr;
+            const Sample* boneAfter=boneAfterIt!=samples_.end()?boneAfterIt->get():nullptr;
             const Player* bp=boneBefore?boneBefore->Find(player):nullptr;
             const Player* bq=boneAfter?boneAfter->Find(player):nullptr;
             const double boneDt=(boneBefore&&boneAfter)?boneAfter->time-boneBefore->time:0;
             const bool boneLerp=bp&&bq&&boneDt>0&&boneDt<=(adaptive?1.:.35)&&(bq->position-bp->position).Length()<=1000;
             const double boneT=boneLerp?std::clamp((target-boneBefore->time)/boneDt,0.,1.):0;
+            // No newer posed sample captured yet: extrapolate bone velocity from
+            // the last two posed samples, capped at 150 ms / 150 cm per bone so
+            // a direction change can only overshoot briefly. Positions never
+            // extrapolate — bones only, and only until the next pose arrives.
+            const Sample* bonePrev=nullptr;const Player* pp=nullptr;
+            if(!boneLerp&&boneBeforeIt!=samples_.end()&&boneBeforeIt!=samples_.begin()) {
+                auto prevStart=boneBeforeIt;--prevStart;
+                const auto bonePrevIt=posedEndpoint(prevStart,true);
+                if(bonePrevIt!=samples_.end()){bonePrev=bonePrevIt->get();pp=bonePrev->Find(player);}
+            }
+            const double extDt=(bonePrev&&boneBefore)?boneBefore->time-bonePrev->time:0;
+            const bool boneExtra=bp&&pp&&extDt>0&&extDt<=1.&&(bp->position-pp->position).Length()<=1000;
+            const double extT=boneExtra?std::clamp(target-boneBefore->time,0.,.15):0;
             for(size_t bone=0;bone<22;++bone) {
                 if(boneLerp&&bp->boneValid[bone]&&bq->boneValid[bone]&&(bq->bones[bone]-bp->bones[bone]).Length()<1200) {
                     player.bones[bone]=Lerp(bp->bones[bone],bq->bones[bone],boneT);player.boneValid[bone]=true;
+                } else if(boneExtra&&bp->boneValid[bone]&&pp->boneValid[bone]&&(bp->bones[bone]-pp->bones[bone]).Length()<1200) {
+                    const auto step=(bp->bones[bone]-pp->bones[bone])*(extT/extDt);
+                    if(step.Length()<150){player.bones[bone]=bp->bones[bone]+step;player.boneValid[bone]=true;}
+                    else if(player.boneValid[bone])player.bones[bone]=player.bones[bone]+shift;
                 } else if(player.boneValid[bone]) player.bones[bone]=player.bones[bone]+shift;
             }
             player.position=root;

@@ -96,8 +96,8 @@ static void PoseInterpolationChecks(){
         Require(p.boneValid[0],"posed interpolation dropped a bone");
         Require(near(p.bones[0].x,75)&&near(p.bones[0].z,90),"bones did not interpolate between posed samples");
     }
-    {   // No posed sample at or after the target: hold the latest pose shifted
-        // by the root, never extrapolate.
+    {   // Single past posed sample (no velocity): hold the latest pose shifted
+        // by the root.
         VisualMotion history;
         history.Push(make(0,true),10.00);history.Push(make(1,false),10.05);
         history.Push(make(2,false),10.10);history.Push(make(3,false),10.15);
@@ -108,7 +108,21 @@ static void PoseInterpolationChecks(){
         Require(p.boneValid[0],"pose fallback dropped a held bone");
         Require(near(p.bones[0].x,25),"fallback did not hold the latest pose shifted by root");
     }
-    std::cout<<"PASS: bones interpolate across unposed captures and hold without extrapolating\n";
+    {   // Two past posed samples but none at/after the target: extrapolate bone
+        // velocity (capped) instead of holding. Posed ticks move 0->10 while
+        // the root sprints on to 150; bones must follow the bone velocity (25),
+        // not the root-shifted stale pose (95).
+        VisualMotion history;
+        history.Push(make(0,true),10.00);history.Push(make(1,true),10.05);
+        history.Push(make(2,false),10.10);history.Push(make(3,false),10.15);
+        const auto frame=history.SampleAt(10.16,.02,true,10.125);
+        Require(frame.valid&&frame.players.size()==1,"bone extrapolation produced no player");
+        const auto& p=frame.players[0];
+        Require(near(p.position.x,95),"extrapolation root did not follow capture interpolation");
+        Require(p.boneValid[0],"bone extrapolation dropped a bone");
+        Require(near(p.bones[0].x,25)&&near(p.bones[0].z,90),"bones did not extrapolate from posed velocity");
+    }
+    std::cout<<"PASS: bones interpolate across unposed captures, hold without velocity, and extrapolate briefly from posed velocity\n";
 }
 static void RadarChecks(){
     auto point=[](double yaw,Vector position,double x,double y){

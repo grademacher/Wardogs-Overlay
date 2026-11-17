@@ -182,7 +182,11 @@ public:
         // pose) grows without bound so a crowded view cannot starve anyone,
         // while distance moved since that pose breaks ties toward the players
         // whose skeleton lag is most visible. Never-posed players sort first.
-        constexpr std::size_t poseBudget=32;
+        // Budget raised 32->56 (2026-11-17): pose reads are selective (mapped
+        // bones + ancestors only), so the rotation gap — not DMA volume — was
+        // the skeleton-lag driver. Watch the Reader scatter log if descriptors
+        // or bytes balloon on crowded servers.
+        constexpr std::size_t poseBudget=56;
         auto& candidates=poseCandidates_;candidates.clear();
         for(std::size_t i=0;i<frame.players.size();++i) {
             const auto& p=frame.players[i];const auto& source=*p.motion;
