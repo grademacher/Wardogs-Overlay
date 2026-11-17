@@ -39,7 +39,9 @@ struct Settings {
     bool names=true,weapon=false,playerValue=false,blackBackground=true,map=false,compactLabels=false;
     bool radar=true,radarSmoothing=true,radarDowned=false,snaplines=false;
     bool skeletonArms=true,skeletonHands=true,skeletonFeet=false;
+    bool compass=true,squadPanel=true;
     int radarRange=200,radarSize=240,radarX=0,radarY=0;
+    int squadX=0,squadY=30;
     int range=1000,indicatorRange=300,mapRange=1000,snaplineFreeZone=200;
     int motionHz=30;
     std::array<ImVec4,ColorCount> colors{{
@@ -79,6 +81,7 @@ static void SettingsFile(bool save) {
     boolean(L"Grenades",settings.grenades);boolean(L"GrenadeRadar",settings.grenadeRadar);
     boolean(L"Radar",settings.radar);boolean(L"RadarSmoothing",settings.radarSmoothing);boolean(L"RadarDowned",settings.radarDowned);boolean(L"CompactLabels",settings.compactLabels);boolean(L"Snaplines",settings.snaplines);
     boolean(L"SkeletonArms",settings.skeletonArms);boolean(L"SkeletonHands",settings.skeletonHands);boolean(L"SkeletonFeet",settings.skeletonFeet);
+    boolean(L"Compass",settings.compass);boolean(L"SquadPanel",settings.squadPanel);
     for(int i=0;i<ColorCount;++i){
         wchar_t value[32];swprintf_s(value,L"%08X",ImGui::ColorConvertFloat4ToU32(settings.colors[i]));
         if(save)WritePrivateProfileStringW(L"Colors",colorKeys[i],value,configPath.c_str());
@@ -96,6 +99,7 @@ static void SettingsFile(bool save) {
     number(L"MapRange",settings.mapRange,1,1000);number(L"PlayerRange",settings.range,1,1000);number(L"IndicatorRange",settings.indicatorRange,50,1000);number(L"SnaplineFreeZone",settings.snaplineFreeZone,0,1000);number(L"MotionHz",settings.motionHz,10,60);
     number(L"RadarRange",settings.radarRange,10,1000);number(L"RadarSize",settings.radarSize,160,400);
     number(L"RadarX",settings.radarX,0,100);number(L"RadarY",settings.radarY,0,100);
+    number(L"SquadPanelX",settings.squadX,0,100);number(L"SquadPanelY",settings.squadY,0,100);
 }
 static void Discover(std::uint64_t base,std::stop_token stop) {
     double lastWeaponReport=Seconds();
@@ -104,7 +108,7 @@ static void Discover(std::uint64_t base,std::stop_token stop) {
     while(running&&!stop.stop_requested()){
         const auto begin=Clock::now();auto opts=GetSettings();memory.Clear();
         if(!opts.esp&&!opts.radar){Pause(std::chrono::milliseconds(100));continue;}
-        auto frame=reader.Capture(opts.esp&&opts.skeleton,opts.range,opts.esp&&opts.names,opts.esp&&opts.weapon);
+        auto frame=reader.Capture(opts.esp&&opts.skeleton,opts.range,opts.esp&&(opts.names||opts.squadPanel),opts.esp&&opts.weapon);
         const auto end=Clock::now();const auto elapsed=std::chrono::duration<double,std::milli>(end-begin).count();
         const bool valid=frame.valid;
         if(valid&&opts.weapon&&Seconds()-lastWeaponReport>=15){
@@ -194,7 +198,7 @@ static void Worker() {
                     if(processMisses>=2){Log("Game process ended or changed; releasing scatter handles and waiting to reconnect.");break;}
                 }
                 {std::lock_guard lock(stateMutex);seed=discovery;age=Seconds()-discoveryAt;cost=discoveryMs;}
-                if(!opts.esp&&!opts.radar){motion.Clear();readHzEma=0;{std::lock_guard lock(stateMutex);history=std::make_shared<const Wardogs::VisualMotion>();readHz=0;}Pause(std::chrono::milliseconds(100));continue;}
+                if(!opts.esp&&!opts.radar&&!opts.squadPanel){motion.Clear();readHzEma=0;{std::lock_guard lock(stateMutex);history=std::make_shared<const Wardogs::VisualMotion>();readHz=0;}Pause(std::chrono::milliseconds(100));continue;}
                 memory.Clear();Wardogs::Frame frame;
                 // A roster is metadata, not a positional sample. MotionReader checks
                 // current world, pawn identities, life tags and positions each capture.
@@ -520,6 +524,10 @@ static ImU32 PackedColor(ImVec4 color){
     if((packed&0x00FFFFFF)==0&&(packed&0xFF000000))packed|=0x00010101;
     return packed;
 }
+// Border rings around radar/map blips: the outline color default is near-black
+// at 0.9 alpha, which reads as "no border" on the premultiplied DComp chain.
+// Blip borders always draw fully opaque regardless of the outline alpha.
+static ImU32 PackedOpaque(ImVec4 color){color.w=1.f;return PackedColor(color);}
 static ImVec4 Blend(ImVec4 a,ImVec4 b,float t){return {a.x+(b.x-a.x)*t,a.y+(b.y-a.y)*t,a.z+(b.z-a.z)*t,a.w+(b.w-a.w)*t};}
 static void ClearLabel(ImDrawList* draw,ImVec2 centerTop,const char* text,ImU32 foreground,ImU32 outline,float size,bool compact=false){
     auto font=ImGui::GetFont();const auto extent=font->CalcTextSizeA(size,FLT_MAX,0,text);
@@ -547,7 +555,7 @@ static bool DrawMap(const Wardogs::Frame& frame,const Settings& opts,float width
         double x{},y{};if(!map.Project(p.position,x,y))continue;
         int slot=MapUnknown;if(p.team>=0&&p.team<3)slot=MapLonestar+p.team;
         const ImVec2 point{float(x),float(y)};
-        draw->AddCircleFilled(point,5.5f,PackedColor(opts.colors[OutlineColor]),12);
+        draw->AddCircleFilled(point,5.5f,PackedOpaque(opts.colors[OutlineColor]),12);
         draw->AddCircleFilled(point,3.5f,PackedColor(opts.colors[slot]),12);
     }
     draw->PopClipRect();return true;
@@ -721,6 +729,28 @@ static void DrawRadar(const Wardogs::Frame* frame,const Settings& opts,float wid
     draw->AddLine({center.x,center.y-plotRadius},{center.x,center.y+plotRadius},grid);
     const bool ready=frame&&frame->valid&&frame->local.position.Valid()&&std::isfinite(frame->camera.rotation.y);
     if(ready){
+        if(opts.compass){
+            // Compass rose: cardinal letters + ticks rotate with the camera,
+            // using the same math as Radar::Projection (camera-forward = up).
+            // Convention: world +X = N, +Y = E, so camera yaw acts like a
+            // compass heading — N sits at the top when yaw is 0.
+            const double yaw=std::remainder(frame->camera.rotation.y,360.)*3.141592653589793/180.;
+            const double cs=std::cos(yaw),sn=std::sin(yaw);
+            auto spot=[&](double dx,double dy,float ring){
+                return ImVec2{center.x+float((-dx*sn+dy*cs))*ring,center.y+float(-(dx*cs+dy*sn))*ring};};
+            for(int i=0;i<8;++i){
+                const double a=i*3.141592653589793/4.;
+                draw->AddCircleFilled(spot(std::cos(a),std::sin(a),radius-3.f),1.5f,grid,8);
+            }
+            static const struct {const char* label;double dx,dy;} cardinals[]={{"N",1,0},{"E",0,1},{"S",-1,0},{"W",0,-1}};
+            auto font=ImGui::GetFont();
+            for(const auto& c:cardinals){
+                const auto at=spot(c.dx,c.dy,radius-13.f);
+                const auto extent=font->CalcTextSizeA(13.f,FLT_MAX,0,c.label);
+                const bool north=c.label[0]=='N';
+                draw->AddText(font,13.f,{at.x-extent.x*.5f,at.y-extent.y*.5f},north?IM_COL32(235,240,245,255):IM_COL32(150,175,200,235),c.label);
+            }
+        }
         const Wardogs::Radar::Projection projection(frame->local.position,frame->camera.rotation.y,opts.radarRange);
         for(const auto& player:frame->players){
             if(!Wardogs::Radar::Visible(*frame,player,opts.radarDowned))continue;
@@ -728,8 +758,10 @@ static void DrawRadar(const Wardogs::Frame* frame,const Settings& opts,float wid
             const ImVec2 point{center.x+float(x)*plotRadius,center.y+float(y)*plotRadius};
             // Border ring uses the ESP outline color (thick enough to read as a
             // deliberate edge at any rotation; the old hardcoded near-black 5px
-            // ring shimmered against the fill during camera rotation).
-            draw->AddCircleFilled(point,5.5f,PackedColor(opts.colors[OutlineColor]),16);
+            // ring shimmered against the fill during camera rotation). Forced
+            // opaque: the outline color's alpha would otherwise read as
+            // "transparent border" on the premultiplied swap chain.
+            draw->AddCircleFilled(point,5.5f,PackedOpaque(opts.colors[OutlineColor]),16);
             draw->AddCircleFilled(point,3.5f,player.downed?PackedColor(opts.colors[DownedColor]):IM_COL32(255,95,105,255),16);
         }
         if(opts.grenades&&opts.grenadeRadar){
@@ -737,7 +769,7 @@ static void DrawRadar(const Wardogs::Frame* frame,const Settings& opts,float wid
             for(const auto& n:*nades){
                 double x{},y{};if(!projection.Project(n.position,x,y))continue;
                 const ImVec2 point{center.x+float(x)*plotRadius,center.y+float(y)*plotRadius};
-                draw->AddCircleFilled(point,4.5f,PackedColor(opts.colors[OutlineColor]),12);
+                draw->AddCircleFilled(point,4.5f,PackedOpaque(opts.colors[OutlineColor]),12);
                 draw->AddCircleFilled(point,3.f,PackedColor(opts.colors[GrenadeColor]),12);
             }
         }
@@ -748,6 +780,49 @@ static void DrawRadar(const Wardogs::Frame* frame,const Settings& opts,float wid
     if(ready)std::snprintf(label,sizeof(label),"%d m / %s",opts.radarRange,opts.radarSmoothing?"Smoothed":"Latest");
     else std::snprintf(label,sizeof(label),"Waiting for position");
     draw->AddText({center.x-radius,center.y+radius+8},IM_COL32(225,235,245,255),label);
+}
+// Squad panel position is a percentage of the free screen area, same
+// convention as the radar (0/0 = top-left, 100/100 = bottom-right).
+static ImVec2 SquadPanelPos(const Settings& opts,float width,float height,float panelW,float panelH){
+    return {24.f+std::max(0.f,width-48.f-panelW)*(opts.squadX/100.f),
+            24.f+std::max(0.f,height-48.f-panelH)*(opts.squadY/100.f)};
+}
+// Squad status panel: squadmate names + health bars. Members are roster
+// players whose squad Guid matches the local player's (chain verified
+// 2026-11-15). Names come from the discovery scan, which is kept on whenever
+// the panel is enabled even if ESP names are off.
+static void DrawSquadPanel(const Wardogs::Frame* frame,const Settings& opts,float width,float height){
+    if(!opts.squadPanel||!frame||!frame->valid)return;
+    const std::array<std::uint32_t,4> zero{};
+    if(frame->local.squad==zero)return; // not in a squad (or squad unverified)
+    std::vector<const Wardogs::Player*> members;
+    for(const auto& p:frame->players)if(p.squad==frame->local.squad)members.push_back(&p);
+    if(members.empty())return;
+    std::sort(members.begin(),members.end(),[](const auto* a,const auto* b){return a->name<b->name;});
+    const float rowH=22.f,panelW=196.f,panelH=32.f+rowH*members.size();
+    const ImVec2 pos=SquadPanelPos(opts,width,height,panelW,panelH);
+    auto draw=ImGui::GetBackgroundDrawList();
+    auto font=ImGui::GetFont();
+    draw->AddRectFilled(pos,{pos.x+panelW,pos.y+panelH},IM_COL32(12,19,29,225),6.f);
+    draw->AddRect(pos,{pos.x+panelW,pos.y+panelH},IM_COL32(117,149,176,230),6.f,0,1.5f);
+    draw->AddText(font,14.f,{pos.x+10,pos.y+7},IM_COL32(225,235,245,255),"SQUAD");
+    char count[8];std::snprintf(count,sizeof(count),"%zu",members.size());
+    draw->AddText(font,11.f,{pos.x+panelW-30,pos.y+9},IM_COL32(117,149,176,235),count);
+    for(size_t i=0;i<members.size();++i){
+        const auto& p=*members[i];
+        const float y=pos.y+30.f+rowH*i;
+        const auto nameColor=p.downed?PackedColor(opts.colors[DownedColor]):IM_COL32(225,235,245,255);
+        draw->PushClipRect({pos.x+8,y},{pos.x+panelW-88.f,y+rowH},true);
+        draw->AddText(font,13.f,{pos.x+10,y+3},nameColor,p.name.empty()?"?":p.name.c_str());
+        draw->PopClipRect();
+        if(p.health>=0){
+            const float barW=62.f,barH=7.f,bx=pos.x+panelW-14.f-barW,by=y+6.f;
+            const float hp=std::clamp(p.health/100.f,0.f,1.f);
+            const ImU32 hc=PackedColor(hp>.5f?Blend(opts.colors[HealthMid],opts.colors[HealthHigh],(hp-.5f)*2):Blend(opts.colors[HealthLow],opts.colors[HealthMid],hp*2));
+            draw->AddRectFilled({bx-1,by-1},{bx+barW+1,by+barH+1},PackedOpaque(opts.colors[OutlineColor]),3.f);
+            if(hp>0)draw->AddRectFilled({bx,by},{bx+barW*hp,by+barH},hc,3.f);
+        }
+    }
 }
 static bool Menu(const std::string& message,float hz){
     if(!menu)return false;bool changed=false;Settings edit=GetSettings();
@@ -820,6 +895,16 @@ static bool Menu(const std::string& message,float hz){
         changed|=ImGui::SliderInt("Radar position Y",&edit.radarY,0,100,"%d%%",ImGuiSliderFlags_AlwaysClamp);
         if(ImGui::IsItemHovered())ImGui::SetTooltip("0/0 = top-left corner, 100/100 = bottom-right.");
         changed|=ImGui::Checkbox("Show downed enemies",&edit.radarDowned);
+        changed|=ImGui::Checkbox("Compass rose",&edit.compass);
+        if(ImGui::IsItemHovered())ImGui::SetTooltip("Rotating N/E/S/W ring around the radar edge. N = camera yaw 0.");
+        ImGui::SeparatorText("Squad panel");
+        changed|=ImGui::Checkbox("Squad status panel",&edit.squadPanel);
+        if(ImGui::IsItemHovered())ImGui::SetTooltip("Squadmate names + health bars. Only appears when you are in a squad.");
+        if(edit.squadPanel){
+            changed|=ImGui::SliderInt("Squad panel X",&edit.squadX,0,100,"%d%%",ImGuiSliderFlags_AlwaysClamp);
+            changed|=ImGui::SliderInt("Squad panel Y",&edit.squadY,0,100,"%d%%",ImGuiSliderFlags_AlwaysClamp);
+            if(ImGui::IsItemHovered())ImGui::SetTooltip("0/0 = top-left corner, 100/100 = bottom-right.");
+        }
         ImGui::TextWrapped("Top follows your camera. Range is horizontal distance. Only confirmed enemies are shown.");
         ImGui::EndTabItem();
     }
@@ -1030,6 +1115,7 @@ int main(int argc,char** argv){
         const auto* radarFrame=(test||renderSettings.radarSmoothing)?&frame:snapshots->Latest(renderNow);
         stageStart=Clock::now();
         DrawRadar(radarFrame,renderSettings,io.DisplaySize.x,io.DisplaySize.y);
+        DrawSquadPanel(radarFrame,renderSettings,io.DisplaySize.x,io.DisplaySize.y);
         profiler.Add(FrameProfiler::RadarStage,stageStart);
         stageStart=Clock::now();
         const bool menuChanged=Menu(message,hz);
