@@ -750,8 +750,8 @@ static void DrawRadar(const Wardogs::Frame* frame,const Settings& opts,float wid
         if(opts.compass){
             // Compass rose: cardinal letters + ticks rotate with the camera,
             // using the same math as Radar::Projection (camera-forward = up).
-            // Convention: world +X = N, +Y = E, so camera yaw acts like a
-            // compass heading — N sits at the top when yaw is 0.
+            // Convention (live-verified 2026-11-17): world -Y = N, +X = E, so
+            // camera yaw acts like a compass heading.
             const double yaw=std::remainder(frame->camera.rotation.y,360.)*3.141592653589793/180.;
             const double cs=std::cos(yaw),sn=std::sin(yaw);
             auto spot=[&](double dx,double dy,float ring){
@@ -760,7 +760,7 @@ static void DrawRadar(const Wardogs::Frame* frame,const Settings& opts,float wid
                 const double a=i*3.141592653589793/4.;
                 draw->AddCircleFilled(spot(std::cos(a),std::sin(a),radius-3.f),1.5f,grid,8);
             }
-            static const struct {const char* label;double dx,dy;} cardinals[]={{"N",1,0},{"E",0,1},{"S",-1,0},{"W",0,-1}};
+            static const struct {const char* label;double dx,dy;} cardinals[]={{"N",0,-1},{"E",1,0},{"S",0,1},{"W",-1,0}};
             auto font=ImGui::GetFont();
             for(const auto& c:cardinals){
                 const auto at=spot(c.dx,c.dy,radius-13.f);
