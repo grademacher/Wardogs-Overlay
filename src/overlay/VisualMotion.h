@@ -182,9 +182,39 @@ public:
             const double playerT=std::clamp((target-ps->time)/playerDt,0.,1.);
             auto root=Lerp(p->position,q->position,playerT);
             auto shift=root-player.position;
+            // Pose-aware bone endpoints. The reader re-poses players on a budget
+            // rotation, so the capture samples bracketing the playback target
+            // usually lack this player's bones; requiring them there leaves the
+            // skeleton rigidly following the root. Walk to this player's own
+            // posed samples on each side of the target instead, bridging read
+            // misses and unposed captures; removals and identity/life changes
+            // remain hard boundaries. Both endpoints are real samples, so this
+            // stays interpolation — never extrapolation.
+            auto posedEndpoint=[&](auto start,bool backwards)->const Sample* {
+                auto it=start;
+                for(int steps=0;steps<48;++steps) {
+                    const auto& sample=**it;
+                    if(std::abs(sample.time-(*start)->time)>(adaptive?.75:.3))return nullptr;
+                    if(auto found=sample.Find(player)) {
+                        if(!SameSource(found->motion,player.motion))return nullptr;
+                        if(found->hasBones)return &sample;
+                    } else {
+                        const bool missed=std::any_of(sample.frame.unreadPlayers.begin(),sample.frame.unreadPlayers.end(),[&](const Player& missing){return Same(missing,player)&&SameSource(missing.motion,player.motion);});
+                        if(!missed)return nullptr;
+                    }
+                    if(backwards){if(it==samples_.begin())break;--it;}else{++it;if(it==samples_.end())break;}
+                }
+                return nullptr;
+            };
+            const auto boneBefore=posedEndpoint(beforeIt,true),boneAfter=posedEndpoint(afterIt,false);
+            const Player* bp=boneBefore?boneBefore->Find(player):nullptr;
+            const Player* bq=boneAfter?boneAfter->Find(player):nullptr;
+            const double boneDt=(boneBefore&&boneAfter)?boneAfter->time-boneBefore->time:0;
+            const bool boneLerp=bp&&bq&&boneDt>0&&boneDt<=(adaptive?1.:.35)&&(bq->position-bp->position).Length()<=1000;
+            const double boneT=boneLerp?std::clamp((target-boneBefore->time)/boneDt,0.,1.):0;
             for(size_t bone=0;bone<22;++bone) {
-                if(p->boneValid[bone]&&q->boneValid[bone]&&(q->bones[bone]-p->bones[bone]).Length()<1200) {
-                    player.bones[bone]=Lerp(p->bones[bone],q->bones[bone],playerT);player.boneValid[bone]=true;
+                if(boneLerp&&bp->boneValid[bone]&&bq->boneValid[bone]&&(bq->bones[bone]-bp->bones[bone]).Length()<1200) {
+                    player.bones[bone]=Lerp(bp->bones[bone],bq->bones[bone],boneT);player.boneValid[bone]=true;
                 } else if(player.boneValid[bone]) player.bones[bone]=player.bones[bone]+shift;
             }
             player.position=root;

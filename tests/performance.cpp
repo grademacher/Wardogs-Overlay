@@ -70,6 +70,46 @@ static void Differential(){
     }
     std::cout<<"PASS: 43,200 differential samples plus timing, identity, clear, and copy checks\n";
 }
+// Pose-aware bone interpolation: the reader re-poses players on a budget
+// rotation, so most capture samples lack a given player's bones. Bones must
+// interpolate between the player's own posed samples around the playback
+// target rather than rigidly following the root position.
+static void PoseInterpolationChecks(){
+    auto make=[](int tick,bool posed){
+        Frame frame;frame.valid=true;frame.world=1;frame.local.pawn=1;frame.camera.fov=90;
+        frame.camera.location={0,0,0};frame.local.position={0,0,0};
+        Player p;p.pawn=100;p.state=300;p.mesh=500;
+        p.position={tick==0?0.:tick==1?10.:tick==2?40.:150.,0,0};
+        if(posed){p.hasBones=true;p.boneValid.fill(true);
+            for(size_t b=0;b<22;++b)p.bones[b]=p.position+Vector{0,0,90.-b*2};}
+        frame.players.push_back(std::move(p));return frame;
+    };
+    auto near=[](double a,double b){return std::abs(a-b)<1e-6;};
+    {   // Both posed endpoints exist: bones lerp across the unposed captures.
+        VisualMotion history;
+        history.Push(make(0,true),10.00);history.Push(make(1,false),10.05);
+        history.Push(make(2,false),10.10);history.Push(make(3,true),10.15);
+        const auto frame=history.SampleAt(10.16,.02,true,10.075);
+        Require(frame.valid&&frame.players.size()==1,"posed interpolation produced no player");
+        const auto& p=frame.players[0];
+        Require(near(p.position.x,25),"root did not follow capture interpolation");
+        Require(p.boneValid[0],"posed interpolation dropped a bone");
+        Require(near(p.bones[0].x,75)&&near(p.bones[0].z,90),"bones did not interpolate between posed samples");
+    }
+    {   // No posed sample at or after the target: hold the latest pose shifted
+        // by the root, never extrapolate.
+        VisualMotion history;
+        history.Push(make(0,true),10.00);history.Push(make(1,false),10.05);
+        history.Push(make(2,false),10.10);history.Push(make(3,false),10.15);
+        const auto frame=history.SampleAt(10.16,.02,true,10.075);
+        Require(frame.valid&&frame.players.size()==1,"pose fallback produced no player");
+        const auto& p=frame.players[0];
+        Require(near(p.position.x,25),"fallback root did not follow capture interpolation");
+        Require(p.boneValid[0],"pose fallback dropped a held bone");
+        Require(near(p.bones[0].x,25),"fallback did not hold the latest pose shifted by root");
+    }
+    std::cout<<"PASS: bones interpolate across unposed captures and hold without extrapolating\n";
+}
 static void RadarChecks(){
     auto point=[](double yaw,Vector position,double x,double y){
         Radar::Projection projection({1000,2000,500},yaw,100);
@@ -165,7 +205,7 @@ static void ReuseBenchmark(){
 }
 int main(){
     try{
-        Differential();RadarChecks();OptimizationTests::ProjectionChecks();OptimizationTests::BufferChecks();OptimizationTests::ProjectionBenchmark();
+        Differential();PoseInterpolationChecks();RadarChecks();OptimizationTests::ProjectionChecks();OptimizationTests::BufferChecks();OptimizationTests::ProjectionBenchmark();
         OptimizationTests::LifeChecks();OptimizationTests::RelationChecks();OptimizationTests::Utf8Checks();OptimizationTests::WeaponChecks();OptimizationTests::DiscoveryChecks();
         OptimizationTests::DumpTests::DumperChecks();
         OptimizationTests::AnchorsTests::AnchorsChecks();

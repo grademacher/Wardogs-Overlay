@@ -8,7 +8,13 @@ class MotionReader {
     Reader::ReadFn read_;
     Reader::PrefetchFn prefetch_;
     std::uint64_t base_,world_{};
-    std::size_t poseCursor_{};
+    // Priority pose rotation state: each pawn's last posed position and how
+    // many captures ago it was posed. Aging guarantees no one starves; the
+    // movement term serves visibly moving players more often.
+    struct PoseMark {Vector position{};std::uint32_t age{};};
+    std::unordered_map<std::uint64_t,PoseMark> poseMarks_;
+    struct PoseCandidate {std::size_t index;double priority;};
+    std::vector<PoseCandidate> poseCandidates_;
     // Owned by this reader's worker, never published in a Frame. Keep capacity
     // across captures; reset validity and pose metadata before every reuse.
     struct Pose {Array array{};Transform component{};std::vector<int> indices;};
@@ -74,10 +80,11 @@ public:
     MotionReader(std::uint64_t base,Reader::ReadFn read,Reader::PrefetchFn prefetch):read_(std::move(read)),prefetch_(std::move(prefetch)),base_(base){}
     Frame Capture(const Frame& seed,bool bones,double boneDistance) {
         if(!seed.valid||!seed.local.motion||!Pointer(seed.controller)||!Pointer(seed.cameraManager)||seed.cameraOffset<0) return {};
-        if(world_!=seed.world){lastLife_.clear();poseCursor_=0;world_=seed.world;}
+        if(world_!=seed.world){lastLife_.clear();poseMarks_.clear();world_=seed.world;}
         std::unordered_set<std::uint64_t> roster;
         for(const auto& p:seed.players)roster.insert(p.pawn);
         std::erase_if(lastLife_,[&](const auto& pair){return !roster.contains(pair.first);});
+        std::erase_if(poseMarks_,[&](const auto& pair){return !roster.contains(pair.first);});
         Frame frame=seed;
         frame.unreadPlayers.clear();frame.identityRejects=frame.lifeRejects=0;
         auto& ranges=ranges_;
@@ -170,17 +177,31 @@ public:
         for(size_t i=0;i<frame.players.size();++i){
             poses[i].array={};poses[i].component={};poses[i].indices.clear();
         }
-        // Bound expensive pose work without dropping anyone's position or life update.
-        // Rotate through the entire roster so a crowded view cannot starve a player.
+        // Bound expensive pose work without dropping anyone's position or life
+        // update. Priority rotation: staleness (captures since a player's last
+        // pose) grows without bound so a crowded view cannot starve anyone,
+        // while distance moved since that pose breaks ties toward the players
+        // whose skeleton lag is most visible. Never-posed players sort first.
         constexpr std::size_t poseBudget=32;
-        std::size_t serviced=0,visited=0;
-        const auto start=frame.players.empty()?0:poseCursor_%frame.players.size();
-        for(;visited<frame.players.size()&&serviced<poseBudget;++visited) {
-            const auto i=(start+visited)%frame.players.size();
-            auto& p=frame.players[i];auto& pose=poses[i];const auto& source=*p.motion;
+        auto& candidates=poseCandidates_;candidates.clear();
+        for(std::size_t i=0;i<frame.players.size();++i) {
+            const auto& p=frame.players[i];const auto& source=*p.motion;
             if(!bones||source.poseOffset<0||(p.position-frame.local.position).Length()/100>boneDistance)continue;
             if(p.dead)continue;
-            ++serviced;
+            const auto mark=poseMarks_.find(p.pawn);
+            const double age=mark==poseMarks_.end()?1000.:double(mark->second.age);
+            const double moved=mark==poseMarks_.end()?0.:std::min((p.position-mark->second.position).Length(),5000.);
+            candidates.push_back({i,age*100.+moved});
+        }
+        if(candidates.size()>poseBudget) {
+            std::partial_sort(candidates.begin(),candidates.begin()+static_cast<std::ptrdiff_t>(poseBudget),candidates.end(),[](const auto& a,const auto& b){return a.priority>b.priority;});
+            candidates.resize(poseBudget);
+        }
+        // Queue scatter ranges in roster order, as the round-robin did.
+        std::sort(candidates.begin(),candidates.end(),[](const auto& a,const auto& b){return a.index<b.index;});
+        for(const auto& candidate:candidates) {
+            const auto i=candidate.index;
+            auto& p=frame.players[i];auto& pose=poses[i];const auto& source=*p.motion;
             // Relaxed limits: count up to 2048, removed redundant capacity>4096 check.
             // Raised translation tolerance 500->800 to tolerate fast movement.
             if(!Read(p.mesh+source.poseOffset,pose.array)||!Pointer(pose.array.data)||pose.array.count<10||pose.array.count>2048||pose.array.capacity<pose.array.count)continue;
@@ -201,8 +222,9 @@ public:
             std::sort(pose.indices.begin(),pose.indices.end());pose.indices.erase(std::unique(pose.indices.begin(),pose.indices.end()),pose.indices.end());
             for(int index:pose.indices) ranges.push_back({pose.array.data+std::uint64_t(index)*sizeof(Transform),sizeof(Transform)});
             ranges.push_back({p.mesh+source.poseOffset,sizeof(Array)});
+            poseMarks_[p.pawn]={p.position,0};
         }
-        poseCursor_=frame.players.empty()?0:(start+visited)%frame.players.size();
+        for(auto& entry:poseMarks_) ++entry.second.age;
         // Camera is captured in the last phase alongside the poses.
         ranges.push_back({seed.cameraManager+seed.cameraOffset,0x60});
         prefetch_(ranges);
