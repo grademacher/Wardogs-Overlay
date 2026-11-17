@@ -23,7 +23,7 @@ namespace Wardogs::Offsets {
     inline constexpr std::uint64_t PawnVitalityState = 0x080C; // live-verified 2026-11-15 via reflection + downed watch: FWDCharacterVitalityState on the pawn (was 0x804 pre-season)
     inline constexpr std::uint64_t BleedoutState = 0x829; // live 2026-11-15: pawn vitality enum byte (0 alive / 2 at down); was 0x820, which read a float byte (always 0x3F) post-season
     inline constexpr std::uint64_t PawnHealthCurrent = 0x81C; // live-verified 2026-11-15: inline health float on the pawn (360 full, 308 after damage)
-    inline constexpr std::uint64_t PawnHealthMax = 0x838; // live-verified 2026-11-15: inline max health float (360.0 on full-health pawns)
+    inline constexpr std::uint64_t PawnHealthMax = 0x830; // live-verified 2026-11-16: inline max health float (360.0); sits at +0x830, NOT +0x838 (hexdump miscount 11-15 read the 32-byte line 8 bytes late)
     inline constexpr std::uint64_t PlayerStateFactionComponent = 0x0240; // live-verified 2026-11-13 via --find-teams (post-season update; was 0x05A0 on build 516586, SDK: AWDPlayerStateSession.FactionComponent)
     inline constexpr std::uint64_t PlayerStateSquad = 0x05F8; // live-verified 2026-11-15 in-match: per-player UWDSquadComponent instance (was 0x05A8 pre-season)
     inline constexpr bool SquadOffsetsVerified = true; // squad Guids matched across the 4-man squad, member array count == squad size

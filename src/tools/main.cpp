@@ -1966,8 +1966,9 @@ static int WatchLifeMode(int argc,char** argv){
         memory.Clear();
         auto frame=reader.Capture(true,1000.0,true,false);
         if(!frame.valid){std::this_thread::sleep_for(std::chrono::milliseconds(400));continue;}
-        int downed=0,downedHpPos=0,downedByteOdd=0;
+        int downed=0,downedHpPos=0,downedByteOdd=0,hpPositive=0,hpMissing=0;
         for(const auto& p:frame.players){
+            if(p.health>0)++hpPositive;else if(p.health<0)++hpMissing;
             Seen s{p.downed,p.dead,p.health,p.bleedoutState,
                 int(std::count(p.boneValid.begin(),p.boneValid.end(),true)),p.lifeId,true};
             if(p.downed){
@@ -1985,8 +1986,8 @@ static int WatchLifeMode(int argc,char** argv){
             it->second=s;
         }
         if(Seconds()-lastSummary>=15){
-            Log("summary: %zu players | %d downed | downed with hp>0: %d | downed with bleedout!=1: %d",
-                frame.players.size(),downed,downedHpPos,downedByteOdd);
+            Log("summary: %zu players | %d downed | downed with hp>0: %d | downed with bleedout!=1: %d | hp>0: %d | hp missing: %d",
+                frame.players.size(),downed,downedHpPos,downedByteOdd,hpPositive,hpMissing);
             lastSummary=Seconds();
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
