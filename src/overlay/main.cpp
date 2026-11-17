@@ -31,9 +31,9 @@
 #include "imgui_impl_win32.h"
 #include "imgui_impl_dx11.h"
 using Microsoft::WRL::ComPtr;
-enum ColorSlot {BoxColor,BoneColor,DistanceColor,NameColor,IndicatorColor,DownedColor,HealthHigh,HealthMid,HealthLow,OutlineColor,ValueColor,WeaponOther,WeaponSMG,WeaponPistol,WeaponSniper,WeaponMarksman,WeaponAssault,WeaponLMG,WeaponShotgun,WeaponLauncher,MapLonestar,MapValkyra,MapManticore,MapUnknown,SnaplineColor,GrenadeColor,ColorCount};
-static const char* colorLabels[ColorCount]={"Box","Skeleton","Distance","Player names","Indicator","Downed players","Health - high","Health - medium","Health - low","Outline","Player value","Weapon - Other","Weapon - SMG","Weapon - Pistol","Weapon - Sniper","Weapon - Marksman","Weapon - Assault","Weapon - LMG","Weapon - Shotgun","Weapon - Launcher","Map - Lonestar","Map - Valkyra","Map - Manticore","Map - Unknown","Snaplines","Grenades"};
-static const wchar_t* colorKeys[ColorCount]={L"Box",L"Skeleton",L"Distance",L"Names",L"Indicator",L"Downed",L"HealthHigh",L"HealthMid",L"HealthLow",L"Outline",L"PlayerValue",L"WeaponOther",L"WeaponSMG",L"WeaponPistol",L"WeaponSniper",L"WeaponMarksman",L"WeaponAssault",L"WeaponLMG",L"WeaponShotgun",L"WeaponLauncher",L"MapLonestar",L"MapValkyra",L"MapManticore",L"MapUnknown",L"Snaplines",L"Grenades"};
+enum ColorSlot {BoxColor,BoneColor,DistanceColor,NameColor,IndicatorColor,DownedColor,HealthHigh,HealthMid,HealthLow,OutlineColor,ValueColor,WeaponOther,WeaponSMG,WeaponPistol,WeaponSniper,WeaponMarksman,WeaponAssault,WeaponLMG,WeaponShotgun,WeaponLauncher,MapLonestar,MapValkyra,MapManticore,MapUnknown,SnaplineColor,GrenadeColor,SquadColor,RadarBorderColor,ColorCount};
+static const char* colorLabels[ColorCount]={"Box","Skeleton","Distance","Player names","Indicator","Downed players","Health - high","Health - medium","Health - low","Outline","Player value","Weapon - Other","Weapon - SMG","Weapon - Pistol","Weapon - Sniper","Weapon - Marksman","Weapon - Assault","Weapon - LMG","Weapon - Shotgun","Weapon - Launcher","Map - Lonestar","Map - Valkyra","Map - Manticore","Map - Unknown","Snaplines","Grenades","Squad","Radar blip border"};
+static const wchar_t* colorKeys[ColorCount]={L"Box",L"Skeleton",L"Distance",L"Names",L"Indicator",L"Downed",L"HealthHigh",L"HealthMid",L"HealthLow",L"Outline",L"PlayerValue",L"WeaponOther",L"WeaponSMG",L"WeaponPistol",L"WeaponSniper",L"WeaponMarksman",L"WeaponAssault",L"WeaponLMG",L"WeaponShotgun",L"WeaponLauncher",L"MapLonestar",L"MapValkyra",L"MapManticore",L"MapUnknown",L"Snaplines",L"Grenades",L"Squad",L"RadarBorder"};
 struct Settings {
     bool esp=true,box=true,skeleton=true,distance=true,team=true,downed=false,indicator=true,health=true,healthHideFull=false,grenades=true,grenadeRadar=true;
     bool names=true,weapon=false,playerValue=false,blackBackground=true,map=false,compactLabels=false;
@@ -47,7 +47,8 @@ struct Settings {
     std::array<ImVec4,ColorCount> colors{{
         {.39f,.86f,1,1},{.39f,.86f,1,1},{1,1,1,1},{1,1,1,1},{.39f,.86f,1,1},{1,.72f,.25f,1},
         {.2f,.9f,.25f,1},{1,.85f,.1f,1},{1,.15f,.15f,1},{.008f,.008f,.008f,.9f},
-        {.35f,1,.55f,1},{1,1,1,1},{.25f,.85f,1,1},{1,.85f,.35f,1},{1,.35f,.5f,1},{.8f,.55f,1,1},{.4f,1,.5f,1},{1,.6f,.2f,1},{.9f,.5f,.8f,1},{1,.3f,.2f,1}, {.15f,.6f,1,1},{1,.2f,.2f,1},{.15f,.9f,.3f,1},{.7f,.7f,.7f,1},{.39f,.86f,1.f,.75f},{1,.55f,.15f,1}
+        {.35f,1,.55f,1},{1,1,1,1},{.25f,.85f,1,1},{1,.85f,.35f,1},{1,.35f,.5f,1},{.8f,.55f,1,1},{.4f,1,.5f,1},{1,.6f,.2f,1},{.9f,.5f,.8f,1},{1,.3f,.2f,1}, {.15f,.6f,1,1},{1,.2f,.2f,1},{.15f,.9f,.3f,1},{.7f,.7f,.7f,1},{.39f,.86f,1.f,.75f},{1,.55f,.15f,1},
+        {.25f,1,.55f,1},{.008f,.008f,.008f,1}
     }};
 };
 static Settings settings;
@@ -230,7 +231,12 @@ static void Worker() {
                 if(report){
                     Log("Reader: %.1f Hz | fresh players %zu | discovery %.0f ms | scatter batches %d / descriptors %d / bytes %zu / misses %d",
                         readHzEma,count,cost,memory.batches,memory.descriptors,memory.bytes,memory.failures);
-                    Log("Metadata: names %zu/%zu | verified health %zu/%zu | skeletons %zu/%zu (full %zu) | enemies %zu friendlies %zu",std::size_t(namedCount),count,std::size_t(healthCount),count,std::size_t(boneCount),count,std::size_t(fullBoneCount),std::size_t(enemyCount),std::size_t(friendlyCount));
+                    // Squad visibility metric: Guid matches and member-array
+                    // hits are counted separately so a matchmade squad that
+                    // only satisfies one signal is identifiable from the log.
+                    const auto squadGuidCount=report?std::count_if(frame.players.begin(),frame.players.end(),[&](const auto& p){const std::array<std::uint32_t,4> zero{};return frame.local.squad!=zero&&p.squad==frame.local.squad;}):0;
+                    const auto squadArrayCount=report?std::count_if(frame.players.begin(),frame.players.end(),[&](const auto& p){return std::find(frame.squadMemberStates.begin(),frame.squadMemberStates.end(),p.state)!=frame.squadMemberStates.end();}):0;
+                    Log("Metadata: names %zu/%zu | verified health %zu/%zu | skeletons %zu/%zu (full %zu) | enemies %zu friendlies %zu | squad %zu (guid %zu / array %zu, members %zu)",std::size_t(namedCount),count,std::size_t(healthCount),count,std::size_t(boneCount),count,std::size_t(fullBoneCount),std::size_t(enemyCount),std::size_t(friendlyCount),std::size_t(squadGuidCount+squadArrayCount),std::size_t(squadGuidCount),std::size_t(squadArrayCount),frame.squadMemberStates.size());
                     lastReport=now;
                 }
                 last=now;
@@ -528,6 +534,14 @@ static ImU32 PackedColor(ImVec4 color){
 // at 0.9 alpha, which reads as "no border" on the premultiplied DComp chain.
 // Blip borders always draw fully opaque regardless of the outline alpha.
 static ImU32 PackedOpaque(ImVec4 color){color.w=1.f;return PackedColor(color);}
+// Squad membership: shared Guid (pre-made squads, verified 2026-11-15) or
+// presence in the local squad component's member-state array (matchmade
+// squads, provisional signal logged via the 'squad N' metric).
+static bool IsSquadMember(const Wardogs::Frame& frame,const Wardogs::Player& p){
+    const std::array<std::uint32_t,4> zero{};
+    if(frame.local.squad!=zero&&p.squad==frame.local.squad)return true;
+    return std::find(frame.squadMemberStates.begin(),frame.squadMemberStates.end(),p.state)!=frame.squadMemberStates.end();
+}
 static ImVec4 Blend(ImVec4 a,ImVec4 b,float t){return {a.x+(b.x-a.x)*t,a.y+(b.y-a.y)*t,a.z+(b.z-a.z)*t,a.w+(b.w-a.w)*t};}
 static void ClearLabel(ImDrawList* draw,ImVec2 centerTop,const char* text,ImU32 foreground,ImU32 outline,float size,bool compact=false){
     auto font=ImGui::GetFont();const auto extent=font->CalcTextSizeA(size,FLT_MAX,0,text);
@@ -555,7 +569,7 @@ static bool DrawMap(const Wardogs::Frame& frame,const Settings& opts,float width
         double x{},y{};if(!map.Project(p.position,x,y))continue;
         int slot=MapUnknown;if(p.team>=0&&p.team<3)slot=MapLonestar+p.team;
         const ImVec2 point{float(x),float(y)};
-        draw->AddCircleFilled(point,5.5f,PackedOpaque(opts.colors[OutlineColor]),12);
+        draw->AddCircleFilled(point,5.5f,PackedOpaque(opts.colors[RadarBorderColor]),12);
         draw->AddCircleFilled(point,3.5f,PackedColor(opts.colors[slot]),12);
     }
     draw->PopClipRect();return true;
@@ -606,10 +620,14 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
     constexpr int edges[][2]={{0,1},{1,2},{2,3},{3,4},{4,5},{5,6},{6,7},{7,8},{8,9},{3,10},{10,11},{11,12},{12,13},{5,14},{14,15},{15,16},{16,17},{3,18},{18,19},{19,20},{20,21}};
     for(const auto& p:frame.players){
         if(p.dead||(!opts.downed&&p.downed))continue;
-        if(opts.team&&Wardogs::TeamRelation(frame.local,p)!=Wardogs::Relation::Enemy)continue;
+        // Squad members render even when team check hides friendlies, and
+        // always in the squad color — they are the friendlies you actually
+        // need to track.
+        const bool squad=IsSquadMember(frame,p);
+        if(opts.team&&!squad&&Wardogs::TeamRelation(frame.local,p)!=Wardogs::Relation::Enemy)continue;
         const float meters=float((p.position-frame.local.position).Length()/100.);
         if(!std::isfinite(meters))continue;
-        auto color=[&](ColorSlot slot){return PackedColor(opts.colors[p.downed?DownedColor:slot]);};
+        auto color=[&](ColorSlot slot){return PackedColor(opts.colors[p.downed?DownedColor:squad?SquadColor:slot]);};
         const auto outline=PackedColor(opts.colors[OutlineColor]);
         ImVec2 root;bool projected=Project(projection,p.position,root);
         const bool visible=projected&&root.x>=0&&root.x<width&&root.y>=0&&root.y<height;
@@ -753,23 +771,27 @@ static void DrawRadar(const Wardogs::Frame* frame,const Settings& opts,float wid
         }
         const Wardogs::Radar::Projection projection(frame->local.position,frame->camera.rotation.y,opts.radarRange);
         for(const auto& player:frame->players){
-            if(!Wardogs::Radar::Visible(*frame,player,opts.radarDowned))continue;
+            // Squad members always show (in the squad color; orange when
+            // downed — you want to find them for the revive). Enemies follow
+            // the standard visibility filter.
+            const bool squad=IsSquadMember(*frame,player);
+            if(squad){if(player.dead)continue;}
+            else if(!Wardogs::Radar::Visible(*frame,player,opts.radarDowned))continue;
             double x{},y{};if(!projection.Project(player.position,x,y))continue;
             const ImVec2 point{center.x+float(x)*plotRadius,center.y+float(y)*plotRadius};
-            // Border ring uses the ESP outline color (thick enough to read as a
-            // deliberate edge at any rotation; the old hardcoded near-black 5px
-            // ring shimmered against the fill during camera rotation). Forced
-            // opaque: the outline color's alpha would otherwise read as
-            // "transparent border" on the premultiplied swap chain.
-            draw->AddCircleFilled(point,5.5f,PackedOpaque(opts.colors[OutlineColor]),16);
-            draw->AddCircleFilled(point,3.5f,player.downed?PackedColor(opts.colors[DownedColor]):IM_COL32(255,95,105,255),16);
+            // Border ring: dedicated radar-border color, forced opaque — the
+            // ESP outline color with alpha read as "no border" on the
+            // premultiplied swap chain, and reusing it coupled ESP outline
+            // changes to the radar.
+            draw->AddCircleFilled(point,5.5f,PackedOpaque(opts.colors[RadarBorderColor]),16);
+            draw->AddCircleFilled(point,3.5f,player.downed?PackedColor(opts.colors[DownedColor]):squad?PackedColor(opts.colors[SquadColor]):IM_COL32(255,95,105,255),16);
         }
         if(opts.grenades&&opts.grenadeRadar){
             std::shared_ptr<const std::vector<GrenadeBlip>> nades;{std::lock_guard lock(stateMutex);nades=grenadeView;}
             for(const auto& n:*nades){
                 double x{},y{};if(!projection.Project(n.position,x,y))continue;
                 const ImVec2 point{center.x+float(x)*plotRadius,center.y+float(y)*plotRadius};
-                draw->AddCircleFilled(point,4.5f,PackedOpaque(opts.colors[OutlineColor]),12);
+                draw->AddCircleFilled(point,4.5f,PackedOpaque(opts.colors[RadarBorderColor]),12);
                 draw->AddCircleFilled(point,3.f,PackedColor(opts.colors[GrenadeColor]),12);
             }
         }
@@ -793,10 +815,8 @@ static ImVec2 SquadPanelPos(const Settings& opts,float width,float height,float 
 // the panel is enabled even if ESP names are off.
 static void DrawSquadPanel(const Wardogs::Frame* frame,const Settings& opts,float width,float height){
     if(!opts.squadPanel||!frame||!frame->valid)return;
-    const std::array<std::uint32_t,4> zero{};
-    if(frame->local.squad==zero)return; // not in a squad (or squad unverified)
     std::vector<const Wardogs::Player*> members;
-    for(const auto& p:frame->players)if(p.squad==frame->local.squad)members.push_back(&p);
+    for(const auto& p:frame->players)if(IsSquadMember(*frame,p))members.push_back(&p);
     if(members.empty())return;
     std::sort(members.begin(),members.end(),[](const auto* a,const auto* b){return a->name<b->name;});
     const float rowH=22.f,panelW=196.f,panelH=32.f+rowH*members.size();

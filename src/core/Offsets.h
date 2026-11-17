@@ -29,6 +29,7 @@ namespace Wardogs::Offsets {
     inline constexpr bool SquadOffsetsVerified = true; // squad Guids matched across the 4-man squad, member array count == squad size
     inline constexpr std::uint64_t FactionData = 0; // post-season: the faction object at FactionComponentFaction holds the tag directly (no AWDFaction -> UWDFactionData hop; was 0x02D0 on build 516586)
     inline constexpr std::uint64_t SquadId = 0x0140; // live-verified 2026-11-15: 16-byte squad Guid on UWDSquadComponent (duplicated at +0x168); members array (count == squad size) at +0x1A0
+    inline constexpr std::uint64_t SquadMembers = 0x01A0; // live 2026-11-15: TArray on UWDSquadComponent, count == squad size; entry type provisional (assumed PlayerState pointers — verify via the overlay 'squad N' log metric)
     inline constexpr std::uint64_t VitalityStateBleedoutByte = 0x001D; // live 2026-11-15: pawn+0x80C+0x1D flipped 0->2 at down, back at revive; enum mapping unconfirmed, gated by BleedoutByteVerified
     inline constexpr bool BleedoutByteVerified = false; // enum semantics of the new byte unknown (2 at down); tag path (PlayerStateLifeTag) is the primary discriminator
     inline constexpr std::uint64_t PawnLifeTag = 0x80C;                // Updated from 0x7FC

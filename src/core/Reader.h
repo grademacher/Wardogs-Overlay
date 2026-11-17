@@ -318,6 +318,10 @@ struct Frame {
     std::uint64_t controller{},cameraManager{};
     int cameraOffset=-1;
     std::array<std::uint32_t,3> lifeTags{}; // alive, critical, dead
+    // Local squad component's member array (PlayerState pointers, provisional).
+    // Robust squad signal for matchmade squads, whose shared-Guid behaviour is
+    // unverified; pre-made squads also match by Guid (Player.squad).
+    std::vector<std::uint64_t> squadMemberStates;
 };
 inline bool Pointer(std::uint64_t p) { return p>=0x10000&&p<0x0000800000000000ULL; }
 inline void AppendUtf8(std::string& out,std::uint32_t c) {
@@ -441,6 +445,20 @@ public:
         if(!Position(pawn,frame.local.position,localMotion.get())) {frame.status="Local position unavailable";return frame;}
         frame.local.motion=localMotion;
         Metadata(frame.local);
+        // Squad membership for matchmade squads: the Guid at +0x140 is shared
+        // in pre-made squads (verified 2026-11-15), but random squads may not
+        // share it. The local squad component's member array is the
+        // roster-independent signal — carries to the render side via Frame.
+        if(Offsets::SquadOffsetsVerified&&frame.local.state){
+            if(auto squad=Ptr(frame.local.state+Offsets::PlayerStateSquad)){
+                Array members{};
+                if(Read(squad+Offsets::SquadMembers,members)&&Pointer(members.data)&&members.count>0&&members.count<=16){
+                    std::vector<std::uint64_t> states(members.count);
+                    if(ReadRaw(members.data,states.data(),states.size()*8))
+                        frame.squadMemberStates=std::move(states);
+                }
+            }
+        }
         if(previousLocal_.pawn==frame.local.pawn&&previousLocal_.state==frame.local.state)CarryFaction(frame.local,previousLocal_);
         previousLocal_=frame.local;
         auto gameState=Ptr(world+Offsets::WorldGameState);
