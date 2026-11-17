@@ -21,6 +21,7 @@
 #include "tools/Dumper.h"
 #include "tools/Anchors.h"
 #include "core/ActorArray.h"
+#include "overlay/MotionReader.h"
 // --verify-anchors / --dump-offsets: console-only DMA diagnostics, no overlay.
 // Verifies the global tables, and optionally reflects the live game to check
 // every member offset in Offsets.h. Optional second argument --objects=0x...
@@ -1929,6 +1930,110 @@ static int DumpSkeletonsMode(int argc,char** argv){
     }
     return 0;
 }
+// --probe-health: one-shot roster health-field dump. For every player prints
+// the resolved health plus the raw candidate floats (inline pawn +0x81C/+0x830/
+// +0x838 and vitality component +0x174/+0x130/+0x134) so a dead health path is
+// attributable to a specific field instead of guessed from "no bars".
+static int ProbeHealthMode(int argc,char** argv){
+    Dma::vmm=OpenDma();
+    if(!Dma::vmm)return 1;
+    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    std::uint64_t base{};
+    for(int tries=0;tries<300&&!base;++tries){
+        DWORD pid{};
+        if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
+            base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
+            if(base)Dma::pid=pid;
+        }
+        if(!base){if(!tries)Log("Waiting for %s ...",Wardogs::ProcessName);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));}
+    }
+    if(!base){Log("ERROR: game process not found within 60 seconds.");return 1;}
+    Log("Game found: PID %lu, module 0x%llX",Dma::pid,static_cast<unsigned long long>(base));
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
+        [&](const auto& ranges){memory.Prefetch(ranges);});
+    auto frame=reader.Capture(true,1000.0,true,false);
+    if(!frame.valid){Log("ERROR: capture failed (%s). Enter a match first.",frame.status.c_str());return 1;}
+    auto readF=[&](std::uint64_t addr,float& v){return addr&&reader.ReadRaw(addr,&v,sizeof v)&&std::isfinite(v);};
+    int inlineOk=0,compOk=0,src[3]={0,0,0};
+    Log("%zu players. Per player: resolved health (source) | raw inline pawn floats | raw component floats",frame.players.size());
+    for(const auto& p:frame.players){
+        src[std::clamp(p.healthSource,0,2)]++;
+        float ic{},im{},i8{},cc{},cm{},c4{}; // inline cur/max/+0x838, comp cur/max/+0x134
+        const bool icOk=readF(p.pawn+Wardogs::Offsets::PawnHealthCurrent,ic), imOk=readF(p.pawn+Wardogs::Offsets::PawnHealthMax,im), i8Ok=readF(p.pawn+0x838,i8);
+        const bool ccOk=readF(p.vitality+Wardogs::Offsets::VitalityCurrent,cc), cmOk=readF(p.vitality+Wardogs::Offsets::VitalityMax,cm), c4Ok=readF(p.vitality+0x134,c4);
+        const bool iv=imOk&&im>0&&im<1e6&&icOk&&ic>=0&&ic<=im*2, cv=cmOk&&cm>0&&cm<1e6&&ccOk&&cc>=0&&cc<=cm*2;
+        if(iv)++inlineOk;if(cv)++compOk;
+        Log("%-20s pawn 0x%llX | health %3d src %d | inline cur %.1f max %.1f +838 %.1f %s | comp(0x%llX) +174 %.1f +130 %.1f +134 %.1f %s",
+            p.name.empty()?"?":p.name.c_str(),static_cast<unsigned long long>(p.pawn),p.health,p.healthSource,
+            icOk?ic:-1.f,imOk?im:-1.f,i8Ok?i8:-1.f,iv?"OK":"--",
+            static_cast<unsigned long long>(p.vitality),ccOk?cc:-1.f,cmOk?cm:-1.f,c4Ok?c4:-1.f,cv?"OK":"--");
+    }
+    Log("totals: inline valid %d | component valid %d | healthSource 0/1/2 = %d/%d/%d",inlineOk,compOk,src[0],src[1],src[2]);
+    // Phase 2: replay the exact overlay hot path (MotionReader over
+    // MotionMemory scatter blocks) against the same seed. Discovery reads work;
+    // if health fails only here, the scatter layer is the culprit.
+    Dma::MotionMemory motionMemory;
+    Wardogs::MotionReader motionReader(base,[&](auto a,auto d,auto n){return motionMemory.Read(a,d,n);},
+        [&](const auto& ranges){motionMemory.Prefetch(ranges);});
+    auto mframe=motionReader.Capture(frame,false,1000.0);
+    if(!mframe.valid){Log("motion capture failed: %s",mframe.status.c_str());return 1;}
+    const auto motionHealth=std::count_if(mframe.players.begin(),mframe.players.end(),[](const auto& p){return p.health>=0;});
+    Log("motion path: health %zu/%zu | scatter batches %d descriptors %d bytes %zu misses %d",
+        motionHealth,mframe.players.size(),motionMemory.batches,motionMemory.descriptors,motionMemory.bytes,motionMemory.failures);
+    // Phase 3: isolate the failure on three sample players — the exact sub-page
+    // ranges MotionReader pushes vs one 256-byte window covering both floats.
+    int shown=0;
+    for(const auto& p:frame.players){
+        if(shown++>=3)break;
+        const char* tag=p.name.empty()?"?":p.name.c_str();
+        {
+            Dma::MotionMemory m2;
+            m2.Prefetch({{p.pawn+Wardogs::Offsets::PawnHealthCurrent,sizeof(float)},{p.pawn+Wardogs::Offsets::PawnHealthMax,sizeof(float)}});
+            float cur{},max{};
+            const bool okC=m2.Read(p.pawn+Wardogs::Offsets::PawnHealthCurrent,&cur,4);
+            const bool okM=m2.Read(p.pawn+Wardogs::Offsets::PawnHealthMax,&max,4);
+            Log("  %-16s sub-page pair: cur %s %.1f | max %s %.1f | misses %d",tag,okC?"ok":"FAIL",cur,okM?"ok":"FAIL",max,m2.failures);
+        }
+        {
+            Dma::MotionMemory m3;
+            m3.Prefetch({{p.pawn+0x800,0x100}});
+            float fc{},fm{};
+            const bool okC=m3.Read(p.pawn+Wardogs::Offsets::PawnHealthCurrent,&fc,4);
+            const bool okM=m3.Read(p.pawn+Wardogs::Offsets::PawnHealthMax,&fm,4);
+            Log("  %-16s 256B window : cur %s %.1f | max %s %.1f | misses %d",tag,okC?"ok":"FAIL",fc,okM?"ok":"FAIL",fm,m3.failures);
+        }
+    }
+    // Phase 4: replicate the motion capture's full position+health batch for the
+    // whole roster in one MotionMemory, then attribute read failures per player.
+    // Isolated sub-page reads work (phase 3) but the batched capture does not —
+    // this pins whether the failure comes from batch context.
+    {
+        Dma::MotionMemory m4;
+        std::vector<Wardogs::Reader::Range> ranges;
+        for(const auto& p:frame.players){
+            if(!p.motion)continue;
+            const auto& ms=*p.motion;
+            ranges.push_back({ms.root+(ms.rootTransform>=0?ms.rootTransform:Wardogs::Offsets::SceneRelativeLocation),
+                ms.rootTransform>=0?sizeof(Wardogs::Transform):sizeof(Wardogs::Vector)});
+            ranges.push_back({p.pawn+Wardogs::Offsets::PawnHealthCurrent,sizeof(float)});
+            ranges.push_back({p.pawn+Wardogs::Offsets::PawnHealthMax,sizeof(float)});
+        }
+        m4.Prefetch(ranges);
+        int posFail=0,curFail=0,maxFail=0;float cur{},max{};Wardogs::Vector pos{};
+        for(const auto& p:frame.players){
+            if(!p.motion)continue;
+            const auto& ms=*p.motion;
+            if(!m4.Read(ms.root+(ms.rootTransform>=0?ms.rootTransform:Wardogs::Offsets::SceneRelativeLocation),&pos,ms.rootTransform>=0?sizeof(Wardogs::Transform):sizeof(Wardogs::Vector)))++posFail;
+            if(!m4.Read(p.pawn+Wardogs::Offsets::PawnHealthCurrent,&cur,4))++curFail;
+            if(!m4.Read(p.pawn+Wardogs::Offsets::PawnHealthMax,&max,4))++maxFail;
+        }
+        Log("full batch replay: %zu ranges | position FAIL %d | health cur FAIL %d | health max FAIL %d | misses %d",
+            ranges.size(),posFail,curFail,maxFail,m4.failures);
+    }
+    return 0;
+}
 // --watch-life: sample the whole roster's life fields at ~2 Hz and log every
 // transition with raw values. Built to diagnose downed players leaking through
 // the ESP/radar filter and pose flicker: shows whether the bleedout byte,
@@ -2915,6 +3020,7 @@ static int Usage(){
         "--find-teams        name-independent team discriminator hunt",
         "--watch-health      diff local vitality fields over time [--seconds=N]",
         "--watch-life        watch life-state tags [--seconds=N]",
+        "--probe-health      one-shot roster health-field dump (inline + component)",
         "--find-downed       locate downed-state fields [--seconds=N --players=N --focus=name]",
         "--verify-downed     verify the downed-state read [--seconds=N]",
         "--watch-visible     diff visibility fields [--seconds=N --focus=name]",
@@ -2962,6 +3068,7 @@ int main(int argc,char** argv){
     if(argc>1&&std::string_view(argv[1])=="--dump-factions") return DumpFactionsMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--watch-health") return WatchHealthMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--watch-life") return WatchLifeMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--probe-health") return ProbeHealthMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--find-downed") return FindDownedMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--verify-downed") return VerifyDownedMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--watch-visible") return WatchVisibleMode(argc,argv);

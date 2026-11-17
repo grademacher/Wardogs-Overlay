@@ -149,13 +149,22 @@ template<class Fn> void Transfer(bool motion,Fn&& fn) {
 
 		bool Read(std::uint64_t address, void* destination, std::size_t size) {
 			auto it = blocks.upper_bound(address);
-			if (it == blocks.begin()) { ++failures; return false; }
-			--it;
-			const auto& block = *it->second;
-			const auto offset = address - it->first;
-			if (offset > block.bytes.size() || size > block.bytes.size() - offset || block.read != block.bytes.size()) { ++failures; return false; }
-			std::memcpy(destination, block.bytes.data() + offset, size);
-			return true;
+			// Nested blocks: a later prefetch batch can place a small block (e.g.
+			// the bleedout byte at pawn+0x829) inside an earlier larger one (the
+			// merged health pair at pawn+0x81C..0x834). upper_bound then lands on
+			// the inner block and reads belonging to the outer one fail. Blocks
+			// are page-bounded, so any container starts within the same 4 KB
+			// window — walk back until a block actually contains the address.
+			while (it != blocks.begin()) {
+				--it;
+				const auto& block = *it->second;
+				const auto offset = address - it->first;
+				if (offset > 4096 + 1024) break; // outside any plausible container
+				if (offset > block.bytes.size() || size > block.bytes.size() - offset || block.read != block.bytes.size()) continue;
+				std::memcpy(destination, block.bytes.data() + offset, size);
+				return true;
+			}
+			++failures; return false;
 		}
 	};
 
