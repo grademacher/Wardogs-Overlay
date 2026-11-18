@@ -2111,13 +2111,15 @@ static std::string LowerStr(std::string s); // defined with the console-mode hel
 // confirmed candidate at a VISIBLE mark is also the world time at that moment,
 // which later anchors the UWorld->TimeSeconds search.
 static int WatchVisibleMode(int argc,char** argv){
-    int seconds=180,playersWanted=6;std::string focus;bool cameraMarks=false;
+    int seconds=180,playersWanted=6;std::string focus;bool cameraMarks=false,crouchMarks=false,crouchInv=false;
     for(int i=2;i<argc;++i){
         const std::string_view arg(argv[i]);
         if(arg.starts_with("--seconds="))seconds=std::atoi(std::string(arg.substr(10)).c_str());
         if(arg.starts_with("--players="))playersWanted=std::clamp(std::atoi(std::string(arg.substr(10)).c_str()),1,12);
         if(arg.starts_with("--focus="))focus=std::string(arg.substr(8));
         if(arg=="--marks=camera")cameraMarks=true;
+        if(arg=="--marks=crouch")crouchMarks=true;
+        if(arg=="--marks=crouch-inv"){crouchMarks=true;crouchInv=true;}
     }
     SetConsoleCtrlHandler(ConsoleControl,TRUE);
     Dma::vmm=OpenDma();
@@ -2147,9 +2149,11 @@ static int WatchVisibleMode(int argc,char** argv){
     struct OffsetStat {unsigned visibleTick{},visibleTotal{},occludedTick{},occludedTotal{};float last{};};
     std::array<OffsetStat,slotCount> stats{};
     int markState=0;bool f8Held=false,f9Held=false; // 0 unknown, 1 visible, 2 occluded
-    double lastPitch{}; // for camera marks + heartbeat visibility
+    double lastPitch{},lastEyeZ{},maxEyeZ{}; // mark telemetry for heartbeat
     Log("Watching mesh render-time candidates for %d s on up to %d nearest enemies.",seconds,playersWanted);
     if(cameraMarks)Log("Camera marks active (target PC): look STRAIGHT UP = visible, STRAIGHT DOWN = occluded. Marks latch; glance and return.");
+    else if(crouchMarks)Log("Crouch marks active (target PC): YOU crouch = %s, stand = %s. Self-calibrates from your standing eye height; heartbeat prints it.",
+        crouchInv?"OCCLUDED":"VISIBLE",crouchInv?"VISIBLE":"OCCLUDED");
     else Log("Mark ground truth: F8 = tracked enemies VISIBLE | F9 = OCCLUDED. Alternate cover/open sightlines during the session.");
     const auto deadline=Clock::now()+std::chrono::seconds(seconds);
     double lastRoster=0,lastBeat=0;std::vector<std::uint64_t> order;
@@ -2173,6 +2177,21 @@ static int WatchVisibleMode(int argc,char** argv){
                     const int camMark=lastPitch>=75.?1:lastPitch<=-75.?2:0;
                     if(camMark&&camMark!=markState){markState=camMark;
                         Log("OPERATOR MARK (camera pitch %.1f): %s (t=%.1f)",lastPitch,markState==1?"visible":"occluded",Seconds());}
+                }
+                if(crouchMarks){
+                    // Mark via the local crouch state (Garrett 2026-11-17 — his
+                    // posture never affects whether the FRIEND's mesh renders,
+                    // unlike camera pitch which changes frustum culling).
+                    // Eye height = camera z above root position; crouched =
+                    // below 70% of the tallest eye height seen this session.
+                    lastEyeZ=frame.camera.location.z-frame.local.position.z;
+                    if(lastEyeZ>maxEyeZ)maxEyeZ=lastEyeZ;
+                    if(maxEyeZ>20.){
+                        const bool crouched=lastEyeZ<maxEyeZ*.7,stood=lastEyeZ>=maxEyeZ*.9;
+                        const int crouchMark=crouched?(crouchInv?2:1):stood?(crouchInv?1:2):0;
+                        if(crouchMark&&crouchMark!=markState){markState=crouchMark;
+                            Log("OPERATOR MARK (local %s, eye %.1f cm): %s (t=%.1f)",crouched?"crouched":"standing",lastEyeZ,markState==1?"visible":"occluded",Seconds());}
+                    }
                 }
                 std::vector<const Wardogs::Player*> enemies;
                 const std::string needle=LowerStr(focus);
@@ -2216,6 +2235,8 @@ static int WatchVisibleMode(int argc,char** argv){
         }
         if(now-lastBeat>=15){if(cameraMarks)Log("heartbeat: %zu meshes tracked | mark state %s | pitch %.1f",order.size(),
             markState==1?"VISIBLE":markState==2?"OCCLUDED":"unmarked",lastPitch);
+            else if(crouchMarks)Log("heartbeat: %zu meshes tracked | mark state %s | eye %.1f cm (stand cal %.1f)",order.size(),
+            markState==1?"VISIBLE":markState==2?"OCCLUDED":"unmarked",lastEyeZ,maxEyeZ);
             else Log("heartbeat: %zu meshes tracked | mark state %s | F8/F9 to mark",order.size(),
             markState==1?"VISIBLE":markState==2?"OCCLUDED":"unmarked");lastBeat=now;}
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
