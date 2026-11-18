@@ -2252,7 +2252,51 @@ static int WatchVisibleMode(int argc,char** argv){
     }
     std::sort(ranked.begin(),ranked.end(),[](const auto& a,const auto& b){return (a.vRate-a.oRate)>(b.vRate-b.oRate);});
     Log("== render-time candidates (mesh+offset | tick rate visible/occluded | last value ~ world time when visible) ==");
-    if(ranked.empty())Log("no offset separated visible from occluded; rerun with longer alternating windows");
+    if(ranked.empty()){
+        // Failure diagnostics (2026-11-17: three clean-protocol runs ranked
+        // empty and we were blind as to why). Show what the slab actually did:
+        // (a) how many slots ever ticked at all, (b) top slots by visible tick
+        // rate, (c) top slots by |vRate-oRate| separation. If nothing ever
+        // ticks, the field is outside the slab or not a float; if slots tick
+        // in BOTH states, occlusion never freezes rendering (premise problem).
+        unsigned everTicked=0,sampled=0;double maxVRate=0,maxORate=0;
+        std::vector<Ranked> byVisible,bySep;
+        for(std::size_t slot=0;slot<slotCount;++slot){
+            const auto& s=stats[slot];
+            if(s.visibleTick+s.occludedTick>0)++everTicked;
+            if(s.visibleTotal+s.occludedTotal>0)++sampled;
+            if(!s.visibleTotal||!s.occludedTotal)continue;
+            const double vRate=double(s.visibleTick)/s.visibleTotal,oRate=double(s.occludedTick)/s.occludedTotal;
+            if(vRate>maxVRate)maxVRate=vRate;
+            if(oRate>maxORate)maxORate=oRate;
+            byVisible.push_back({slot,vRate,oRate,s.last});
+            bySep.push_back({slot,vRate,oRate,s.last});
+        }
+        Log("no offset separated visible from occluded (thresholds: vRate>=0.6, vRate-oRate>=0.4, >=10 samples each).");
+        Log("slab activity: %u/%zu slots sampled, %u ever ticked | best vRate %.2f | best oRate %.2f",
+            sampled,slotCount,everTicked,maxVRate,maxORate);
+        if(!everTicked)
+            Log("DIAGNOSIS: nothing in mesh+0x100..0xC00 ticked in EITHER state -> render-time field is outside this slab, not a float, or rendering never ticked it. Probe the mesh live (--probe-addr) while staring at the friend and look for climbing values.");
+        else if(maxORate>=0.6)
+            Log("DIAGNOSIS: slots ticked while OCCLUDED too (best oRate %.2f) -> the mesh kept rendering behind cover (shadow pass / weak occlusion culling). A LastRenderTime-style check may not exist for this game; consider the 'rendered recently' semantics pivot.",maxORate);
+        else
+            Log("DIAGNOSIS: slots ticked but separation stayed under threshold -> borderline field or mixed ground truth. Inspect the tables below.");
+        std::sort(byVisible.begin(),byVisible.end(),[](const auto& a,const auto& b){return a.vRate>b.vRate;});
+        std::sort(bySep.begin(),bySep.end(),[](const auto& a,const auto& b){
+            return std::fabs(a.vRate-a.oRate)>std::fabs(b.vRate-b.oRate);});
+        Log("-- top slots by visible tick rate (offset | vRate | oRate | vTicks/vTotal | oTicks/oTotal | last) --");
+        for(std::size_t i=0;i<byVisible.size()&&i<20;++i){
+            const auto& r=byVisible[i];const auto& s=stats[r.slot];
+            Log("mesh+0x%03zX: %.2f / %.2f | %u/%u | %u/%u | last %.2f",r.slot*4+slabBase,r.vRate,r.oRate,
+                s.visibleTick,s.visibleTotal,s.occludedTick,s.occludedTotal,r.last);
+        }
+        Log("-- top slots by |vRate-oRate| separation --");
+        for(std::size_t i=0;i<bySep.size()&&i<20;++i){
+            const auto& r=bySep[i];const auto& s=stats[r.slot];
+            Log("mesh+0x%03zX: %.2f / %.2f | %u/%u | %u/%u | last %.2f",r.slot*4+slabBase,r.vRate,r.oRate,
+                s.visibleTick,s.visibleTotal,s.occludedTick,s.occludedTotal,r.last);
+        }
+    }
     for(const auto& r:ranked)
         Log("mesh+0x%03zX: %.2f / %.2f | last %.2f",r.slot*4+slabBase,r.vRate,r.oRate,r.last);
     return 0;
