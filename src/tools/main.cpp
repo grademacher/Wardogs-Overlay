@@ -2149,7 +2149,7 @@ static int WatchVisibleMode(int argc,char** argv){
     struct OffsetStat {unsigned visibleTick{},visibleTotal{},occludedTick{},occludedTotal{};float last{};};
     std::array<OffsetStat,slotCount> stats{};
     int markState=0;bool f8Held=false,f9Held=false; // 0 unknown, 1 visible, 2 occluded
-    double lastPitch{},lastEyeZ{},maxEyeZ{}; // mark telemetry for heartbeat
+    double lastPitch{},lastEyeZ{},maxEyeZ{},lastDistance{}; // mark telemetry for heartbeat
     Log("Watching mesh render-time candidates for %d s on up to %d nearest enemies.",seconds,playersWanted);
     if(cameraMarks)Log("Camera marks active (target PC): look STRAIGHT UP = visible, STRAIGHT DOWN = occluded. Marks latch; glance and return.");
     else if(crouchMarks)Log("Crouch marks active (target PC): YOU crouch = %s, stand = %s. Self-calibrates from your standing eye height; heartbeat prints it.",
@@ -2204,6 +2204,7 @@ static int WatchVisibleMode(int argc,char** argv){
                 }
                 std::sort(enemies.begin(),enemies.end(),[&](const auto* a,const auto* b){
                     return (a->position-frame.local.position).Length()<(b->position-frame.local.position).Length();});
+                lastDistance=enemies.empty()?0.:(enemies.front()->position-frame.local.position).Length()/100.;
                 order.clear();
                 for(const auto* p:enemies){
                     if(int(order.size())>=playersWanted)break;
@@ -2233,12 +2234,12 @@ static int WatchVisibleMode(int argc,char** argv){
             }
             t.values=sample;
         }
-        if(now-lastBeat>=15){if(cameraMarks)Log("heartbeat: %zu meshes tracked | mark state %s | pitch %.1f",order.size(),
-            markState==1?"VISIBLE":markState==2?"OCCLUDED":"unmarked",lastPitch);
-            else if(crouchMarks)Log("heartbeat: %zu meshes tracked | mark state %s | eye %.1f cm (stand cal %.1f)",order.size(),
-            markState==1?"VISIBLE":markState==2?"OCCLUDED":"unmarked",lastEyeZ,maxEyeZ);
-            else Log("heartbeat: %zu meshes tracked | mark state %s | F8/F9 to mark",order.size(),
-            markState==1?"VISIBLE":markState==2?"OCCLUDED":"unmarked");lastBeat=now;}
+        if(now-lastBeat>=15){
+            const char* ms=markState==1?"VISIBLE":markState==2?"OCCLUDED":"unmarked";
+            if(cameraMarks)Log("heartbeat: %zu tracked | %s | pitch %.1f | friend %.0f m",order.size(),ms,lastPitch,lastDistance);
+            else if(crouchMarks)Log("heartbeat: %zu tracked | %s | eye %.1f cm (stand cal %.1f) | friend %.0f m",order.size(),ms,lastEyeZ,maxEyeZ,lastDistance);
+            else Log("heartbeat: %zu tracked | %s | F8/F9 to mark | friend %.0f m",order.size(),ms,lastDistance);
+            lastBeat=now;}
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
     struct Ranked {std::size_t slot;double vRate,oRate;float last;};
