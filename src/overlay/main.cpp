@@ -35,7 +35,7 @@ enum ColorSlot {BoxColor,BoneColor,DistanceColor,NameColor,IndicatorColor,Downed
 static const char* colorLabels[ColorCount]={"Box","Skeleton","Distance","Player names","Indicator","Downed players","Health - high","Health - medium","Health - low","Outline","Player value","Weapon - Other","Weapon - SMG","Weapon - Pistol","Weapon - Sniper","Weapon - Marksman","Weapon - Assault","Weapon - LMG","Weapon - Shotgun","Weapon - Launcher","Map - Lonestar","Map - Valkyra","Map - Manticore","Map - Unknown","Snaplines","Grenades","Squad"};
 static const wchar_t* colorKeys[ColorCount]={L"Box",L"Skeleton",L"Distance",L"Names",L"Indicator",L"Downed",L"HealthHigh",L"HealthMid",L"HealthLow",L"Outline",L"PlayerValue",L"WeaponOther",L"WeaponSMG",L"WeaponPistol",L"WeaponSniper",L"WeaponMarksman",L"WeaponAssault",L"WeaponLMG",L"WeaponShotgun",L"WeaponLauncher",L"MapLonestar",L"MapValkyra",L"MapManticore",L"MapUnknown",L"Snaplines",L"Grenades",L"Squad"};
 struct Settings {
-    bool esp=true,box=true,skeleton=true,distance=true,team=true,downed=false,indicator=true,health=true,healthHideFull=false,grenades=true,grenadeRadar=true;
+    bool esp=true,box=true,skeleton=true,distance=true,team=true,downed=false,indicator=true,health=true,healthHideFull=false,grenades=true,grenadeRadar=true,visibilityTint=true;
     bool names=true,weapon=false,playerValue=false,blackBackground=true,map=false,compactLabels=false;
     bool radar=true,radarSmoothing=true,radarDowned=false,snaplines=false;
     bool skeletonArms=true,skeletonHands=true,skeletonFeet=false;
@@ -78,7 +78,7 @@ static void SettingsFile(bool save) {
     };
     boolean(L"MMap",settings.map);boolean(L"BlackBackground",settings.blackBackground);boolean(L"Enabled",settings.esp);boolean(L"Box",settings.box);boolean(L"Skeleton",settings.skeleton);
     boolean(L"Distance",settings.distance);boolean(L"TeamCheck",settings.team);boolean(L"ShowDowned",settings.downed);
-    boolean(L"Indicator",settings.indicator);boolean(L"HealthBar",settings.health);boolean(L"HealthBarHideFull",settings.healthHideFull);boolean(L"PlayerNames",settings.names);boolean(L"CurrentWeapon",settings.weapon);boolean(L"PlayerValue",settings.playerValue);
+    boolean(L"Indicator",settings.indicator);boolean(L"HealthBar",settings.health);boolean(L"HealthBarHideFull",settings.healthHideFull);boolean(L"PlayerNames",settings.names);boolean(L"CurrentWeapon",settings.weapon);boolean(L"PlayerValue",settings.playerValue);boolean(L"VisibilityTint",settings.visibilityTint);
     boolean(L"Grenades",settings.grenades);boolean(L"GrenadeRadar",settings.grenadeRadar);
     boolean(L"Radar",settings.radar);boolean(L"RadarSmoothing",settings.radarSmoothing);boolean(L"RadarDowned",settings.radarDowned);boolean(L"CompactLabels",settings.compactLabels);boolean(L"Snaplines",settings.snaplines);
     boolean(L"SkeletonArms",settings.skeletonArms);boolean(L"SkeletonHands",settings.skeletonHands);boolean(L"SkeletonFeet",settings.skeletonFeet);
@@ -630,8 +630,12 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
         if(opts.team&&!squad&&Wardogs::TeamRelation(frame.local,p)!=Wardogs::Relation::Enemy)continue;
         const float meters=float((p.position-frame.local.position).Length()/100.);
         if(!std::isfinite(meters))continue;
-        auto color=[&](ColorSlot slot){return PackedColor(opts.colors[p.downed?DownedColor:squad?SquadColor:slot]);};
-        const auto outline=PackedColor(opts.colors[OutlineColor]);
+        // Occluded enemies (visibility offsets verified + tint on) render at
+        // 45% alpha; recently-rendered enemies keep full color.
+        const bool occluded=opts.visibilityTint&&p.visible==0;
+        auto color=[&](ColorSlot slot){auto c=opts.colors[p.downed?DownedColor:squad?SquadColor:slot];if(occluded)c.w*=.45f;return PackedColor(c);};
+        auto outlineVec=opts.colors[OutlineColor];if(occluded)outlineVec.w*=.45f;
+        const auto outline=PackedColor(outlineVec);
         ImVec2 root;bool projected=Project(projection,p.position,root);
         const bool visible=projected&&root.x>=0&&root.x<width&&root.y>=0&&root.y<height;
         if(opts.indicator&&!visible&&meters<=opts.indicatorRange){
@@ -903,6 +907,9 @@ static bool Menu(const std::string& message,float hz){
     changed|=ImGui::Checkbox("Hide full health",&edit.healthHideFull);
     if(ImGui::IsItemHovered())ImGui::SetTooltip("No health bar for players at 100%% HP — only damaged players show one.");
     if(!Wardogs::Offsets::CurrentHealthVerified)ImGui::TextDisabled("Live health unavailable for build 516586.");
+    changed|=ImGui::Checkbox("Visibility tint",&edit.visibilityTint);
+    if(ImGui::IsItemHovered())ImGui::SetTooltip("Dims enemies whose mesh hasn't rendered recently (likely occluded). Full color = likely visible.");
+    if(!Wardogs::Offsets::MeshLastRenderVerified)ImGui::TextDisabled("Visibility tint: offsets not verified yet (--watch-visible session pending).");
     ImGui::EndTabItem();
     }
     if(ImGui::BeginTabItem("Radar")){

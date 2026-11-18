@@ -2111,12 +2111,13 @@ static std::string LowerStr(std::string s); // defined with the console-mode hel
 // confirmed candidate at a VISIBLE mark is also the world time at that moment,
 // which later anchors the UWorld->TimeSeconds search.
 static int WatchVisibleMode(int argc,char** argv){
-    int seconds=180,playersWanted=6;std::string focus;
+    int seconds=180,playersWanted=6;std::string focus;bool cameraMarks=false;
     for(int i=2;i<argc;++i){
         const std::string_view arg(argv[i]);
         if(arg.starts_with("--seconds="))seconds=std::atoi(std::string(arg.substr(10)).c_str());
         if(arg.starts_with("--players="))playersWanted=std::clamp(std::atoi(std::string(arg.substr(10)).c_str()),1,12);
         if(arg.starts_with("--focus="))focus=std::string(arg.substr(8));
+        if(arg=="--marks=camera")cameraMarks=true;
     }
     SetConsoleCtrlHandler(ConsoleControl,TRUE);
     Dma::vmm=OpenDma();
@@ -2146,8 +2147,10 @@ static int WatchVisibleMode(int argc,char** argv){
     struct OffsetStat {unsigned visibleTick{},visibleTotal{},occludedTick{},occludedTotal{};float last{};};
     std::array<OffsetStat,slotCount> stats{};
     int markState=0;bool f8Held=false,f9Held=false; // 0 unknown, 1 visible, 2 occluded
+    double lastPitch{}; // for camera marks + heartbeat visibility
     Log("Watching mesh render-time candidates for %d s on up to %d nearest enemies.",seconds,playersWanted);
-    Log("Mark ground truth: F8 = tracked enemies VISIBLE | F9 = OCCLUDED. Alternate cover/open sightlines during the session.");
+    if(cameraMarks)Log("Camera marks active (target PC): look STRAIGHT UP = visible, STRAIGHT DOWN = occluded. Marks latch; glance and return.");
+    else Log("Mark ground truth: F8 = tracked enemies VISIBLE | F9 = OCCLUDED. Alternate cover/open sightlines during the session.");
     const auto deadline=Clock::now()+std::chrono::seconds(seconds);
     double lastRoster=0,lastBeat=0;std::vector<std::uint64_t> order;
     while(running&&Clock::now()<deadline){
@@ -2161,6 +2164,16 @@ static int WatchVisibleMode(int argc,char** argv){
             memory.Clear();
             auto frame=reader.Capture(true,1000.0,true,false);
             if(frame.valid){
+                if(cameraMarks){
+                    // Mark via the target PC: camera pitch past ±75° latches the
+                    // mark, so scenarios never need a hand on the dev keyboard.
+                    // Sign convention unverified — the heartbeat prints pitch;
+                    // if up reads negative, flip the thresholds below.
+                    lastPitch=frame.camera.rotation.x;
+                    const int camMark=lastPitch>=75.?1:lastPitch<=-75.?2:0;
+                    if(camMark&&camMark!=markState){markState=camMark;
+                        Log("OPERATOR MARK (camera pitch %.1f): %s (t=%.1f)",lastPitch,markState==1?"visible":"occluded",Seconds());}
+                }
                 std::vector<const Wardogs::Player*> enemies;
                 const std::string needle=LowerStr(focus);
                 for(const auto& p:frame.players){
@@ -2201,7 +2214,9 @@ static int WatchVisibleMode(int argc,char** argv){
             }
             t.values=sample;
         }
-        if(now-lastBeat>=15){Log("heartbeat: %zu meshes tracked | mark state %s | F8/F9 to mark",order.size(),
+        if(now-lastBeat>=15){if(cameraMarks)Log("heartbeat: %zu meshes tracked | mark state %s | pitch %.1f",order.size(),
+            markState==1?"VISIBLE":markState==2?"OCCLUDED":"unmarked",lastPitch);
+            else Log("heartbeat: %zu meshes tracked | mark state %s | F8/F9 to mark",order.size(),
             markState==1?"VISIBLE":markState==2?"OCCLUDED":"unmarked");lastBeat=now;}
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }

@@ -238,6 +238,9 @@ struct Player {
     std::string faction,name;
     double factionObservedAt{};
     int team=-1, health=-1;
+    // Visibility check (mesh LastRenderTime vs world time): -1 unknown
+    // (unverified offsets or unreadable), 0 occluded, 1 recently rendered.
+    int visible=-1;
     std::string weapon;WeaponKind weaponKind=WeaponKind::Other;
     // 0 disabled, 1 inventory unavailable, 2 no held item, 3 tag read failed,
     // 4 name unresolved, 5 non-weapon tag, 6 resolved.

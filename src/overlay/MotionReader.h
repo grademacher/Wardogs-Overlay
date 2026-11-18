@@ -231,11 +231,30 @@ public:
         for(auto& entry:poseMarks_) ++entry.second.age;
         // Camera is captured in the last phase alongside the poses.
         ranges.push_back({seed.cameraManager+seed.cameraOffset,0x60});
+        // Visibility check: per-player mesh LastRenderTime plus the world-time
+        // anchor. Inert (no reads) until --watch-visible verifies both offsets
+        // and MeshLastRenderVerified flips to true.
+        if(Offsets::MeshLastRenderVerified) {
+            for(const auto& p:frame.players) if(p.mesh) ranges.push_back({p.mesh+Offsets::MeshLastRenderTime,sizeof(float)});
+            if(Pointer(seed.world)) ranges.push_back({seed.world+Offsets::WorldTimeSeconds,sizeof(float)});
+        }
         prefetch_(ranges);
         std::array<std::uint8_t,0x60> camera{};
         if(!Read(seed.cameraManager+seed.cameraOffset,camera))return failed("Camera data read failed");
         std::memcpy(&frame.camera.location,camera.data()+0x10,24);std::memcpy(&frame.camera.rotation,camera.data()+0x28,24);std::memcpy(&frame.camera.fov,camera.data()+0x40,4);
         if(!frame.camera.location.Valid()||!frame.camera.rotation.Valid(361)||std::abs(frame.camera.rotation.x)>90||!std::isfinite(frame.camera.fov)||frame.camera.fov<=1||frame.camera.fov>=160)return failed("Camera data invalid");
+        if(Offsets::MeshLastRenderVerified) {
+            float worldTime{};
+            const bool hasTime=Read(seed.world+Offsets::WorldTimeSeconds,worldTime)&&std::isfinite(worldTime)&&worldTime>0;
+            for(auto& p:frame.players) {
+                float lastRender{};
+                if(!hasTime||!p.mesh||!Read(p.mesh+Offsets::MeshLastRenderTime,lastRender)||!std::isfinite(lastRender)){p.visible=-1;continue;}
+                const double age=double(worldTime)-double(lastRender);
+                // A mesh rendered within ~100 ms is on someone's screen now.
+                if(age<-5.||age>3600.){p.visible=-1;continue;} // clock mismatch, not occlusion
+                p.visible=age<=.10?1:0;
+            }
+        }
         for(size_t i=0;i<frame.players.size();++i) {
             auto& p=frame.players[i];const auto& pose=poses[i];const auto& source=*p.motion;
             if(pose.indices.empty())continue;
