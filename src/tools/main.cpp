@@ -3072,6 +3072,63 @@ static int AnchorsMode(int argc,char** argv){
     Log("Next: update src/core/Offsets.h + src/core/MapProbe.h, rebuild, then run --verify-anchors and --dump-offsets.");
     return 0;
 }
+// --bench-read: isolate per-execute DMA read costs. The ~60-1400 ms stalls
+// survived retry-on-error=0 (2026-11-18), so measure the actual cost model:
+// (A) same hot page repeatedly, (B) cold valid image pages spaced across the
+// module (each pays its own page-table walk), (C) canonical-invalid pages,
+// (D) the phase-B pages re-read while TLB-warm. Run with the overlay CLOSED.
+static int BenchReadMode(int argc,char** argv){
+    const std::uint64_t base=AttachGame();
+    if(!base)return 1;
+    VmmGuard guard;
+    std::uint64_t tick=0,readCache=0,tlbCache=0;
+    VMMDLL_ConfigGet(Dma::vmm,VMMDLL_OPT_CONFIG_TICK_PERIOD,&tick);
+    VMMDLL_ConfigGet(Dma::vmm,VMMDLL_OPT_CONFIG_READCACHE_TICKS,&readCache);
+    VMMDLL_ConfigGet(Dma::vmm,VMMDLL_OPT_CONFIG_TLBCACHE_TICKS,&tlbCache);
+    Log("VMM config: tick period %llu | read-cache %llu ticks | tlb-cache %llu ticks",tick,readCache,tlbCache);
+    auto handle=VMMDLL_Scatter_Initialize(Dma::vmm,Dma::pid,VMMDLL_FLAG_NOCACHE);
+    if(!handle){Log("ERROR: scatter handle init failed.");return 1;}
+    struct CloseHandle{VMMDLL_SCATTER_HANDLE h;~CloseHandle(){VMMDLL_Scatter_CloseHandle(h);}} closeHandle{handle};
+    auto timed=[&](std::uint64_t address,DWORD& got)->double{
+        static std::array<std::uint8_t,4096> buf{};
+        got=0;
+        VMMDLL_Scatter_Clear(handle,Dma::pid,VMMDLL_FLAG_NOCACHE);
+        if(!VMMDLL_Scatter_PrepareEx(handle,address,4096,buf.data(),&got))return -1.;
+        const auto begin=Clock::now();
+        VMMDLL_Scatter_ExecuteRead(handle);
+        return std::chrono::duration<double,std::milli>(Clock::now()-begin).count();
+    };
+    auto run=[&](const char* phase,const std::vector<std::uint64_t>& addresses){
+        std::vector<double> hits,misses;
+        for(auto address:addresses){
+            DWORD got{};
+            const double ms=timed(address,got);
+            if(ms<0){Log("%s 0x%llX: prepare failed",phase,address);continue;}
+            const bool hit=got==4096;
+            (hit?hits:misses).push_back(ms);
+            Log("%s 0x%llX: %.0f ms (%s)",phase,address,ms,hit?"hit":"miss");
+        }
+        auto median=[](std::vector<double>& v){if(v.empty())return -1.;std::sort(v.begin(),v.end());return v[v.size()/2];};
+        Log("%s summary: %zu hits (median %.0f ms) | %zu misses (median %.0f ms)",
+            phase,hits.size(),median(hits),misses.size(),median(misses));
+    };
+    // A) TLB-hot: the GWorld pointer page, re-read constantly by the overlay.
+    std::vector<std::uint64_t> hot(8,(base+Wardogs::Offsets::GWorld)&~0xFFFULL);
+    run("A hot  ",hot);
+    // B) TLB-cold but valid: image pages 16 MB apart. Code/data the tooling
+    //    never touches; each one should need its own page-table walk. (Pages
+    //    beyond the module end report as misses — informative, not an error.)
+    std::vector<std::uint64_t> cold;
+    for(int i=0;i<12;++i)cold.push_back((base+0x1000000ull+0x1000000ull*i)&~0xFFFULL);
+    run("B cold ",cold);
+    // D) re-read the phase-B pages while their translations are TLB-warm.
+    run("D warm ",cold);
+    // C) invalid: canonical user addresses far from any plausible mapping.
+    std::vector<std::uint64_t> invalid;
+    for(int i=0;i<8;++i)invalid.push_back(0x0000006000000000ull+0x80000000ull*i);
+    run("C inval",invalid);
+    return 0;
+}
 static int Usage(){
     Log("Wardogs Tools: console-only diagnostic and investigative utilities.");
     Log("Usage: WardogsTools.exe <mode> [options]");
@@ -3110,6 +3167,7 @@ static int Usage(){
         "--watch-projectiles grenade/mortar motion discovery [--seconds=N]",
         "--watch-spectate    spectator-field diff [--seconds=N]",
         "--dump-vehicles     dump vehicle actors [--seconds=N --radius=m --class=name]",
+        "--bench-read        isolate per-execute DMA costs (hot/cold/invalid pages)",
     };
     for(const auto* mode:modes)Log("  %s",mode);
     return 1;
@@ -3159,6 +3217,7 @@ int main(int argc,char** argv){
     if(argc>1&&std::string_view(argv[1])=="--watch-spectate") return WatchSpectateMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--dump-vehicles") return DumpVehiclesMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--find-teams") return FindTeamsMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--bench-read") return BenchReadMode(argc,argv);
     if(argc>1&&(std::string_view(argv[1])=="--verify-anchors"||std::string_view(argv[1])=="--dump-offsets"))
         return DumpMode(std::string_view(argv[1])=="--dump-offsets",argc,argv);
     if(argc>1)Log("Unknown mode: %s",argv[1]);
