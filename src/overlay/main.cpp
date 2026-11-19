@@ -43,7 +43,7 @@ struct Settings {
     int radarRange=200,radarSize=240,radarX=0,radarY=0,radarBlipBorder=2;
     int squadX=0,squadY=30;
     int range=1000,indicatorRange=300,mapRange=1000,snaplineFreeZone=200;
-    int motionHz=30;
+    int motionHz=60;
     std::array<ImVec4,ColorCount> colors{{
         {.39f,.86f,1,1},{.39f,.86f,1,1},{1,1,1,1},{1,1,1,1},{.39f,.86f,1,1},{1,.72f,.25f,1},
         {.2f,.9f,.25f,1},{1,.85f,.1f,1},{1,.15f,.15f,1},{.008f,.008f,.008f,.9f},
@@ -183,7 +183,7 @@ static void Worker() {
             Dma::MotionMemory memory;
             Wardogs::MotionReader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},[&](const auto& r){memory.Prefetch(r);});
             Wardogs::VisualMotion motion;double last=Seconds(),lastReport=0,lastProcessCheck=last,lastRescan=0,lastGoodRead=last,lastStallReport=0;
-            int processMisses=0;std::string motionStatus;double readHzEma=0;
+            int processMisses=0;std::string motionStatus;double readHzEma=0,cycleMsEma=0,workMsEma=0;
             while(running){
                 auto start=Clock::now();auto opts=GetSettings();std::shared_ptr<const Wardogs::Frame> seed;double age{},cost{};
                 // Successful world/controller reads already validate the process.
@@ -229,8 +229,8 @@ static void Worker() {
                 // Publish one immutable snapshot; the render loop copies only the pointer.
                 {std::lock_guard lock(stateMutex);history=std::make_shared<const Wardogs::VisualMotion>(motion);readHz=float(readHzEma);}
                 if(report){
-                    Log("Reader: %.1f Hz | fresh players %zu | discovery %.0f ms | scatter batches %d / descriptors %d / bytes %zu / misses %d",
-                        readHzEma,count,cost,memory.batches,memory.descriptors,memory.bytes,memory.failures);
+                    Log("Reader: %.1f Hz | fresh players %zu | discovery %.0f ms | scatter batches %d / descriptors %d / bytes %zu / misses %d | cycle %.0f ms / work %.0f ms",
+                        readHzEma,count,cost,memory.batches,memory.descriptors,memory.bytes,memory.failures,cycleMsEma,workMsEma);
                     // Squad visibility metric: Guid matches and member-array
                     // hits are counted separately so a matchmade squad that
                     // only satisfies one signal is identifiable from the log.
@@ -244,6 +244,11 @@ static void Worker() {
                 // Waiting behind discovery already gives the device a motion idle gap.
                 // Partial actor reads must not slow all otherwise valid players.
                 const double activeMs=std::max(0.,elapsed-memory.waitMs);
+                // Cycle/work telemetry for the 15 s Reader line: workMs near
+                // half of cycleMs means the 50% duty-cycle cooldown — not the
+                // slider — is capping the effective capture rate.
+                cycleMsEma=cycleMsEma>0?cycleMsEma*.8+elapsed*.2:elapsed;
+                workMsEma=workMsEma>0?workMsEma*.8+activeMs*.2:activeMs;
                 const bool transportHealthy=fresh&&memory.transferFailures==0;
                 const double cooldown=std::max(0.,Wardogs::MotionCooldownMs(activeMs,transportHealthy)-memory.waitMs);
                 if((elapsed>150||sampleGap>0.25||memory.transferFailures)&&now-lastStallReport>=5){
