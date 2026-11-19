@@ -171,6 +171,10 @@ static void Worker() {
     Log("DMA initialized. Looking for %s...",Wardogs::ProcessName);
     while(running){
         std::uint64_t base{};DWORD pid{};
+        // -norefresh: the process cache never updates in the background, so
+        // reconnect attempts must wake it explicitly or a restarted game is
+        // invisible forever.
+        VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1);
         if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid))
             base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
         if(!base){Status("Waiting for Wardogs process / readable module");Pause(std::chrono::milliseconds(2000));continue;}
@@ -189,7 +193,7 @@ static void Worker() {
         {
             Dma::MotionMemory memory;
             Wardogs::MotionReader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},[&](const auto& r){memory.Prefetch(r);});
-            Wardogs::VisualMotion motion;double last=Seconds(),lastReport=0,lastProcessCheck=last,lastRescan=0,lastGoodRead=last,lastStallReport=0;
+            Wardogs::VisualMotion motion;double last=Seconds(),lastReport=0,lastProcessCheck=last,lastRescan=0,lastGoodRead=last,lastStallReport=0,lastTlbRefresh=last;
             int processMisses=0;std::string motionStatus;double readHzEma=0,cycleMsEma=0,workMsEma=0;
             while(running){
                 auto start=Clock::now();auto opts=GetSettings();std::shared_ptr<const Wardogs::Frame> seed;double age{},cost{};
@@ -198,6 +202,7 @@ static void Worker() {
                 if(Seconds()-lastGoodRead>=2&&Seconds()-lastProcessCheck>=5){
                     DWORD observed{};bool found=false;std::uint64_t module{};
                     Dma::Transfer(true,[&]{
+                        VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1); // -norefresh: wake the process cache explicitly
                         found=VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&observed)!=FALSE;
                         if(found)module=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,observed,Wardogs::ProcessName);
                     });
@@ -262,6 +267,15 @@ static void Worker() {
                     Log("Motion stall: cycle %.0f ms | transfer wait %.0f ms | DMA %.0f ms | transport errors %d | field misses %d | players %zu | descriptors %d | bytes %zu",
                         elapsed,memory.waitMs,memory.transferMs,memory.transferFailures,memory.failures,count,memory.descriptors,memory.bytes);
                     lastStallReport=now;
+                }
+                // With VMM background refresh disabled (-norefresh) we own TLB
+                // hygiene: a cheap invalidation every 30 s at a moment of our
+                // choosing, so long sessions never ride stale translations
+                // (freed pages re-used by the game would otherwise misread
+                // forever). No device sweep — subsequent reads simply re-walk.
+                if(now-lastTlbRefresh>=30){
+                    lastTlbRefresh=now;
+                    Dma::Transfer(true,[&]{VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_TLB,1);});
                 }
                 const auto idle=std::chrono::duration<double,std::milli>(std::max(1000./std::clamp(opts.motionHz,10,60)-elapsed,cooldown));
                 const auto deadline=Clock::now()+idle;

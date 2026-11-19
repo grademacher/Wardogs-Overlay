@@ -61,9 +61,13 @@ inline VMM_HANDLE OpenDma(){
     auto enumerate=reinterpret_cast<Enumerate>(GetProcAddress(GetModuleHandleW(L"FTD3XX.dll"),"FT_CreateDeviceInfoList"));
     if(enumerate){ULONG count{};const auto code=enumerate(&count);Log("FTDI enumeration: status %lu, devices %lu",code,count);}
     // MemProcFS parses every non-empty argument, including argv[0]. Match the original source.
-    const char* args[]={"","-device","fpga://algo=0","-printf","-v"};
+    // -norefresh (2026-11-19): VMM's background refresh (memory compression,
+    // registry, process caches) seized the device for ~200 ms every ~11 s,
+    // blocking whichever thread was mid-read — 602 holds in one match. We own
+    // cache hygiene now: explicit TLB/process refreshes at moments we choose.
+    const char* args[]={"","-device","fpga://algo=0","-printf","-v","-norefresh"};
     Log("Initializing DMA (same device arguments as the original tool)...");
-    auto handle=VMMDLL_Initialize(5,args);
+    auto handle=VMMDLL_Initialize(6,args);
     // The DLL uses a different CRT from this /MT executable; flush its diagnostics too.
     for(auto name:{L"ucrtbase.dll",L"msvcrt.dll"}){
         using Flush=int(__cdecl*)(void*);
@@ -93,6 +97,9 @@ inline VMM_HANDLE OpenDma(){
                 } else Log("WARN: leechcore option API unavailable; retry-on-error unchanged.");
             } else Log("WARN: leechcore.dll not loaded; retry-on-error unchanged.");
         } else Log("WARN: no leechcore handle from VMMDLL; retry-on-error unchanged.");
+        std::uint64_t refreshEnabled=1;
+        if(VMMDLL_ConfigGet(handle,VMMDLL_OPT_CONFIG_IS_REFRESH_ENABLED,&refreshEnabled))
+            Log("VMM background refresh: %s (expected disabled).",refreshEnabled?"ENABLED":"disabled");
     }
     return handle;
 }

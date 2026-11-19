@@ -46,6 +46,9 @@ static int DumpMode(bool fullDump,int argc,char** argv){
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
+        // -norefresh: wake the process cache periodically or a game that
+        // starts after this tool is never seen.
+        if(!(tries%25))VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1);
         if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
             base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
             if(base)Dma::pid=pid;
@@ -157,6 +160,9 @@ static int ProbeMode(int argc,char** argv){
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
+        // -norefresh: wake the process cache periodically or a game that
+        // starts after this tool is never seen.
+        if(!(tries%25))VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1);
         if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
             base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
             if(base)Dma::pid=pid;
@@ -199,6 +205,9 @@ static int ProbeAddrMode(int argc,char** argv){
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
+        // -norefresh: wake the process cache periodically or a game that
+        // starts after this tool is never seen.
+        if(!(tries%25))VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1);
         if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
             base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
             if(base)Dma::pid=pid;
@@ -240,6 +249,9 @@ static int ProbeObjMode(int argc,char** argv){
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
+        // -norefresh: wake the process cache periodically or a game that
+        // starts after this tool is never seen.
+        if(!(tries%25))VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1);
         if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
             base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
             if(base)Dma::pid=pid;
@@ -306,6 +318,9 @@ static int ScanBlocksMode(int argc,char** argv){
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
+        // -norefresh: wake the process cache periodically or a game that
+        // starts after this tool is never seen.
+        if(!(tries%25))VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1);
         if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
             base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
             if(base)Dma::pid=pid;
@@ -401,6 +416,9 @@ static int FindPoolMode(int argc,char** argv){
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
+        // -norefresh: wake the process cache periodically or a game that
+        // starts after this tool is never seen.
+        if(!(tries%25))VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1);
         if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
             base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
             if(base)Dma::pid=pid;
@@ -501,6 +519,9 @@ static int VadScanMode(int argc,char** argv){
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
+        // -norefresh: wake the process cache periodically or a game that
+        // starts after this tool is never seen.
+        if(!(tries%25))VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1);
         if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
             base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
             if(base)Dma::pid=pid;
@@ -736,6 +757,9 @@ static int FindRefsMode(int argc,char** argv){
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
+        // -norefresh: wake the process cache periodically or a game that
+        // starts after this tool is never seen.
+        if(!(tries%25))VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1);
         if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
             base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
             if(base)Dma::pid=pid;
@@ -865,6 +889,9 @@ static int FindPatternMode(int argc,char** argv){
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
+        // -norefresh: wake the process cache periodically or a game that
+        // starts after this tool is never seen.
+        if(!(tries%25))VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1);
         if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
             base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
             if(base)Dma::pid=pid;
@@ -983,6 +1010,9 @@ static int NameTestMode(int argc,char** argv){
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
+        // -norefresh: wake the process cache periodically or a game that
+        // starts after this tool is never seen.
+        if(!(tries%25))VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1);
         if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
             base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
             if(base)Dma::pid=pid;
@@ -1078,6 +1108,9 @@ static int WalkPoolMode(int argc,char** argv){
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
+        // -norefresh: wake the process cache periodically or a game that
+        // starts after this tool is never seen.
+        if(!(tries%25))VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1);
         if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
             base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
             if(base)Dma::pid=pid;
@@ -1152,6 +1185,9 @@ static int DumpVadsMode(int argc,char** argv){
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
+        // -norefresh: wake the process cache periodically or a game that
+        // starts after this tool is never seen.
+        if(!(tries%25))VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1);
         if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
             base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
             if(base)Dma::pid=pid;
@@ -1204,6 +1240,9 @@ static int FindCompPoolMode(int argc,char** argv){
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
+        // -norefresh: wake the process cache periodically or a game that
+        // starts after this tool is never seen.
+        if(!(tries%25))VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1);
         if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
             base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
             if(base)Dma::pid=pid;
@@ -1284,6 +1323,9 @@ static int FindNameBlocksMode(int argc,char** argv){
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
+        // -norefresh: wake the process cache periodically or a game that
+        // starts after this tool is never seen.
+        if(!(tries%25))VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1);
         if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
             base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
             if(base)Dma::pid=pid;
@@ -1379,6 +1421,9 @@ static int FindTeamsMode(int argc,char** argv){
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
+        // -norefresh: wake the process cache periodically or a game that
+        // starts after this tool is never seen.
+        if(!(tries%25))VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1);
         if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
             base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
             if(base)Dma::pid=pid;
@@ -1584,6 +1629,9 @@ static int WatchHealthMode(int argc,char** argv){
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
+        // -norefresh: wake the process cache periodically or a game that
+        // starts after this tool is never seen.
+        if(!(tries%25))VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1);
         if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
             base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
             if(base)Dma::pid=pid;
@@ -1666,6 +1714,9 @@ static int DumpFactionsMode(int argc,char** argv){
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
+        // -norefresh: wake the process cache periodically or a game that
+        // starts after this tool is never seen.
+        if(!(tries%25))VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1);
         if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
             base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
             if(base)Dma::pid=pid;
@@ -1734,6 +1785,9 @@ static int DumpBonesMode(int argc,char** argv){
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
+        // -norefresh: wake the process cache periodically or a game that
+        // starts after this tool is never seen.
+        if(!(tries%25))VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1);
         if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
             base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
             if(base)Dma::pid=pid;
@@ -1842,6 +1896,9 @@ static int DumpSkeletonsMode(int argc,char** argv){
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
+        // -norefresh: wake the process cache periodically or a game that
+        // starts after this tool is never seen.
+        if(!(tries%25))VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1);
         if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
             base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
             if(base)Dma::pid=pid;
@@ -2051,6 +2108,9 @@ static int WatchLifeMode(int argc,char** argv){
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
+        // -norefresh: wake the process cache periodically or a game that
+        // starts after this tool is never seen.
+        if(!(tries%25))VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1);
         if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
             base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
             if(base)Dma::pid=pid;
@@ -2128,6 +2188,9 @@ static int WatchVisibleMode(int argc,char** argv){
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
+        // -norefresh: wake the process cache periodically or a game that
+        // starts after this tool is never seen.
+        if(!(tries%25))VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1);
         if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
             base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
             if(base)Dma::pid=pid;
@@ -2310,6 +2373,9 @@ static std::uint64_t AttachGame(){
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
+        // -norefresh: wake the process cache periodically or a game that
+        // starts after this tool is never seen.
+        if(!(tries%25))VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1);
         if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
             base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
             if(base)Dma::pid=pid;
@@ -3025,6 +3091,9 @@ static int AnchorsMode(int argc,char** argv){
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
+        // -norefresh: wake the process cache periodically or a game that
+        // starts after this tool is never seen.
+        if(!(tries%25))VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1);
         if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
             base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
             if(base)Dma::pid=pid;
