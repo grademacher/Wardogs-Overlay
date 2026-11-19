@@ -103,6 +103,7 @@ static void SettingsFile(bool save) {
     number(L"SquadPanelX",settings.squadX,0,100);number(L"SquadPanelY",settings.squadY,0,100);
 }
 static void Discover(std::uint64_t base,std::stop_token stop) {
+    Dma::transferThreadName="discovery";
     double lastWeaponReport=Seconds();
     Dma::FrameMemory memory;
     Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},[&](const auto& ranges){memory.Prefetch(ranges);});
@@ -131,6 +132,7 @@ static void Discover(std::uint64_t base,std::stop_token stop) {
     }
 }
 static void MapWorker(std::uint64_t base,std::stop_token stop){
+    Dma::transferThreadName="map";
     Dma::FrameMemory memory;
     Wardogs::Reader source(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);});
     Wardogs::MapOverlay::Reader reader(base,source,[&](const auto& ranges){memory.Prefetch(ranges);});
@@ -158,6 +160,8 @@ static void Worker() {
         if(!Dma::vmm){Status("DMA unavailable - retrying in 5 seconds; END / Ctrl+C exits");Pause(std::chrono::milliseconds(5000));}
     }
     if(!Dma::vmm)return;
+    Dma::slowExecuteReport=[](double ms,int pages,const char* owner){
+        Log("SLOW non-motion execute: %.0f ms (%d pages, %s thread)",ms,pages,owner);};
     // The render thread issues small live camera reads through Dma::Transfer;
     // closing the device inside the same lock can never race one of them.
     struct CloseVmm {~CloseVmm(){Dma::Transfer(true,[&]{VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;});Log("DMA handle closed.");}} close;
@@ -275,6 +279,7 @@ static void Worker() {
 // (>100 m jump), or a stalled countdown. Full sweep ~1 s at 10 Hz; one 0x330
 // read per actor per sweep, so the DMA budget stays small.
 static void GrenadeWorker(std::uint64_t base,std::stop_token stop){
+    Dma::transferThreadName="grenade";
     Dma::FrameMemory memory;
     Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
         [&](const auto& ranges){memory.Prefetch(ranges);});

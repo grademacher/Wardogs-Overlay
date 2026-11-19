@@ -6,6 +6,7 @@
 #include <map>
 #include <mutex>
 #include <atomic>
+#include <chrono>
 #include <thread>
 #include <condition_variable>
 #include "core/Reader.h"
@@ -15,6 +16,12 @@ inline DWORD pid{};
 inline std::mutex transferMutex;
 inline std::condition_variable transferReady;
 inline std::atomic<unsigned> motionWaiting{};
+// Slow non-motion execute telemetry (2026-11-18): ~190 ms motion stalls kept
+// firing after discovery chunking, so the holder of transferMutex needs to
+// identify itself. Each worker sets transferThreadName; the overlay installs
+// slowExecuteReport to Log any execute over 50 ms with owner + page count.
+inline thread_local const char* transferThreadName="?";
+inline void (*slowExecuteReport)(double ms,int pages,const char* owner)=nullptr;
 template<class Fn> void Transfer(bool motion,Fn&& fn) {
     if(motion)motionWaiting.fetch_add(1);
     std::unique_lock lock(transferMutex);
@@ -41,7 +48,10 @@ template<class Fn> void Transfer(bool motion,Fn&& fn) {
 			int batchPages = 0;
 			auto flush = [&] {
 				if (prepared) {
+					const auto begin=std::chrono::steady_clock::now();
 					Transfer(false, [&] { VMMDLL_Scatter_ExecuteRead(handle); });
+					const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
+					if(ms>50.&&slowExecuteReport)slowExecuteReport(ms,batchPages,transferThreadName);
 					// The local page cache is scoped to this capture. VMMDLL's cache
 					// must not carry dynamic actor data into the next capture.
 					VMMDLL_Scatter_Clear(handle, pid, VMMDLL_FLAG_NOCACHE);
