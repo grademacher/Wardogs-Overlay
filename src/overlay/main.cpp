@@ -160,8 +160,11 @@ static void Worker() {
         if(!Dma::vmm){Status("DMA unavailable - retrying in 5 seconds; END / Ctrl+C exits");Pause(std::chrono::milliseconds(5000));}
     }
     if(!Dma::vmm)return;
+    Dma::transferThreadName="motion";
     Dma::slowExecuteReport=[](double ms,int pages,const char* owner){
         Log("SLOW non-motion execute: %.0f ms (%d pages, %s thread)",ms,pages,owner);};
+    Dma::slowHoldReport=[](double ms,bool motion,const char* owner){
+        Log("SLOW transfer hold: %.0f ms (%s thread, %s)",ms,owner,motion?"motion":"non-motion");};
     // The render thread issues small live camera reads through Dma::Transfer;
     // closing the device inside the same lock can never race one of them.
     struct CloseVmm {~CloseVmm(){Dma::Transfer(true,[&]{VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;});Log("DMA handle closed.");}} close;
@@ -1061,6 +1064,7 @@ int main(int argc,char** argv){
     if(!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)){
         Log("SECURITY ERROR: DLL search restriction failed (%lu).",GetLastError());return 1;
     }
+    Dma::transferThreadName="render"; // GUI thread; RefreshCamera transfers report under this name
     if(argc>1&&std::string_view(argv[1])=="--verify-runtime")return Runtime(true)?0:1;
     const bool radarTest=argc>1&&std::string_view(argv[1])=="--radar-test";
     const bool blackTest=argc>1&&std::string_view(argv[1])=="--black-overlay-test";

@@ -20,8 +20,12 @@ inline std::atomic<unsigned> motionWaiting{};
 // firing after discovery chunking, so the holder of transferMutex needs to
 // identify itself. Each worker sets transferThreadName; the overlay installs
 // slowExecuteReport to Log any execute over 50 ms with owner + page count.
+// slowHoldReport times fn() inside EVERY Transfer (2026-11-18): the bench
+// proved lone executes cost 0-1 ms, so any multi-ms hold under the overlay
+// is contention, and this names the thread doing it.
 inline thread_local const char* transferThreadName="?";
 inline void (*slowExecuteReport)(double ms,int pages,const char* owner)=nullptr;
+inline void (*slowHoldReport)(double ms,bool motion,const char* owner)=nullptr;
 template<class Fn> void Transfer(bool motion,Fn&& fn) {
     if(motion)motionWaiting.fetch_add(1);
     std::unique_lock lock(transferMutex);
@@ -30,7 +34,10 @@ template<class Fn> void Transfer(bool motion,Fn&& fn) {
         bool motion;std::unique_lock<std::mutex>& lock;
         ~Release(){if(motion)motionWaiting.fetch_sub(1);lock.unlock();transferReady.notify_all();}
     } release{motion,lock};
+    const auto begin=std::chrono::steady_clock::now();
     fn();
+    const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
+    if(ms>50.&&slowHoldReport)slowHoldReport(ms,motion,transferThreadName);
 }
 	// Per-frame page cache batches known actor fields through one scatter transfer.
 	// Pages are discarded every frame; failed/partial transfers are never reused.
