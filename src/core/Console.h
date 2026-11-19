@@ -70,7 +70,30 @@ inline VMM_HANDLE OpenDma(){
         if(auto module=GetModuleHandleW(name))if(auto flush=reinterpret_cast<Flush>(GetProcAddress(module,"fflush")))flush(nullptr);
     }
     if(!handle)Log("DMA initialization FAILED. See the MemProcFS / FPGA diagnostic output.");
-    else Log("DMA initialization succeeded.");
+    else {
+        Log("DMA initialization succeeded.");
+        // Stall mitigation (2026-11-18): with retry-on-error enabled, reads of
+        // stale/unmapped pages (discovery's speculative pointer chains) blocked
+        // the bus for 70 ms-3.6 s while the firmware retried failed TLPs —
+        // measured via slowExecuteReport. Soft misses are handled gracefully
+        // everywhere, so fail fast instead of stalling every other thread.
+        std::uint64_t lc{};
+        if(VMMDLL_ConfigGet(handle,VMMDLL_OPT_CORE_LEECHCORE_HANDLE,&lc)&&lc){
+            using LcGetOpt=BOOL(WINAPI*)(HANDLE,ULONG64,PULONG64);
+            using LcSetOpt=BOOL(WINAPI*)(HANDLE,ULONG64,ULONG64);
+            constexpr ULONG64 retryOption=0x0300000900000000ULL; // LC_OPT_FPGA_RETRY_ON_ERROR, vendor/dma/leechcore.h
+            if(auto dll=GetModuleHandleW(L"leechcore.dll")){
+                auto getOpt=reinterpret_cast<LcGetOpt>(GetProcAddress(dll,"LcGetOption"));
+                auto setOpt=reinterpret_cast<LcSetOpt>(GetProcAddress(dll,"LcSetOption"));
+                std::uint64_t before=0;
+                if(getOpt&&setOpt&&getOpt(reinterpret_cast<HANDLE>(lc),retryOption,&before)){
+                    if(setOpt(reinterpret_cast<HANDLE>(lc),retryOption,0))
+                        Log("FPGA retry-on-error disabled (was %llu): failing reads now miss fast instead of stalling the bus.",before);
+                    else Log("WARN: LcSetOption(RETRY_ON_ERROR, 0) failed; stalls may persist.");
+                } else Log("WARN: leechcore option API unavailable; retry-on-error unchanged.");
+            } else Log("WARN: leechcore.dll not loaded; retry-on-error unchanged.");
+        } else Log("WARN: no leechcore handle from VMMDLL; retry-on-error unchanged.");
+    }
     return handle;
 }
 inline void Pause(std::chrono::milliseconds time){
