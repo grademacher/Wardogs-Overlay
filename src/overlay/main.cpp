@@ -39,7 +39,7 @@ struct Settings {
     bool names=true,weapon=false,playerValue=false,blackBackground=true,map=false,compactLabels=false;
     bool radar=true,radarSmoothing=true,radarDowned=false,snaplines=false;
     bool skeletonArms=true,skeletonHands=true,skeletonFeet=false;
-    bool compass=true,squadPanel=true,squadEsp=true,squadRadar=true;
+    bool compass=true,squadPanel=true,squadEsp=true,squadRadar=true,radarDownedLock=true;
     int radarRange=200,radarSize=240,radarX=0,radarY=0,radarBlipBorder=2;
     int squadX=0,squadY=30;
     int range=1000,indicatorRange=300,mapRange=1000,snaplineFreeZone=200;
@@ -82,7 +82,7 @@ static void SettingsFile(bool save) {
     boolean(L"Grenades",settings.grenades);boolean(L"GrenadeRadar",settings.grenadeRadar);
     boolean(L"Radar",settings.radar);boolean(L"RadarSmoothing",settings.radarSmoothing);boolean(L"RadarDowned",settings.radarDowned);boolean(L"CompactLabels",settings.compactLabels);boolean(L"Snaplines",settings.snaplines);
     boolean(L"SkeletonArms",settings.skeletonArms);boolean(L"SkeletonHands",settings.skeletonHands);boolean(L"SkeletonFeet",settings.skeletonFeet);
-    boolean(L"Compass",settings.compass);boolean(L"SquadPanel",settings.squadPanel);boolean(L"SquadEsp",settings.squadEsp);boolean(L"SquadRadar",settings.squadRadar);
+    boolean(L"Compass",settings.compass);boolean(L"SquadPanel",settings.squadPanel);boolean(L"SquadEsp",settings.squadEsp);boolean(L"SquadRadar",settings.squadRadar);boolean(L"RadarDownedLock",settings.radarDownedLock);
     for(int i=0;i<ColorCount;++i){
         wchar_t value[32];swprintf_s(value,L"%08X",ImGui::ColorConvertFloat4ToU32(settings.colors[i]));
         if(save)WritePrivateProfileStringW(L"Colors",colorKeys[i],value,configPath.c_str());
@@ -754,12 +754,16 @@ static void DrawRadar(const Wardogs::Frame* frame,const Settings& opts,float wid
     draw->AddLine({center.x,center.y-plotRadius},{center.x,center.y+plotRadius},grid);
     const bool ready=frame&&frame->valid&&frame->local.position.Valid()&&std::isfinite(frame->camera.rotation.y);
     if(ready){
+        // While downed, lock the radar north-up: the crawl/killcam camera yaw
+        // would otherwise spin the plot exactly when a stable reference
+        // matters most. Unlocks on revive/respawn (local.downed clears).
+        const double radarYaw=(opts.radarDownedLock&&frame->local.downed)?0.:frame->camera.rotation.y;
         if(opts.compass){
             // Compass rose: cardinal letters + ticks rotate with the camera,
             // using the same math as Radar::Projection (camera-forward = up).
             // Convention (live-verified 2026-11-17): world -Y = N, +X = E, so
             // camera yaw acts like a compass heading.
-            const double yaw=std::remainder(frame->camera.rotation.y,360.)*3.141592653589793/180.;
+            const double yaw=std::remainder(radarYaw,360.)*3.141592653589793/180.;
             const double cs=std::cos(yaw),sn=std::sin(yaw);
             auto spot=[&](double dx,double dy,float ring){
                 return ImVec2{center.x+float((-dx*sn+dy*cs))*ring,center.y+float(-(dx*cs+dy*sn))*ring};};
@@ -776,7 +780,7 @@ static void DrawRadar(const Wardogs::Frame* frame,const Settings& opts,float wid
                 draw->AddText(font,13.f,{at.x-extent.x*.5f,at.y-extent.y*.5f},north?IM_COL32(235,240,245,255):IM_COL32(150,175,200,235),c.label);
             }
         }
-        const Wardogs::Radar::Projection projection(frame->local.position,frame->camera.rotation.y,opts.radarRange);
+        const Wardogs::Radar::Projection projection(frame->local.position,radarYaw,opts.radarRange);
         for(const auto& player:frame->players){
             // Squad members always show (in the squad color; orange when
             // downed — you want to find them for the revive). Enemies follow
@@ -924,6 +928,8 @@ static bool Menu(const std::string& message,float hz){
         changed|=ImGui::SliderInt("Radar position Y",&edit.radarY,0,100,"%d%%",ImGuiSliderFlags_AlwaysClamp);
         if(ImGui::IsItemHovered())ImGui::SetTooltip("0/0 = top-left corner, 100/100 = bottom-right.");
         changed|=ImGui::Checkbox("Show downed enemies",&edit.radarDowned);
+        changed|=ImGui::Checkbox("Lock radar north while downed",&edit.radarDownedLock);
+        if(ImGui::IsItemHovered())ImGui::SetTooltip("While you are downed, the radar stops following your camera and stays north-up. Unlocks on revive/respawn.");
         changed|=ImGui::Checkbox("Compass rose",&edit.compass);
         if(ImGui::IsItemHovered())ImGui::SetTooltip("Rotating N/E/S/W ring around the radar edge. N = in-game north.");
         ImGui::SeparatorText("Squad");
@@ -938,7 +944,7 @@ static bool Menu(const std::string& message,float hz){
         if(ImGui::IsItemHovered())ImGui::SetTooltip("Squadmates render in the squad color even with team check on. Off: treated as ordinary players.");
         changed|=ImGui::Checkbox("Squad members on radar",&edit.squadRadar);
         if(ImGui::IsItemHovered())ImGui::SetTooltip("Squadmates always show on the radar in the squad color. Off: standard visibility rules.");
-        ImGui::TextWrapped("Top follows your camera. Range is horizontal distance. Only confirmed enemies are shown.");
+        ImGui::TextWrapped("Top follows your camera (or north while downed, if locked). Range is horizontal distance. Only confirmed enemies are shown.");
         ImGui::EndTabItem();
     }
     if(ImGui::BeginTabItem("Customize",nullptr,expandColorsTest?ImGuiTabItemFlags_SetSelected:0)){
