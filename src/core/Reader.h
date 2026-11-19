@@ -293,9 +293,12 @@ inline double DiscoveryCooldownMs(double workMs) {return std::clamp(workMs*2.5,1
 // captures so it never pins the PCIe bus, and let light captures run faster
 // without adding artificial latency spikes.
 inline double MotionCooldownMs(double workMs,bool successful=true) {
-    // Successful captures get at least equal idle time: <=50% transfer duty.
-    // Actual failures retain a longer backoff instead of hammering the device.
-    return successful?std::clamp(workMs,2.0,150.0):std::clamp(workMs*3.0,50.0,250.0);
+    // Successful captures idle half their work time (<=67% transfer duty).
+    // Relaxed from equal-idle (50% duty) 2026-11-18: a 15-minute live session
+    // at the 60 Hz setting showed zero transport errors with work 9-11 ms,
+    // where the old rule capped effective rate at ~50 Hz. Failure backoff is
+    // unchanged — actual errors still get a long cooldown.
+    return successful?std::clamp(workMs*0.5,1.0,75.0):std::clamp(workMs*3.0,50.0,250.0);
 }
 
 inline Relation TeamRelation(const Player& a,const Player& b) {

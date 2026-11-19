@@ -58,7 +58,13 @@ template<class Fn> void Transfer(bool motion,Fn&& fn) {
 					if (VMMDLL_Scatter_PrepareEx(handle, address, 4096, page->bytes.data(), &page->read)) prepared = true;
 					pages.emplace(address, std::move(page));
 					// Bound each discovery transfer so waiting motion can run between batches.
-					if (++batchPages >= 16) flush();
+					// 16->4 pages (2026-11-18): a fresh page costs a page-table walk,
+					// so a 16-page cold chunk held the device ~190 ms and stalled the
+					// motion loop once per ~11 s discovery cycle. At 4 pages the
+					// worst-case collision is ~50 ms — inside the interpolation
+					// buffer. Discovery wall-clock grows slightly; its 10 s cooldown
+					// has the room.
+					if (++batchPages >= 4) flush();
 				}
 			}
 			flush();
