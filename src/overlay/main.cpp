@@ -784,7 +784,9 @@ static void DrawRadar(const Wardogs::Frame* frame,const Settings& opts,float wid
         // While downed, lock the radar north-up: the crawl/killcam camera yaw
         // would otherwise spin the plot exactly when a stable reference
         // matters most. Unlocks on revive/respawn (local.downed clears).
-        const double radarYaw=(opts.radarDownedLock&&frame->local.downed)?0.:frame->camera.rotation.y;
+        // Lock yaw is -90, not 0: game yaw 0 faces +X = EAST (live-verified
+        // convention -Y=N, +X=E), so yaw -90 is what puts N up and E right.
+        const double radarYaw=(opts.radarDownedLock&&frame->local.downed)?-90.:frame->camera.rotation.y;
         if(opts.compass){
             // Compass rose: cardinal letters + ticks rotate with the camera,
             // using the same math as Radar::Projection (camera-forward = up).
