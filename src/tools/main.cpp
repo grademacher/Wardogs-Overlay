@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <unordered_map>
 #include <unordered_set>
+#include <set>
 #include <functional>
 #include <cstring>
 #include "core/Console.h"
@@ -2574,10 +2575,13 @@ static int FindDownedMode(int argc,char** argv){
     return 0;
 }
 // --verify-downed [--seconds=N]: roster-wide distribution check for the
-// downed-flag candidates found 2026-11-15 (--find-downed, three down/revive
-// cycles): pawn+0x254 bit 0x08 (set=alive, clear=downed) and pawn+0x274
-// (0=alive, 1=downed). Confirms the discriminator is universal, not
-// per-player, before wiring it into the Reader life pipeline.
+// vitality life tag, the live downed/dead discriminator since 2026-11-15
+// (PlayerState+0x6C4, ids learned per build; Alive/Critical/Dead semantics
+// verified by F8-marked down/revive cycles). Confirms the tag resolves for
+// every pawn on the roster (no unknowns) and that the distribution is sane
+// after a game update. The original 2026-11-15 byte candidates (pawn+0x254
+// bit 0x08, pawn+0x274) are dead on the current build and were removed
+// 2026-11-19.
 static int VerifyDownedMode(int argc,char** argv){
     int seconds=30;
     for(int i=2;i<argc;++i){
@@ -2593,7 +2597,8 @@ static int VerifyDownedMode(int argc,char** argv){
     memory.Clear();
     auto frame=reader.Capture(true,1000.0,true,false);
     if(!frame.valid){Log("ERROR: roster unreadable (enter a match).");return 1;}
-    Log("Sampling %zu pawns for %d s: bit3(pawn+0x254) and pawn+0x274 distributions...",frame.players.size(),seconds);
+    Log("Sampling %zu pawns for %d s: vitality life tag (PlayerState+0x%llX) distribution...",
+        frame.players.size(),seconds,static_cast<unsigned long long>(Wardogs::Offsets::PlayerStateLifeTag));
     const auto deadline=Clock::now()+std::chrono::seconds(seconds);double lastReport=0;
     while(running&&Clock::now()<deadline){
         const double now=Seconds();
@@ -2601,20 +2606,20 @@ static int VerifyDownedMode(int argc,char** argv){
             lastReport=now;memory.Clear();
             frame=reader.Capture(true,1000.0,true,false);
             if(!frame.valid)continue;
-            int bitSet=0,bitClear=0,b274Zero=0,b274One=0,b274Other=0,readFail=0;
+            int alive=0,critical=0,dead=0,unknown=0,noPawn=0;
+            std::set<std::uint32_t> ids;
             for(const auto& p:frame.players){
-                if(!p.pawn)continue;
-                std::array<std::uint8_t,0x280> slab{};
-                if(!reader.ReadRaw(p.pawn,slab.data(),slab.size())){++readFail;continue;}
-                (slab[0x254]&0x08)?++bitSet:++bitClear;
-                if(slab[0x274]==0)++b274Zero;else if(slab[0x274]==1)++b274One;else ++b274Other;
+                if(!p.pawn){++noPawn;continue;}
+                if(p.lifeId)ids.insert(p.lifeId);
+                switch(p.lifeKind){case 0:++alive;break;case 1:++critical;break;case 2:++dead;break;default:++unknown;}
             }
-            Log("pawns: bit3(0x254) set %d / clear %d | 0x274: zero %d / one %d / other %d | unreadable %d",
-                bitSet,bitClear,b274Zero,b274One,b274Other,readFail);
+            std::string idList;for(const auto id:ids){if(!idList.empty())idList+=' ';char buf[16];std::snprintf(buf,sizeof buf,"0x%X",id);idList+=buf;}
+            Log("pawns: alive %d | critical(downed) %d | dead %d | UNKNOWN %d | no pawn %d | tag ids: %s",
+                alive,critical,dead,unknown,noPawn,idList.empty()?"-":idList.c_str());
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
-    Log("done. Expect: nearly all alive pawns with bit3 set and 0x274==0. Anyone downed during the window should appear in clear/one.");
+    Log("done. Expect: exactly three tag ids (alive/critical/dead) and zero UNKNOWN. Anyone downed during the window should appear in critical.");
     return 0;
 }
 // --find-actors: standalone discovery run for the level actor array.

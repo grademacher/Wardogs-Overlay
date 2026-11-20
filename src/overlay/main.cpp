@@ -38,7 +38,7 @@ struct Settings {
     bool esp=true,box=true,skeleton=true,distance=true,team=true,downed=false,indicator=true,health=true,healthHideFull=false,grenades=true,grenadeRadar=true,visibilityTint=true;
     bool names=true,weapon=false,playerValue=false,blackBackground=true,map=false,compactLabels=false;
     bool radar=true,radarSmoothing=true,radarDowned=false,snaplines=false;
-    bool skeletonArms=true,skeletonHands=true,skeletonFeet=false;
+    bool skeletonArms=true,skeletonHands=true,skeletonFeet=false,skeletonHead=true;
     bool compass=true,squadPanel=true,squadEsp=true,squadRadar=true,radarDownedLock=true;
     int radarRange=200,radarSize=240,radarX=0,radarY=0,radarBlipBorder=2;
     int squadX=0,squadY=30;
@@ -81,7 +81,7 @@ static void SettingsFile(bool save) {
     boolean(L"Indicator",settings.indicator);boolean(L"HealthBar",settings.health);boolean(L"HealthBarHideFull",settings.healthHideFull);boolean(L"PlayerNames",settings.names);boolean(L"CurrentWeapon",settings.weapon);boolean(L"PlayerValue",settings.playerValue);boolean(L"VisibilityTint",settings.visibilityTint);
     boolean(L"Grenades",settings.grenades);boolean(L"GrenadeRadar",settings.grenadeRadar);
     boolean(L"Radar",settings.radar);boolean(L"RadarSmoothing",settings.radarSmoothing);boolean(L"RadarDowned",settings.radarDowned);boolean(L"CompactLabels",settings.compactLabels);boolean(L"Snaplines",settings.snaplines);
-    boolean(L"SkeletonArms",settings.skeletonArms);boolean(L"SkeletonHands",settings.skeletonHands);boolean(L"SkeletonFeet",settings.skeletonFeet);
+    boolean(L"SkeletonArms",settings.skeletonArms);boolean(L"SkeletonHands",settings.skeletonHands);boolean(L"SkeletonFeet",settings.skeletonFeet);boolean(L"SkeletonHead",settings.skeletonHead);
     boolean(L"Compass",settings.compass);boolean(L"SquadPanel",settings.squadPanel);boolean(L"SquadEsp",settings.squadEsp);boolean(L"SquadRadar",settings.squadRadar);boolean(L"RadarDownedLock",settings.radarDownedLock);
     for(int i=0;i<ColorCount;++i){
         wchar_t value[32];swprintf_s(value,L"%08X",ImGui::ColorConvertFloat4ToU32(settings.colors[i]));
@@ -723,6 +723,19 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
         const float below=std::min(end+5*scale,height-2*labelSize-10*scale);
         const float above=std::max(y-labelSize-5*scale,labelSize+5*scale);
         if(opts.box){draw->AddRect({left,y},{right,end},outline,0,0,3);draw->AddRect({left,y},{right,end},color(BoxColor),0,0,1);}
+        // Head circle (2026-11-19): skeleton slot 0 is the head (also the box
+        // top); skeletons otherwise end at the neck. Radius = body height/12
+        // (slightly over anatomical ~1/15 for readability), same outline-then-
+        // fill style as the bone lines.
+        if(opts.skeleton&&opts.skeletonHead&&p.boneValid[0]){
+            double hx{},hy{};
+            if(projection.Project(p.bones[0],hx,hy)){
+                const float r=std::clamp(rawHeight/12.f,2.5f,30.f);
+                const ImVec2 c{float(hx),float(hy)};
+                draw->AddCircleFilled(c,r,color(BoneColor));
+                draw->AddCircle(c,r,outline,0,1.5f*scale);
+            }
+        }
         if(opts.distance){char label[24];std::snprintf(label,sizeof(label),"%.0f m",meters);ClearLabel(draw,{top.x,below},label,color(DistanceColor),outline,labelSize,compact);}
         const bool hasWeapon=opts.weapon&&!p.weapon.empty();
         if(opts.names&&!p.name.empty())ClearLabel(draw,{top.x,above-(hasWeapon?labelSize+3*scale:0)},p.name.c_str(),color(NameColor),outline,labelSize,compact);
@@ -907,7 +920,8 @@ static bool Menu(const std::string& message,float hz){
         ImGui::Indent(16);ImGui::TextDisabled("Skeleton detail:");ImGui::SameLine();
         changed|=ImGui::Checkbox("Arms",&edit.skeletonArms);ImGui::SameLine();
         changed|=ImGui::Checkbox("Hands",&edit.skeletonHands);ImGui::SameLine();
-        changed|=ImGui::Checkbox("Feet",&edit.skeletonFeet);ImGui::Unindent(16);
+        changed|=ImGui::Checkbox("Feet",&edit.skeletonFeet);ImGui::SameLine();
+        changed|=ImGui::Checkbox("Head",&edit.skeletonHead);ImGui::Unindent(16);
     }
     changed|=ImGui::Checkbox("Distance",&edit.distance);ImGui::SameLine(215);changed|=ImGui::Checkbox("Team check",&edit.team);
     changed|=ImGui::Checkbox("Player names",&edit.names);
