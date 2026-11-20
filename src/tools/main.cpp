@@ -2552,6 +2552,45 @@ static int WatchSoundMode(int argc,char** argv){
     }
     return 0;
 }
+// --probe-weapon: one-shot weapon-resolution dump for the local player and
+// every roster player: inventory/held pointers, the ItemId gameplay tag (raw
+// id + decoded name), the held item's class name, and the Reader's resulting
+// label/kind/status — every input of the weapon path, including the 2026-11-19
+// class-name fallback internals.
+static int ProbeWeaponMode(int argc,char** argv){
+    const std::uint64_t base=AttachGame();
+    if(!base)return 1;
+    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
+        [&](const auto& ranges){memory.Prefetch(ranges);});
+    memory.Clear();
+    auto frame=reader.Capture(false,1000.0,true,true);
+    if(!frame.valid){Log("ERROR: %s (enter a match or the firing range).",frame.status.c_str());return 1;}
+    Log("local + %zu roster player(s); legend: who pawn | inv held | tagId 'tag' | 'class' | 'label' kind status",frame.players.size());
+    auto dump=[&](const Wardogs::Player& p,const char* who){
+        const auto inventory=p.pawn?reader.Ptr(p.pawn+Wardogs::Offsets::PlayerInventory):0;
+        const auto held=inventory?reader.Ptr(inventory+Wardogs::Offsets::InventoryHeldItem):0;
+        std::uint32_t id{};
+        const bool idOk=held&&reader.Read(held+Wardogs::Offsets::HeldItemId,id)&&id;
+        const auto tag=idOk?reader.Name(id):std::string{};
+        const auto klass=held?reader.Ptr(held+Wardogs::Offsets::UObjectClass):0;
+        std::uint32_t cid{};
+        const auto cname=(klass&&reader.Read(klass+0x18,cid)&&cid)?reader.Name(cid):std::string{};
+        // Compute labels here too — the Reader weapon block only runs for
+        // roster players, so the local row would otherwise always read empty.
+        const auto tagLabel=Wardogs::WeaponLabel(tag);
+        const auto classLabel=Wardogs::WeaponClassLabel(cname);
+        const auto& label=!tagLabel.empty()?tagLabel:classLabel;
+        Log("%s %016llX | %016llX %016llX | %08X '%s' | '%s' | '%s' kind %d status %d (probe label '%s')",who,
+            static_cast<unsigned long long>(p.pawn),
+            static_cast<unsigned long long>(inventory),static_cast<unsigned long long>(held),
+            id,tag.c_str(),cname.c_str(),p.weapon.c_str(),int(p.weaponKind),p.weaponStatus,label.c_str());
+    };
+    dump(frame.local,"*");
+    for(const auto& p:frame.players)dump(p," ");
+    return 0;
+}
 // Shared attach boilerplate for console DMA modes: open the device, wait for
 // the game process, return the module base (0 on failure/timeout).
 static std::uint64_t AttachGame(){
@@ -3424,6 +3463,7 @@ static int Usage(){
         "--verify-downed     verify the downed-state read [--seconds=N]",
         "--watch-visible     diff visibility fields [--seconds=N --focus=name]",
         "--watch-sound       hunt sound/movement correlates [--seconds=N --focus=name]",
+        "--probe-weapon      one-shot weapon-resolution dump (tag + class fallback)",
         "--find-squad        resolve squad membership [--squadmate=name]",
         "--find-actors       standalone level actor array discovery",
         "--watch-projectiles grenade/mortar motion discovery [--seconds=N]",
@@ -3474,6 +3514,7 @@ int main(int argc,char** argv){
     if(argc>1&&std::string_view(argv[1])=="--verify-downed") return VerifyDownedMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--watch-visible") return WatchVisibleMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--watch-sound") return WatchSoundMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--probe-weapon") return ProbeWeaponMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--find-squad") return FindSquadMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--find-actors") return FindActorsMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--watch-projectiles") return WatchProjectilesMode(argc,argv);

@@ -25,9 +25,19 @@ inline WeaponKind ClassifyWeapon(std::string_view model) {
     return it!=std::end(table)&&it->first==model?it->second:WeaponKind::Other;
 }
 inline std::string WeaponLabel(std::string_view tag) {
-    constexpr std::string_view prefix="Item.Weapon.";
-    if(!tag.starts_with(prefix)||tag.size()<=prefix.size()||tag.size()>128)return {};
-    return std::string(tag.substr(prefix.size()));
+    // Tag namespaces seen live: "Item.Weapon.M4" (SDK 516586) and
+    // "Id.Item.Fists" (firing range, 2026-11-19 — the current build's item
+    // namespace is Id.Item.*). Accept the weapon-specific prefixes first, then
+    // any Id.Item.* entry as a generic label (fists, gadgets — still
+    // informative); anything else returns empty and the class fallback runs.
+    for(std::string_view prefix:{"Item.Weapon.","Id.Item.Weapon.","Id.Weapon."}) {
+        if(tag.starts_with(prefix)&&tag.size()>prefix.size()&&tag.size()<=128)
+            return std::string(tag.substr(prefix.size()));
+    }
+    constexpr std::string_view generic="Id.Item.";
+    if(tag.starts_with(generic)&&tag.size()>generic.size()&&tag.size()<=128)
+        return std::string(tag.substr(generic.size()));
+    return {};
 }
 // Class-name fallback for when the ItemId gameplay tag is unreadable or not a
 // weapon tag: strip engine class decorations ("WDPWeaponM4_C" -> "M4",
