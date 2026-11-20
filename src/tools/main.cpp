@@ -15,6 +15,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <set>
+#include <map>
 #include <functional>
 #include <cstring>
 #include "core/Console.h"
@@ -2591,6 +2592,480 @@ static int ProbeWeaponMode(int argc,char** argv){
     for(const auto& p:frame.players)dump(p," ");
     return 0;
 }
+// --find-keystate: locate the win32k gafAsyncKeyState array on the target so
+// the ESP toggle can bind to a real target-PC keypress (Garrett 2026-11-19:
+// the crouch gesture costs a gameplay posture). Windows tracks every key and
+// mouse button in a 64-byte kernel bit array (4 bits per virtual-key code);
+// with physical access we just read the array. Route: the System process
+// (pid 4) exposes kernel modules — find win32kbase.sys, resolve its exported
+// NtUserGetAsyncKeyState via the PE export table, and scan the function for
+// RIP-relative references into the module image. The array is one of them.
+// Validation is manual: hold a key on the target PC and watch which candidate
+// flips bits (bit index = the VK code, e.g. VK_F6=0x75 -> bits 0x1D4..0x1D7).
+static int FindKeystateMode(int argc,char** argv){
+    SetConsoleCtrlHandler(ConsoleControl,TRUE);
+    Dma::vmm=OpenDma();
+    if(!Dma::vmm)return 1;
+    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    std::uint64_t modBase=0;DWORD modSize=0;std::string modName;
+    const std::string only=argc>2?argv[2]:""; // e.g. --find-keystate win32kfull.sys
+    for(const char* name:{"win32kbase.sys","win32kfull.sys","win32k.sys"}){
+        if(!only.empty()&&only!=name)continue;
+        PVMMDLL_MAP_MODULEENTRY entry=nullptr;
+        if(VMMDLL_Map_GetModuleFromNameU(Dma::vmm,4,const_cast<char*>(name),&entry,0)&&entry){
+            modBase=entry->vaBase;modSize=entry->cbImageSize;modName=name;
+            VMMDLL_MemFree(entry);break;
+        }
+        if(entry)VMMDLL_MemFree(entry);
+    }
+    if(!modBase){Log("ERROR: win32kbase.sys / win32kfull.sys not found under the System process.");return 1;}
+    Log("%s: base 0x%llX, size 0x%X",modName.c_str(),
+        static_cast<unsigned long long>(modBase),modSize);
+    // win32kbase lives in SESSION space — invisible to the System process.
+    // Borrow an interactive-session process's address space (game first).
+    DWORD readPid=0;
+    for(const char* proc:{Wardogs::ProcessName,"explorer.exe","csrss.exe","winlogon.exe"}){
+        DWORD pid{};
+        VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1); // -norefresh: wake the process cache
+        if(!VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(proc),&pid)||!pid)continue;
+        std::array<std::uint8_t,2> mz{};DWORD got=0;
+        if(VMMDLL_MemReadEx(Dma::vmm,pid,modBase,mz.data(),2,&got,0)&&got==2&&mz[0]=='M'&&mz[1]=='Z'){readPid=pid;break;}
+    }
+    if(!readPid){Log("ERROR: no interactive-session process could read the module header (session space). Is the game up?");return 1;}
+    auto kread=[&](std::uint64_t va,void* dst,DWORD n){
+        DWORD got=0;return VMMDLL_MemReadEx(Dma::vmm,readPid,va,static_cast<PBYTE>(dst),n,&got,0)&&got==n;};
+    // PE headers -> export directory. Read generously: the section table is
+    // needed later to filter array candidates down to writable data sections.
+    std::array<std::uint8_t,0x1000> hdr{};
+    if(!kread(modBase,hdr.data(),DWORD(hdr.size()))){Log("ERROR: module header unreadable.");return 1;}
+    std::uint32_t peOff=0;std::memcpy(&peOff,hdr.data()+0x3C,4);
+    if(peOff>0xE00){Log("ERROR: bad e_lfanew 0x%X.",peOff);return 1;}
+    // Section table: writable sections are the only legal homes for a global
+    // input-state array — this filter is what makes the byte-granular scan
+    // below usable (code/string/jump-table decoys dominate otherwise).
+    struct SecRange {std::uint64_t begin,end;std::string name;};
+    std::vector<SecRange> writable;
+    {std::uint16_t nsec=0,sizeOpt=0;std::memcpy(&nsec,hdr.data()+peOff+6,2);std::memcpy(&sizeOpt,hdr.data()+peOff+0x14,2);
+     const std::size_t secTab=peOff+0x18+sizeOpt;
+     for(std::uint16_t s=0;s<nsec&&secTab+std::size_t(s)*40+40<=hdr.size();++s){
+         const auto* sh=hdr.data()+secTab+std::size_t(s)*40;
+         std::uint32_t vsz=0,va=0,chars=0;std::memcpy(&vsz,sh+8,4);std::memcpy(&va,sh+12,4);std::memcpy(&chars,sh+36,4);
+         if(!(chars&0x80000000))continue; // IMAGE_SCN_MEM_WRITE
+         char nm[9]{};std::memcpy(nm,sh,8);
+         writable.push_back({modBase+va,modBase+va+std::max(vsz,1u),nm});
+     }
+     std::string list;for(const auto& w:writable){char t[64];std::snprintf(t,sizeof t,"%s[0x%llX..0x%llX] ",w.name.c_str(),static_cast<unsigned long long>(w.begin),static_cast<unsigned long long>(w.end));list+=t;}
+     Log("writable sections: %s",list.c_str());
+     if(writable.empty()){Log("ERROR: no writable sections parsed.");return 1;}}
+    // --- Empirical phase: diff writable kernel data across a held key ---
+    // The .data diff on win32kbase (2026-11-19) caught input bookkeeping
+    // (counters, last-input timestamps) but NO bitmap — so on this build the
+    // async-key array is indirected: a .data global points at a session-pool
+    // structure. Sweep .data for such pointers and include 1KB windows at
+    // their targets in the same diff. Hit signature for the bitmap byte:
+    // stable across both idle samples, changed in BOTH held samples to the
+    // same value (counters keep moving between held samples; the bitmap
+    // stays put while the key is held).
+    struct Region {std::uint64_t va;std::size_t off,len;std::string name;};
+    std::vector<Region> regions;std::size_t total=0;
+    for(const auto& w:writable){
+        const std::size_t len=std::min<std::size_t>(w.end-w.begin,0x400000);
+        regions.push_back({w.begin,total,len,w.name});total+=len;
+    }
+    // Pointer sweep over .data (needs one up-front read; targets re-checked per snapshot).
+    for(const auto& w:writable){
+        if(w.name!=".data")continue;
+        const std::size_t dlen=std::min<std::size_t>(w.end-w.begin,0x400000);
+        std::vector<std::uint8_t> dbuf(dlen);
+        DWORD got=0;
+        if(!VMMDLL_MemReadEx(Dma::vmm,readPid,w.begin,dbuf.data(),DWORD(dlen),&got,0)||got<dlen*9/10)continue;
+        std::map<std::uint64_t,std::uint64_t> slots; // window VA -> first slot RVA that points into it
+        for(std::size_t i=0;i+8<=dlen;i+=8){
+            std::uint64_t q=0;std::memcpy(&q,dbuf.data()+i,8);
+            if(!q)continue;
+            if(q>=w.begin&&q<w.begin+dlen)continue;          // intra-.data
+            if(q>=modBase&&q<modBase+modSize)continue;       // elsewhere in module image
+            // Session pool observed within a few GB of the module on this box;
+            // accept a generous +/-16 GB kernel window around the module.
+            if(q<modBase-0x400000000ull||q>modBase+modSize+0x400000000ull)continue;
+            const std::uint64_t win=q&~std::uint64_t(0x3FF);
+            if(!slots.count(win))slots[win]=(w.begin-modBase)+i;
+            if(slots.size()>=512)break;
+        }
+        for(const auto& [win,slotRva]:slots){
+            char nm[64];std::snprintf(nm,sizeof nm,"ptr[.data+0x%llX]",static_cast<unsigned long long>(slotRva));
+            regions.push_back({win,total,0x400,nm});total+=0x400;
+        }
+        Log("pointer sweep: %zu session windows from .data",slots.size());
+    }
+    Log("Sampling %zu writable bytes in %zu region(s).",total,regions.size());
+    std::vector<std::uint8_t> a(total),b(total),c(total),d(total);
+    std::vector<char> regionOk(regions.size(),1);
+    auto snap=[&](std::vector<std::uint8_t>& buf){
+        for(std::size_t ri=0;ri<regions.size();++ri){
+            const auto& r=regions[ri];
+            DWORD got=0; // NOCACHE: stale cached pages would hide key changes
+            VMMDLL_MemReadEx(Dma::vmm,readPid,r.va,buf.data()+r.off,DWORD(r.len),&got,VMMDLL_FLAG_NOCACHE);
+            if(got<r.len/2)regionOk[ri]=0; // freed/unmapped window: exclude from diffs
+        }};
+    Log("IDLE sample 1 of 4 — keep the target keyboard untouched...");
+    snap(a);
+    Log("idle sample 1 done; 6 s idle...");
+    Sleep(6000);
+    snap(b);
+    Log("idle sample 2 done. >>> PRESS AND HOLD F6 ON THE TARGET PC NOW <<< first held sample in 6 s; KEEP HOLDING until told to release.");
+    Sleep(6000);
+    snap(c);
+    Log("held sample 1 done — KEEP HOLDING, second held sample in 4 s...");
+    Sleep(4000);
+    snap(d);
+    Log("held sample 2 done — release the key. Analyzing...");
+    std::size_t churn=0;std::vector<std::size_t> prime,secondary;
+    std::vector<char> skip(total,0); // windows that went unreadable mid-run pollute diffs
+    for(std::size_t ri=0;ri<regions.size();++ri)
+        if(!regionOk[ri])std::fill_n(skip.begin()+regions[ri].off,regions[ri].len,char(1));
+    for(std::size_t i=0;i<total;++i){
+        if(skip[i])continue;
+        if(a[i]!=b[i]){++churn;continue;}                          // idle churn
+        const bool ch=c[i]!=a[i]||d[i]!=a[i];
+        if(!ch)continue;
+        if(c[i]==d[i]&&c[i]!=a[i])prime.push_back(i);              // set-and-held: bitmap signature
+        else secondary.push_back(i);                               // still moving: counters etc.
+    }
+    Log("idle-churn bytes: %zu | BITMAP-signature bytes: %zu | other key-induced: %zu",churn,prime.size(),secondary.size());
+    auto reportGroups=[&](const std::vector<std::size_t>& hits,const char* label){
+        std::size_t g=0;
+        while(g<hits.size()){
+            std::size_t e=g;
+            while(e+1<hits.size()&&hits[e+1]-hits[e]<=32)++e;
+            const std::size_t gstart=hits[g],gend=hits[e];
+            std::uint64_t va0=0,va1=0;std::string sec;
+            for(const auto& r:regions){
+                if(gstart>=r.off&&gstart<r.off+r.len){va0=r.va+(gstart-r.off);sec=r.name;}
+                if(gend>=r.off&&gend<r.off+r.len)va1=r.va+(gend-r.off);
+            }
+            Log("%s region: %s 0x%llX..0x%llX (%zu byte(s))",label,sec.c_str(),
+                static_cast<unsigned long long>(va0),static_cast<unsigned long long>(va1),gend-gstart+1);
+            const std::size_t lo=gstart>16?gstart-16:0,hi=std::min(gend+17,total);
+            auto hexline=[&](const std::vector<std::uint8_t>& buf){
+                std::string h;for(std::size_t i=lo;i<hi;++i){char t[4];std::snprintf(t,sizeof t,"%02X ",buf[i]);h+=t;}return h;};
+            Log("  idle : %s",hexline(a).c_str());
+            Log("  held1: %s",hexline(c).c_str());
+            Log("  held2: %s",hexline(d).c_str());
+            for(std::size_t i=gstart;i<=gend;++i)
+                Log("  byte +%zu changed: %02X -> %02X -> %02X",i-gstart,a[i],c[i],d[i]);
+            g=e+1;
+        }};
+    if(prime.empty()&&secondary.empty()){
+        Log("No key-induced bytes found in %s. Retry with '--find-keystate win32kfull.sys' or hold the key longer.",modName.c_str());
+        return 1;
+    }
+    reportGroups(prime,"BITMAP-CANDIDATE");
+    reportGroups(secondary,"bookkeeping");
+    Log("Next: a BITMAP-CANDIDATE inside a ptr[...] window gives the overlay resolution path: win32kbase + slot RVA -> dereference -> byte offset.");
+    return 0;
+}
+// --watch-keyaddr 0xADDR [--seconds=N]: focused live probe for a suspected
+// key-state byte. Dumps a 256-byte window once, then prints every byte change
+// at ~3 Hz. Used to confirm a --find-keystate hit region: the array byte must
+// track target-PC press/release exactly (00 while up, 04-ish while down).
+static int WatchKeyaddrMode(int argc,char** argv){
+    if(argc<3){Log("usage: --watch-keyaddr 0xADDR|rva:OFFSET [--seconds=N]");return 1;}
+    const char* addrArg=argv[2];
+    const bool isRva=std::string_view(addrArg).starts_with("rva:");
+    const std::uint64_t addrOrRva=std::strtoull(isRva?addrArg+4:addrArg,nullptr,16);
+    double seconds=30;
+    for(int i=3;i<argc;++i)if(std::string_view(argv[i]).starts_with("--seconds="))seconds=std::atof(argv[i]+10);
+    SetConsoleCtrlHandler(ConsoleControl,TRUE);
+    Dma::vmm=OpenDma();
+    if(!Dma::vmm)return 1;
+    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    std::uint64_t modBase=0;
+    for(const char* name:{"win32kbase.sys","win32kfull.sys","win32k.sys"}){
+        PVMMDLL_MAP_MODULEENTRY entry=nullptr;
+        if(VMMDLL_Map_GetModuleFromNameU(Dma::vmm,4,const_cast<char*>(name),&entry,0)&&entry){
+            modBase=entry->vaBase;VMMDLL_MemFree(entry);break;}
+        if(entry)VMMDLL_MemFree(entry);
+    }
+    if(!modBase){Log("ERROR: win32k module not found.");return 1;}
+    const std::uint64_t addr=isRva?modBase+addrOrRva:addrOrRva;
+    Log("watch target: 0x%llX (module 0x%llX)",static_cast<unsigned long long>(addr),static_cast<unsigned long long>(modBase));
+    // win32kbase .data is session-private at the same VA — read the window
+    // through EVERY working session process and report per-pid values, so a
+    // mapping that only updates in the console session shows up immediately.
+    struct View {DWORD pid;std::string name;std::vector<std::uint8_t> prev;};
+    std::vector<View> views;
+    for(const char* proc:{Wardogs::ProcessName,"explorer.exe","csrss.exe","winlogon.exe"}){
+        DWORD pid{};
+        VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1);
+        if(!VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(proc),&pid)||!pid)continue;
+        std::array<std::uint8_t,2> mz{};DWORD got=0;
+        if(!VMMDLL_MemReadEx(Dma::vmm,pid,modBase,mz.data(),2,&got,0)||got!=2||mz[0]!='M'||mz[1]!='Z')continue;
+        views.push_back({pid,proc,{}});
+    }
+    if(views.empty()){Log("ERROR: no interactive-session process readable. Is the game up?");return 1;}
+    const std::uint64_t window=(addr&~std::uint64_t(0x7FF)); // 4KB page-pair window
+    constexpr int WinSize=0x1000;
+    std::vector<std::uint8_t> cur(WinSize);
+    auto read=[&](DWORD pid,std::vector<std::uint8_t>& buf){
+        DWORD got=0;return VMMDLL_MemReadEx(Dma::vmm,pid,window,buf.data(),DWORD(buf.size()),&got,VMMDLL_FLAG_NOCACHE)&&got==DWORD(buf.size());};
+    for(auto& v:views){
+        v.prev.assign(WinSize,0);
+        if(!read(v.pid,v.prev)){Log("pid %lu (%s): window unreadable — dropped",v.pid,v.name.c_str());v.prev.clear();}
+    }
+    views.erase(std::remove_if(views.begin(),views.end(),[](const View& v){return v.prev.empty();}),views.end());
+    if(views.empty()){Log("ERROR: window 0x%llX unreadable via any pid.",static_cast<unsigned long long>(window));return 1;}
+    {std::string v;for(const auto& vw:views){char t[64];std::snprintf(t,sizeof t,"%s(%lu) ",vw.name.c_str(),vw.pid);v+=t;}
+     Log("watching via: %s",v.c_str());}
+    // Cross-view diff at start: if session copies differ, the arrays are
+    // session-private and only one view is live.
+    for(std::size_t k=1;k<views.size();++k){
+        int diffs=0;std::size_t first=0;
+        for(int i=0;i<WinSize;++i)if(views[k].prev[i]!=views[0].prev[i]){if(!diffs)first=i;++diffs;}
+        if(diffs)Log("NOTE: %s view differs from %s in %d byte(s), first at +0x%03zX",views[k].name.c_str(),views[0].name.c_str(),diffs,first);
+    }
+    Log("Watching around +0x%03zX for %.0f s — tap/hold F6 on the TARGET PC...",addr-window,seconds);
+    const double deadline=Seconds()+seconds;double lastBeat=0;
+    while(running&&Seconds()<deadline){
+        Sleep(300);
+        for(auto& v:views){
+            if(!read(v.pid,cur))continue;
+            for(int i=0;i<WinSize;++i)if(cur[i]!=v.prev[i])
+                Log("t=%.1f [%s] +0x%03X: %02X -> %02X",Seconds(),v.name.c_str(),i,v.prev[i],cur[i]);
+            v.prev=cur;
+        }
+        // 1 Hz heartbeat: per-view value of the target byte.
+        if(Seconds()-lastBeat>=1){lastBeat=Seconds();
+            const std::size_t t=std::size_t(addr-window);std::string line;
+            for(const auto& v:views){char b[48];std::snprintf(b,sizeof b,"%s=%02X ",v.name.c_str(),v.prev[t]);line+=b;}
+            Log("  heartbeat: +0x%03zX | %s",t,line.c_str());}
+    }
+    return 0;
+}
+// --read-kernel 0xADDR --len=N [--out=file.bin]: dump kernel/session memory
+// (read through the interactive-session game process) for offline analysis,
+// e.g. disassembling win32k export bodies.
+static int ReadKernelMode(int argc,char** argv){
+    if(argc<3){Log("usage: --read-kernel 0xADDR --len=N [--out=file.bin]");return 1;}
+    const std::uint64_t addr=std::strtoull(argv[2],nullptr,16);
+    std::size_t len=0x400;std::string out;
+    for(int i=3;i<argc;++i){
+        if(std::string_view(argv[i]).starts_with("--len="))len=std::strtoull(argv[i]+6,nullptr,0);
+        else if(std::string_view(argv[i]).starts_with("--out="))out=argv[i]+6;
+    }
+    SetConsoleCtrlHandler(ConsoleControl,TRUE);
+    Dma::vmm=OpenDma();
+    if(!Dma::vmm)return 1;
+    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    std::uint64_t modBase=0;
+    for(const char* name:{"win32kbase.sys","win32kfull.sys","win32k.sys"}){
+        PVMMDLL_MAP_MODULEENTRY entry=nullptr;
+        if(VMMDLL_Map_GetModuleFromNameU(Dma::vmm,4,const_cast<char*>(name),&entry,0)&&entry){
+            modBase=entry->vaBase;VMMDLL_MemFree(entry);break;}
+        if(entry)VMMDLL_MemFree(entry);
+    }
+    if(!modBase){Log("ERROR: win32k module not found.");return 1;}
+    DWORD readPid=0;
+    for(const char* proc:{Wardogs::ProcessName,"explorer.exe","csrss.exe","winlogon.exe"}){
+        DWORD pid{};
+        VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1);
+        if(!VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(proc),&pid)||!pid)continue;
+        std::array<std::uint8_t,2> mz{};DWORD got=0;
+        if(VMMDLL_MemReadEx(Dma::vmm,pid,modBase,mz.data(),2,&got,0)&&got==2&&mz[0]=='M'&&mz[1]=='Z'){readPid=pid;break;}
+    }
+    if(!readPid){Log("ERROR: no interactive-session process readable. Is the game up?");return 1;}
+    std::vector<std::uint8_t> buf(len);
+    DWORD got=0;
+    if(!VMMDLL_MemReadEx(Dma::vmm,readPid,addr,buf.data(),DWORD(len),&got,VMMDLL_FLAG_NOCACHE)||!got){
+        Log("ERROR: read at 0x%llX failed.",static_cast<unsigned long long>(addr));return 1;}
+    buf.resize(got);
+    if(!out.empty()){
+        std::ofstream f(out,std::ios::binary);
+        f.write(reinterpret_cast<const char*>(buf.data()),std::streamsize(buf.size()));
+        Log("wrote %zu bytes from 0x%llX to %s",buf.size(),static_cast<unsigned long long>(addr),out.c_str());
+    }
+    std::string h;for(std::size_t i=0;i<buf.size();++i){char t[4];std::snprintf(t,sizeof t,"%02X ",buf[i]);h+=t;if(i%64==63){Log("%s",h.c_str());h.clear();}}
+    if(!h.empty())Log("%s",h.c_str());
+    return 0;
+}
+// --read-export <module.sys> <ExportName> [--out=file.bin]: resolve a kernel
+// module export via its PE export table and dump 0x400 bytes of the body.
+// Motivation: the SSDT may point at win32kfull's NtUserGetAsyncKeyState while
+// win32kbase's same-named export is vestigial — compare bodies.
+static int ReadExportMode(int argc,char** argv){
+    if(argc<4){Log("usage: --read-export <module.sys> <ExportName> [--out=file.bin]");return 1;}
+    const std::string modWant=argv[2],expWant=argv[3];
+    std::string out;
+    for(int i=4;i<argc;++i)if(std::string_view(argv[i]).starts_with("--out="))out=argv[i]+6;
+    SetConsoleCtrlHandler(ConsoleControl,TRUE);
+    Dma::vmm=OpenDma();
+    if(!Dma::vmm)return 1;
+    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    std::uint64_t modBase=0;DWORD modSize=0;
+    PVMMDLL_MAP_MODULEENTRY entry=nullptr;
+    if(VMMDLL_Map_GetModuleFromNameU(Dma::vmm,4,const_cast<char*>(modWant.c_str()),&entry,0)&&entry){
+        modBase=entry->vaBase;modSize=entry->cbImageSize;VMMDLL_MemFree(entry);}
+    if(!modBase){Log("ERROR: module %s not found under pid 4.",modWant.c_str());return 1;}
+    Log("%s: base 0x%llX, size 0x%X",modWant.c_str(),static_cast<unsigned long long>(modBase),modSize);
+    DWORD readPid=0;
+    for(const char* proc:{Wardogs::ProcessName,"explorer.exe","csrss.exe","winlogon.exe"}){
+        DWORD pid{};
+        VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1);
+        if(!VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(proc),&pid)||!pid)continue;
+        std::array<std::uint8_t,2> mz{};DWORD got=0;
+        if(VMMDLL_MemReadEx(Dma::vmm,pid,modBase,mz.data(),2,&got,0)&&got==2&&mz[0]=='M'&&mz[1]=='Z'){readPid=pid;break;}
+    }
+    if(!readPid){Log("ERROR: no interactive-session process readable. Is the game up?");return 1;}
+    auto kread=[&](std::uint64_t va,void* dst,DWORD n){
+        DWORD got=0;return VMMDLL_MemReadEx(Dma::vmm,readPid,va,static_cast<PBYTE>(dst),n,&got,0)&&got==n;};
+    std::array<std::uint8_t,0x1000> hdr{};
+    if(!kread(modBase,hdr.data(),DWORD(hdr.size()))){Log("ERROR: module header unreadable.");return 1;}
+    std::uint32_t peOff=0;std::memcpy(&peOff,hdr.data()+0x3C,4);
+    if(peOff>0xE00){Log("ERROR: bad e_lfanew 0x%X.",peOff);return 1;}
+    std::uint32_t exportRva=0;
+    std::memcpy(&exportRva,hdr.data()+peOff+0x88,4);
+    if(!exportRva){Log("ERROR: no export directory.");return 1;}
+    struct ExportDir {std::uint32_t flags,tstamp;std::uint16_t maj,min;std::uint32_t name,base,funcs,names,funcRva,nameRva,ordRva;};
+    static_assert(sizeof(ExportDir)==40);
+    ExportDir dir{};
+    if(!kread(modBase+exportRva,&dir,sizeof dir)){Log("ERROR: export directory unreadable.");return 1;}
+    std::vector<std::uint32_t> nameRvas(dir.names);std::vector<std::uint16_t> ords(dir.names);
+    if(dir.names>65536||!kread(modBase+dir.nameRva,nameRvas.data(),dir.names*4)||
+       !kread(modBase+dir.ordRva,ords.data(),dir.names*2)){Log("ERROR: export lists unreadable (%u names).",dir.names);return 1;}
+    std::uint64_t funcVa=0;
+    for(std::uint32_t i=0;i<dir.names;++i){
+        char fname[96]{};
+        if(!kread(modBase+nameRvas[i],fname,sizeof(fname)-1))continue;
+        if(expWant==fname){
+            std::uint32_t frva=0;
+            if(kread(modBase+dir.funcRva+std::uint64_t(ords[i])*4,&frva,4)&&frva)funcVa=modBase+frva;
+            break;
+        }
+    }
+    if(!funcVa){Log("ERROR: export %s not found in %s.",expWant.c_str(),modWant.c_str());return 1;}
+    Log("%s!%s at 0x%llX (rva 0x%llX)",modWant.c_str(),expWant.c_str(),
+        static_cast<unsigned long long>(funcVa),static_cast<unsigned long long>(funcVa-modBase));
+    std::vector<std::uint8_t> buf(0x400);
+    if(!kread(funcVa,buf.data(),DWORD(buf.size()))){Log("ERROR: body unreadable.");return 1;}
+    if(!out.empty()){
+        std::ofstream f(out,std::ios::binary);
+        f.write(reinterpret_cast<const char*>(buf.data()),std::streamsize(buf.size()));
+        Log("wrote %zu bytes to %s",buf.size(),out.c_str());
+    }
+    std::string h;for(std::size_t i=0;i<buf.size();++i){char t[4];std::snprintf(t,sizeof t,"%02X ",buf[i]);h+=t;if(i%64==63){Log("%s",h.c_str());h.clear();}}
+    if(!h.empty())Log("%s",h.c_str());
+    return 0;
+}
+// --scan-module <module.sys> <HEXPATTERN>: sweep a kernel module image for a
+// byte pattern (e.g. an array's disp32) and print each hit with context.
+// General-purpose offline-RE aid: find every code reference to a global.
+static int ScanModuleMode(int argc,char** argv){
+    if(argc<4){Log("usage: --scan-module <module.sys> <hexpattern>");return 1;}
+    const std::string modWant=argv[2];
+    std::vector<std::uint8_t> pat;
+    for(const char* p=argv[3];p[0]&&p[1];p+=2)pat.push_back(std::uint8_t(std::strtoul(std::string(p,2).c_str(),nullptr,16)));
+    if(pat.empty()){Log("ERROR: empty pattern.");return 1;}
+    SetConsoleCtrlHandler(ConsoleControl,TRUE);
+    Dma::vmm=OpenDma();
+    if(!Dma::vmm)return 1;
+    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    std::uint64_t modBase=0;DWORD modSize=0;
+    PVMMDLL_MAP_MODULEENTRY entry=nullptr;
+    if(VMMDLL_Map_GetModuleFromNameU(Dma::vmm,4,const_cast<char*>(modWant.c_str()),&entry,0)&&entry){
+        modBase=entry->vaBase;modSize=entry->cbImageSize;VMMDLL_MemFree(entry);}
+    if(!modBase){Log("ERROR: module %s not found under pid 4.",modWant.c_str());return 1;}
+    Log("%s: base 0x%llX, size 0x%X — scanning for %zu-byte pattern...",
+        modWant.c_str(),static_cast<unsigned long long>(modBase),modSize,pat.size());
+    DWORD readPid=0;
+    for(const char* proc:{Wardogs::ProcessName,"explorer.exe","csrss.exe","winlogon.exe"}){
+        DWORD pid{};
+        VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1);
+        if(!VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(proc),&pid)||!pid)continue;
+        std::array<std::uint8_t,2> mz{};DWORD got=0;
+        if(VMMDLL_MemReadEx(Dma::vmm,pid,modBase,mz.data(),2,&got,0)&&got==2&&mz[0]=='M'&&mz[1]=='Z'){readPid=pid;break;}
+    }
+    if(!readPid){Log("ERROR: no interactive-session process readable. Is the game up?");return 1;}
+    constexpr std::size_t Chunk=0x10000;
+    std::vector<std::uint8_t> buf(Chunk+0x100);
+    int hits=0;
+    for(std::uint64_t off=0;off<modSize&&hits<64;off+=Chunk){
+        const DWORD want=DWORD(std::min<std::uint64_t>(Chunk+0x100,modSize-off));
+        DWORD got=0;
+        VMMDLL_MemReadEx(Dma::vmm,readPid,modBase+off,buf.data(),want,&got,0);
+        if(got<pat.size())continue;
+        for(std::size_t i=0;i+pat.size()<=got;++i){
+            if(std::memcmp(buf.data()+i,pat.data(),pat.size()))continue;
+            const std::uint64_t va=modBase+off+i;
+            std::string ctx;
+            const std::size_t lo=i>16?i-16:0,hi=std::min(i+pat.size()+16,std::size_t(got));
+            for(std::size_t j=lo;j<hi;++j){char t[4];std::snprintf(t,sizeof t,"%02X ",buf[j]);ctx+=t;}
+            Log("hit 0x%llX: %s",static_cast<unsigned long long>(va),ctx.c_str());
+            if(++hits>=64)break;
+        }
+    }
+    Log("scan complete: %d hit(s)%s",hits,hits>=64?" (capped)":"");
+    return 0;
+}
+// --scan-ripref <module.sys> 0xTARGET [--range=N]: find every RIP-relative
+// instruction in the module whose target lands in [TARGET, TARGET+range).
+// Catches `lea reg,[array]`-style references that plain byte-pattern scans
+// miss (used to find the RIT's real write path for the key arrays).
+static int ScanRiprefMode(int argc,char** argv){
+    if(argc<4){Log("usage: --scan-ripref <module.sys> 0xTARGET [--range=N]");return 1;}
+    const std::string modWant=argv[2];
+    const std::uint64_t target=std::strtoull(argv[3],nullptr,16);
+    std::uint64_t range=0x80;
+    for(int i=4;i<argc;++i)if(std::string_view(argv[i]).starts_with("--range="))range=std::strtoull(argv[i]+8,nullptr,0);
+    SetConsoleCtrlHandler(ConsoleControl,TRUE);
+    Dma::vmm=OpenDma();
+    if(!Dma::vmm)return 1;
+    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    std::uint64_t modBase=0;DWORD modSize=0;
+    PVMMDLL_MAP_MODULEENTRY entry=nullptr;
+    if(VMMDLL_Map_GetModuleFromNameU(Dma::vmm,4,const_cast<char*>(modWant.c_str()),&entry,0)&&entry){
+        modBase=entry->vaBase;modSize=entry->cbImageSize;VMMDLL_MemFree(entry);}
+    if(!modBase){Log("ERROR: module %s not found under pid 4.",modWant.c_str());return 1;}
+    Log("%s: base 0x%llX, size 0x%X — scanning for RIP refs to [0x%llX..0x%llX)...",
+        modWant.c_str(),static_cast<unsigned long long>(modBase),modSize,
+        static_cast<unsigned long long>(target),static_cast<unsigned long long>(target+range));
+    DWORD readPid=0;
+    for(const char* proc:{Wardogs::ProcessName,"explorer.exe","csrss.exe","winlogon.exe"}){
+        DWORD pid{};
+        VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1);
+        if(!VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(proc),&pid)||!pid)continue;
+        std::array<std::uint8_t,2> mz{};DWORD got=0;
+        if(VMMDLL_MemReadEx(Dma::vmm,pid,modBase,mz.data(),2,&got,0)&&got==2&&mz[0]=='M'&&mz[1]=='Z'){readPid=pid;break;}
+    }
+    if(!readPid){Log("ERROR: no interactive-session process readable. Is the game up?");return 1;}
+    constexpr std::size_t Chunk=0x10000;
+    std::vector<std::uint8_t> buf(Chunk+0x100);
+    int hits=0;
+    for(std::uint64_t off=0;off<modSize&&hits<64;off+=Chunk){
+        const DWORD want=DWORD(std::min<std::uint64_t>(Chunk+0x100,modSize-off));
+        DWORD got=0;
+        VMMDLL_MemReadEx(Dma::vmm,readPid,modBase+off,buf.data(),want,&got,0);
+        for(std::size_t i=0;i+8<=got;++i){
+            // Try instruction forms: [REX] op modrm disp32 (7) / op modrm disp32 (6) / [REX] 0F op modrm disp32 (8/7)
+            for(int len=6;len<=8;++len){
+                if(i+len>got)continue;
+                const std::uint8_t modrm=buf[i+len-5];
+                if((modrm&0xC7)!=0x05)continue;
+                std::int32_t disp=0;std::memcpy(&disp,buf.data()+i+len-4,4);
+                const std::uint64_t t=modBase+off+i+len+static_cast<std::int64_t>(disp);
+                if(t<target||t>=target+range)continue;
+                std::string ctx;
+                const std::size_t lo=i>8?i-8:0,hi=std::min(i+std::size_t(len)+8,std::size_t(got));
+                for(std::size_t j=lo;j<hi;++j){char b[4];std::snprintf(b,sizeof b,"%02X ",buf[j]);ctx+=b;}
+                Log("hit 0x%llX (len %d, -> 0x%llX): %s",static_cast<unsigned long long>(modBase+off+i),len,
+                    static_cast<unsigned long long>(t),ctx.c_str());
+                if(++hits>=64)break;
+            }
+            if(hits>=64)break;
+        }
+    }
+    Log("scan complete: %d hit(s)%s",hits,hits>=64?" (capped)":"");
+    return 0;
+}
 // Shared attach boilerplate for console DMA modes: open the device, wait for
 // the game process, return the module base (0 on failure/timeout).
 static std::uint64_t AttachGame(){
@@ -3464,6 +3939,12 @@ static int Usage(){
         "--watch-visible     diff visibility fields [--seconds=N --focus=name]",
         "--watch-sound       hunt sound/movement correlates [--seconds=N --focus=name]",
         "--probe-weapon      one-shot weapon-resolution dump (tag + class fallback)",
+        "--find-keystate    locate the win32k async-key array (target-PC keybinds)",
+        "--watch-keyaddr    live-watch a candidate key-state byte: 0xADDR [--seconds=N]",
+        "--read-kernel      dump kernel memory for offline analysis: 0xADDR --len=N [--out=f]",
+        "--read-export      dump a kernel export body: <module.sys> <Name> [--out=f]",
+        "--scan-module      find byte pattern in a module: <module.sys> <hexpattern>",
+        "--scan-ripref      find RIP-relative refs to an address: <module.sys> 0xTARGET [--range=N]",
         "--find-squad        resolve squad membership [--squadmate=name]",
         "--find-actors       standalone level actor array discovery",
         "--watch-projectiles grenade/mortar motion discovery [--seconds=N]",
@@ -3515,6 +3996,12 @@ int main(int argc,char** argv){
     if(argc>1&&std::string_view(argv[1])=="--watch-visible") return WatchVisibleMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--watch-sound") return WatchSoundMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--probe-weapon") return ProbeWeaponMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--find-keystate") return FindKeystateMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--watch-keyaddr") return WatchKeyaddrMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--read-kernel") return ReadKernelMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--read-export") return ReadExportMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--scan-module") return ScanModuleMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--scan-ripref") return ScanRiprefMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--find-squad") return FindSquadMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--find-actors") return FindActorsMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--watch-projectiles") return WatchProjectilesMode(argc,argv);
