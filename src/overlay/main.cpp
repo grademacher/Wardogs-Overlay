@@ -303,7 +303,7 @@ static void GrenadeWorker(std::uint64_t base,std::stop_token stop){
     namespace O=Wardogs::Offsets;
     std::uint64_t level=0;std::size_t arrayOffset=0;int listMisses=0,rejTwin=0,rejGap=0;double lastBeat=0;
     std::vector<std::uint64_t> actors;double lastList=0;std::size_t cursor=0;
-    struct Track {Wardogs::Vector pos{};float fuse{};double updated{};std::uint64_t posOff{};double lastTraj{};int zeroReads{};};
+    struct Track {Wardogs::Vector pos{};float fuse{};double updated{};std::uint64_t posOff{};double lastTraj{};int zeroReads{};std::string className;};
     std::unordered_map<std::uint64_t,Track> live;
     struct Cand {float f1{},f2{};double when{};bool twin{};};
     std::unordered_map<std::uint64_t,Cand> candidates;
@@ -379,7 +379,18 @@ static void GrenadeWorker(std::uint64_t base,std::stop_token stop){
                     const double d=(p-localPos).Length()/100.;
                     if(d<best){best=d;pos=p;posOff=off;}
                 }
-                if(posOff&&best<=120){Log("Grenades: LIVE 0x%llX fuse %.1f at %.0f m (pos +0x%02llX)",static_cast<unsigned long long>(a),f1,best,static_cast<unsigned long long>(posOff));live[a]={pos,f1,now,posOff,0,0};}
+                if(posOff&&best<=120){
+                    // Grenade/mortar discrimination (2026-11-19): decode the
+                    // projectile's class name once at confirmation (cached,
+                    // discovery-class cost) and log it — the label split lands
+                    // after we see real frag vs mortar class names live.
+                    std::string cname;
+                    if(const auto klass=reader.Ptr(a+O::UObjectClass)){
+                        std::uint32_t cid{};
+                        if(reader.Read(klass+0x18,cid)&&cid)cname=reader.Name(cid);
+                    }
+                    Log("Grenades: LIVE 0x%llX fuse %.1f at %.0f m (pos +0x%02llX, class '%s')",static_cast<unsigned long long>(a),f1,best,static_cast<unsigned long long>(posOff),cname.c_str());
+                    live[a]={pos,f1,now,posOff,0,0,cname};}
                 else{
                     Log("Grenades: confirmed but no near position (valid=%d)",got?1:0);
                     if(got)for(const auto off:posOffsets){
@@ -449,8 +460,8 @@ static void GrenadeWorker(std::uint64_t base,std::stop_token stop){
             if(fuse<t.fuse)t.updated=now;
             t.fuse=fuse;
             if(now-t.lastTraj>=0.5){t.lastTraj=now;
-                Log("  nade traj 0x%llX: %.0f,%.0f,%.0f fuse %.1f | %.0f m from you",static_cast<unsigned long long>(it->first),
-                    t.pos.x,t.pos.y,t.pos.z,t.fuse,(t.pos-localPos).Length()/100.);}
+                Log("  nade traj 0x%llX (%s): %.0f,%.0f,%.0f fuse %.1f | %.0f m from you",static_cast<unsigned long long>(it->first),
+                    t.className.c_str(),t.pos.x,t.pos.y,t.pos.z,t.fuse,(t.pos-localPos).Length()/100.);}
             ++it;
         }
         auto out=std::make_shared<std::vector<GrenadeBlip>>();
