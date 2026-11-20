@@ -802,15 +802,15 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
         if(opts.box){draw->AddRect({left,y},{right,end},outline,0,0,3);draw->AddRect({left,y},{right,end},color(BoxColor),0,0,1);}
         // Head circle (2026-11-19): skeleton slot 0 is the head (also the box
         // top); skeletons otherwise end at the neck. Radius = body height/12
-        // (slightly over anatomical ~1/15 for readability), same outline-then-
-        // fill style as the bone lines.
+        // (slightly over anatomical ~1/15 for readability). Unfilled ring,
+        // outline pass underneath like the bone lines (2026-11-20).
         if(opts.skeleton&&opts.skeletonHead&&p.boneValid[0]){
             double hx{},hy{};
             if(projection.Project(p.bones[0],hx,hy)){
                 const float r=std::clamp(rawHeight/12.f,2.5f,30.f);
                 const ImVec2 c{float(hx),float(hy)};
-                draw->AddCircleFilled(c,r,color(BoneColor));
-                draw->AddCircle(c,r,outline,0,1.5f*scale);
+                draw->AddCircle(c,r,outline,0,3.f*scale);
+                draw->AddCircle(c,r,color(BoneColor),0,1.5f*scale);
             }
         }
         if(opts.distance){char label[24];std::snprintf(label,sizeof(label),"%.0f m",meters);ClearLabel(draw,{top.x,below},label,color(DistanceColor),outline,labelSize,compact);}
