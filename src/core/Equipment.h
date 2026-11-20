@@ -29,6 +29,18 @@ inline std::string WeaponLabel(std::string_view tag) {
     if(!tag.starts_with(prefix)||tag.size()<=prefix.size()||tag.size()>128)return {};
     return std::string(tag.substr(prefix.size()));
 }
+// Class-name fallback for when the ItemId gameplay tag is unreadable or not a
+// weapon tag: strip engine class decorations ("WDPWeaponM4_C" -> "M4",
+// "WEPN_031_C" -> "WEPN_031") so ClassifyWeapon still applies. Returns empty
+// when nothing weapon-like remains.
+inline std::string WeaponClassLabel(std::string_view klass) {
+    if(klass.size()<3||klass.size()>128)return {};
+    if(klass.ends_with("_C"))klass.remove_suffix(2);
+    for(std::string_view prefix:{"WDPWeapon","WDWeapon","BHWeapon","WDP","Weapon"})
+        if(klass.starts_with(prefix)){klass.remove_prefix(prefix.size());break;}
+    if(klass.empty())return {};
+    return std::string(klass);
+}
 // Do not equate purchase history with the currently carried inventory.
 inline constexpr bool PlayerValueAvailable=false;
 }

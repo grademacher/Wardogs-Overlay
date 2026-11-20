@@ -416,7 +416,13 @@ inline std::vector<ResolvedSpec> ResolveSpecs(const std::vector<ClassDump>& clas
             }
             return hits;
         };
-        auto apply=[&](const std::vector<std::pair<const ClassDump*,const MemberInfo*>>& hits) {
+        auto apply=[&](std::vector<std::pair<const ClassDump*,const MemberInfo*>> hits) {
+            // Delegate properties (OnHeldItemUpdated etc.) can name-match data
+            // fields via the contains fallback but are never the readable value
+            // the overlay tracks — one produced the InventoryHeldItem 0x5B8
+            // false positive on 2026-11-15 (the real member's name is
+            // obfuscated). Drop them before matching.
+            std::erase_if(hits,[](const auto& h){return h.second->type.find("Delegate")!=std::string::npos;});
             if(hits.empty()) return false;
             std::set<std::uint32_t> offsets;
             for(auto [c,m]:hits) offsets.insert(m->offset);

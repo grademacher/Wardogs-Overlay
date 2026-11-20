@@ -1751,13 +1751,18 @@ static int DumpFactionsMode(int argc,char** argv){
     std::uint64_t localState=pawn?reader.Ptr(pawn+O::PawnPlayerState):0;
     if(!localState&&controller)localState=reader.Ptr(controller+O::ControllerPlayerState);
     Log("%d player state(s); local state 0x%llX",roster.count,static_cast<unsigned long long>(localState));
-    Log(" idx | comp     faction   data     | team tag      tagComp   tagAlt   | squadComp squadId");
+    Log(" idx | comp     comp5F0   faction   data2D0  | team tag      tagComp   tagAlt   | squadComp squadId");
     for(int i=0;i<roster.count;++i){
         const auto state=states[i];
         if(!Wardogs::Pointer(state))continue;
         const auto comp=reader.Ptr(state+O::PlayerStateFactionComponent);
+        // Reflection reconciliation (2026-11-19): --dump-offsets puts
+        // WDPlayerStateSession::FactionComponent at 0x5F0 and WDFaction::
+        // FactionData at 0x2D0; live work uses state+0x240 with the tag held
+        // directly on the faction object. Print both candidates side by side.
+        const auto compAlt=reader.Ptr(state+0x5F0);
         const auto faction=comp?reader.Ptr(comp+O::FactionComponentFaction):0;
-        const auto data=faction?reader.Ptr(faction+O::FactionData):0;
+        const auto data=faction?reader.Ptr(faction+0x2D0):0;
         std::uint8_t team=0xFF;
         if(data)reader.Read(data+O::GenericTeamId,team);
         std::uint32_t tagData{},tagComp{},tagAlt{};
@@ -1766,10 +1771,11 @@ static int DumpFactionsMode(int argc,char** argv){
         const auto squadComp=reader.Ptr(state+O::PlayerStateSquad);
         std::array<std::uint32_t,4> squad{};
         if(squadComp)reader.Read(squadComp+O::SquadId,squad);
-        Log("%s%3d | %08llX %08llX %08llX | %3u %08X %08X %08X | %08llX %08X.%08X.%08X.%08X",
+        Log("%s%3d | %08llX %08llX %08llX %08llX | %3u %08X %08X %08X | %08llX %08X.%08X.%08X.%08X",
             state==localState?"*":" ",i,
-            static_cast<unsigned long long>(comp)&0xFFFFFFFF,static_cast<unsigned long long>(faction)&0xFFFFFFFF,
-            static_cast<unsigned long long>(data)&0xFFFFFFFF,unsigned(team),tagData,tagComp,tagAlt,
+            static_cast<unsigned long long>(comp)&0xFFFFFFFF,static_cast<unsigned long long>(compAlt)&0xFFFFFFFF,
+            static_cast<unsigned long long>(faction)&0xFFFFFFFF,static_cast<unsigned long long>(data)&0xFFFFFFFF,
+            unsigned(team),tagData,tagComp,tagAlt,
             static_cast<unsigned long long>(squadComp)&0xFFFFFFFF,squad[0],squad[1],squad[2],squad[3]);
     }
     return 0;

@@ -114,10 +114,10 @@ static void Discover(std::uint64_t base,std::stop_token stop) {
         const auto end=Clock::now();const auto elapsed=std::chrono::duration<double,std::milli>(end-begin).count();
         const bool valid=frame.valid;
         if(valid&&opts.weapon&&Seconds()-lastWeaponReport>=15){
-            std::array<std::size_t,7> counts{};
-            for(const auto& p:frame.players)if(p.weaponStatus>=0&&p.weaponStatus<7)++counts[p.weaponStatus];
-            Log("Weapons: resolved %zu | inventory unavailable %zu | no held item %zu | tag read failed %zu | name unresolved %zu | non-weapon tag %zu",
-                counts[6],counts[1],counts[2],counts[3],counts[4],counts[5]);
+            std::array<std::size_t,9> counts{};
+            for(const auto& p:frame.players)if(p.weaponStatus>=0&&p.weaponStatus<9)++counts[p.weaponStatus];
+            Log("Weapons: resolved %zu (tag) + %zu/%zu (class fallback) | inventory unavailable %zu | no held item %zu | tag read failed %zu | name unresolved %zu | non-weapon tag %zu",
+                counts[6],counts[7],counts[8],counts[1],counts[2],counts[3],counts[4],counts[5]);
             lastWeaponReport=Seconds();
         }
         Status(frame.status);

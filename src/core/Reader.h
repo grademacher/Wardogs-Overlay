@@ -243,7 +243,8 @@ struct Player {
     int visible=-1;
     std::string weapon;WeaponKind weaponKind=WeaponKind::Other;
     // 0 disabled, 1 inventory unavailable, 2 no held item, 3 tag read failed,
-    // 4 name unresolved, 5 non-weapon tag, 6 resolved.
+    // 4 name unresolved, 5 non-weapon tag, 6 resolved, 7 resolved via class
+    // (tag unreadable), 8 resolved via class (tag not a weapon).
     int weaponStatus{};
     double playerValue=-1;
     bool downed=false,dead=false,hasBones=false;
@@ -565,9 +566,21 @@ public:
                 if(held){
                     std::uint32_t id{};player.weaponStatus=3;
                     if(Read(held+Offsets::HeldItemId,id)&&id){
-                        auto tag=Name(id);player.weaponStatus=tag.empty()?4:5;
-                        player.weapon=WeaponLabel(tag);player.weaponKind=ClassifyWeapon(player.weapon);
-                        if(!player.weapon.empty())player.weaponStatus=6;
+                        auto tag=Name(id);
+                        player.weapon=WeaponLabel(tag);
+                        if(!player.weapon.empty()){player.weaponKind=ClassifyWeapon(player.weapon);player.weaponStatus=6;}
+                        else {
+                            // Class-name fallback (2026-11-19): resolves the
+                            // held item's UClass name through the pool when the
+                            // ItemId tag decodes to nothing or a non-weapon
+                            // tag. Discovery cadence only; Name() caches.
+                            const auto klass=Ptr(held+Offsets::UObjectClass);
+                            std::uint32_t cid{};
+                            const auto cname=(klass&&Read(klass+0x18,cid)&&cid)?Name(cid):std::string{};
+                            player.weapon=WeaponClassLabel(cname);
+                            if(!player.weapon.empty()){player.weaponKind=ClassifyWeapon(player.weapon);player.weaponStatus=tag.empty()?7:8;}
+                            else player.weaponStatus=tag.empty()?4:5;
+                        }
                     }
                 }
             }
