@@ -913,7 +913,9 @@ static bool Menu(const std::string& message,float hz){
     colorPopupBounds={};
     if(ImGui::BeginTabBar("SettingsTabs")){
     if(ImGui::BeginTabItem("ESP")){
-    ImGui::Spacing();changed|=ImGui::Checkbox("Enable ESP",&edit.esp);ImGui::SeparatorText("Player visuals");
+    ImGui::Spacing();changed|=ImGui::Checkbox("Enable ESP",&edit.esp);
+    if(ImGui::IsItemHovered())ImGui::SetTooltip("F6 toggles ESP from anywhere (radar unaffected).");
+    ImGui::SeparatorText("Player visuals");
     changed|=ImGui::Checkbox("Black background",&edit.blackBackground);
     changed|=ImGui::Checkbox("Box",&edit.box);ImGui::SameLine(215);changed|=ImGui::Checkbox("Skeleton",&edit.skeleton);
     if(edit.skeleton){
@@ -1156,11 +1158,20 @@ int main(int argc,char** argv){
     FrameProfiler profiler;
     while(running){
         auto start=Clock::now();MSG msg;while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageW(&msg);if(msg.message==WM_QUIT)running=false;}
-        static bool deleteHeld=false,endHeld=false;
+        static bool deleteHeld=false,endHeld=false,f6Held=false;
         if(!test){
             const bool del=(GetAsyncKeyState(VK_DELETE)&0x8000)!=0,end=(GetAsyncKeyState(VK_END)&0x8000)!=0;
+            const bool f6=(GetAsyncKeyState(VK_F6)&0x8000)!=0;
             if(del&&!deleteHeld){MenuVisible(window,!menu);}
-            if(end&&!endHeld)running=false;deleteHeld=del;endHeld=end;
+            if(end&&!endHeld)running=false;
+            // F6 quick-toggle (2026-11-19): declutter by disabling all ESP
+            // rendering without opening the menu; the radar is unaffected.
+            // Same flag as the menu 'Enabled' checkbox, persisted via dirtyAt.
+            if(f6&&!f6Held){
+                {std::lock_guard lock(stateMutex);settings.esp=!settings.esp;}
+                dirtyAt=Seconds();Log("ESP %s (F6 quick-toggle)",GetSettings().esp?"enabled":"disabled");
+            }
+            deleteHeld=del;endHeld=end;f6Held=f6;
         }
         if(blackTest&&frames==20)settings.blackBackground=false;
         if(blackTest&&frames==40)settings.blackBackground=true;
