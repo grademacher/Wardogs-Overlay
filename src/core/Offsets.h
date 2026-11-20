@@ -25,6 +25,7 @@ namespace Wardogs::Offsets {
     inline constexpr std::uint64_t PawnHealthCurrent = 0x81C; // live-verified 2026-11-15: inline health float on the pawn (360 full, 308 after damage)
     inline constexpr std::uint64_t PawnHealthMax = 0x830; // live-verified 2026-11-16: inline max health float (360.0); sits at +0x830, NOT +0x838 (hexdump miscount 11-15 read the 32-byte line 8 bytes late)
     inline constexpr std::uint64_t PlayerStateFactionComponent = 0x0240; // live-verified 2026-11-13 via --find-teams (post-season update; was 0x05A0 on build 516586, SDK: AWDPlayerStateSession.FactionComponent)
+    inline constexpr std::uint64_t PlayerStateFactionComponentAlt = 0x05F0; // reflected WDPlayerStateSession::FactionComponent; live-verified 2026-11-19 to point at the SAME component the 0x240 chain reaches via +0x80 (one hop shorter)
     inline constexpr std::uint64_t PlayerStateSquad = 0x05F8; // live-verified 2026-11-15 in-match: per-player UWDSquadComponent instance (was 0x05A8 pre-season)
     inline constexpr bool SquadOffsetsVerified = true; // squad Guids matched across the 4-man squad, member array count == squad size
     inline constexpr std::uint64_t FactionData = 0; // post-season: the faction object at FactionComponentFaction holds the tag directly (no AWDFaction -> UWDFactionData hop; was 0x02D0 on build 516586)

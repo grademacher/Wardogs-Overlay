@@ -697,9 +697,13 @@ private:
     std::string Tag(std::uint64_t address) {
         std::uint32_t id{};return Read(address,id)?Name(id):std::string{};
     }
-    void Faction(Player& p,std::uint64_t component) {
-        if(!component) return;
-        auto faction=Ptr(component+Offsets::FactionComponentFaction);
+    void Faction(Player& p,std::uint64_t component,std::uint64_t directComponent=0) {
+        if(!component&&!directComponent) return;
+        auto faction=component?Ptr(component+Offsets::FactionComponentFaction):0;
+        // Live finding 2026-11-19: the reflected WDPlayerStateSession::
+        // FactionComponent (state+0x5F0) points directly at the same component
+        // the 0x240 chain reaches via +0x80 — use it when the primary hop fails.
+        if(!faction)faction=directComponent;
         // Post-season the faction object holds the tag id directly
         // (FactionData==0); on older layouts it sits one hop deeper.
         const auto data=faction?(Offsets::FactionData?Ptr(faction+Offsets::FactionData):faction):0;
@@ -722,7 +726,7 @@ private:
     void Metadata(Player& p) {
         if(p.state) {
 
-            Faction(p,Ptr(p.state+Offsets::PlayerStateFactionComponent));
+            Faction(p,Ptr(p.state+Offsets::PlayerStateFactionComponent),Ptr(p.state+Offsets::PlayerStateFactionComponentAlt));
             if(p.factionId||!p.faction.empty()||p.team>=0)p.factionObservedAt=captureStarted_;
             if(Offsets::SquadOffsetsVerified)
                 if(auto squad=Ptr(p.state+Offsets::PlayerStateSquad)) Read(squad+Offsets::SquadId,p.squad);

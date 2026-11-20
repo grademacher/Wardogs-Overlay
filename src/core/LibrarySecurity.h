@@ -9,12 +9,15 @@ namespace LibrarySecurity {
 struct Dependency { const wchar_t* name; const char* sha256; };
 // Reviewed baseline, not a claim that these binaries are vulnerability-free.
 // Updates require reviewing the replacement and explicitly changing its pin.
+// 2026-11-19: vmm.dll + leechcore.dll + vcruntime140.dll from the official
+// ufrisk/MemProcFS v5.19.4 release zip (provenance: build/research/
+// memprocfs-release.json); FTD3XX/FTD3XXWU are byte-identical to the old pins.
 inline constexpr std::array<Dependency,5> Dependencies{{
-    {L"vcruntime140.dll", "D5E4D9A3E835FA679450145D6A7D94E36573A509317111904D9B3712C30D9066"},
+    {L"vcruntime140.dll", "E4D5A1842D65E99581E52225E0AF6455E078E95B3EA3D3B49F673E4D5168B82D"},
     {L"FTD3XXWU.dll", "C507CB40F188740C4A7BA3AAE4F848A305192B9B7C9E8E9264B1D66335824BFA"},
     {L"FTD3XX.dll", "3C0FC158FD4AA604C526D58ED8274AE830D53E69E01210CC5B5FA54EC5A9B7C0"},
-    {L"leechcore.dll", "187CF9BD0A190260300527DCD22725D3C59782163A464F5578390B123EEC4918"},
-    {L"vmm.dll", "0B20899956B399B1153AE1AF90D5FAC6861B69F4FB91360276D54AB55C4A8942"}
+    {L"leechcore.dll", "D1EE02255107258D279E713122D5D12E0407523695BDAB221A6FC257DEEE5CB1"},
+    {L"vmm.dll", "8910DE185BE21844D827A08494EBB529BA9D1C49A1D1F4E3E9089E28D3DF6441"}
 }};
 
 inline bool Hash(HANDLE file,std::string& result) {
