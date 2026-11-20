@@ -44,6 +44,7 @@ struct Settings {
     int squadX=0,squadY=30;
     int range=1000,indicatorRange=300,mapRange=1000,snaplineFreeZone=200;
     int motionHz=60;
+    int espToggleKey=0x75; // VK_F6; polled on the TARGET PC via the win32kbase key-state array
     std::array<ImVec4,ColorCount> colors{{
         {.39f,.86f,1,1},{.39f,.86f,1,1},{1,1,1,1},{1,1,1,1},{.39f,.86f,1,1},{1,.72f,.25f,1},
         {.2f,.9f,.25f,1},{1,.85f,.1f,1},{1,.15f,.15f,1},{.008f,.008f,.008f,.9f},
@@ -101,6 +102,7 @@ static void SettingsFile(bool save) {
     number(L"RadarRange",settings.radarRange,10,1000);number(L"RadarSize",settings.radarSize,160,400);number(L"RadarBlipBorder",settings.radarBlipBorder,0,6);
     number(L"RadarX",settings.radarX,0,100);number(L"RadarY",settings.radarY,0,100);
     number(L"SquadPanelX",settings.squadX,0,100);number(L"SquadPanelY",settings.squadY,0,100);
+    number(L"EspToggleKey",settings.espToggleKey,0,255);
 }
 static void Discover(std::uint64_t base,std::stop_token stop) {
     Dma::transferThreadName="discovery";
@@ -154,6 +156,67 @@ static void MapWorker(std::uint64_t base,std::stop_token stop){
     }
     {std::lock_guard lock(stateMutex);mapView={};mapStatus="Disconnected";}
 }
+// Target-PC ESP toggle (2026-11-19): the win32kbase async key-state array is
+// 64 bytes at module+0x24F8C0, two bits per VK, even bit = currently held.
+// It is session-private, so it is read through a process in the GAME's session
+// (the game itself when it maps win32kbase, otherwise that session's csrss).
+// Set when the worker flips settings.esp; the render loop persists the ini.
+static std::atomic<bool> espTogglePersist{false};
+static void KeyWorker(DWORD gamePid,std::stop_token stop){
+    Dma::transferThreadName="hotkey";
+    std::uint64_t modBase=0;
+    Dma::Transfer(true,[&]{
+        VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1);
+        PVMMDLL_MAP_MODULEENTRY entry=nullptr;
+        if(VMMDLL_Map_GetModuleFromNameU(Dma::vmm,4,const_cast<char*>("win32kbase.sys"),&entry,0)&&entry){modBase=entry->vaBase;VMMDLL_MemFree(entry);}
+    });
+    if(!modBase){Log("Hotkey: win32kbase.sys not found; target-PC toggle disabled.");return;}
+    auto mapsModule=[&](DWORD p){
+        std::array<std::uint8_t,2> mz{};DWORD got=0;
+        return VMMDLL_MemReadEx(Dma::vmm,p,modBase,mz.data(),2,&got,0)&&got==2&&mz[0]=='M'&&mz[1]=='Z';};
+    DWORD keyPid=0;
+    Dma::Transfer(true,[&]{if(mapsModule(gamePid))keyPid=gamePid;});
+    if(!keyPid){
+        DWORD gameSession=0xFFFFFFFF;
+        Dma::Transfer(true,[&]{
+            VMMDLL_PROCESS_INFORMATION info{};info.magic=VMMDLL_PROCESS_INFORMATION_MAGIC;info.wVersion=VMMDLL_PROCESS_INFORMATION_VERSION;info.wSize=sizeof(info);
+            SIZE_T sz=sizeof(info);
+            if(VMMDLL_ProcessGetInformation(Dma::vmm,gamePid,&info,&sz))gameSession=info.win.dwSessionId;
+        });
+        Dma::Transfer(true,[&]{
+            DWORD pids[1024]{};SIZE_T count=1024;
+            if(!VMMDLL_PidList(Dma::vmm,pids,&count))return;
+            for(SIZE_T i=0;i<count&&!keyPid;++i){
+                VMMDLL_PROCESS_INFORMATION info{};info.magic=VMMDLL_PROCESS_INFORMATION_MAGIC;info.wVersion=VMMDLL_PROCESS_INFORMATION_VERSION;info.wSize=sizeof(info);
+                SIZE_T sz=sizeof(info);
+                if(!VMMDLL_ProcessGetInformation(Dma::vmm,pids[i],&info,&sz))continue;
+                if(_stricmp(info.szName,"csrss.exe")||info.win.dwSessionId!=gameSession)continue;
+                if(mapsModule(pids[i]))keyPid=pids[i];
+            }
+        });
+    }
+    if(!keyPid){Log("Hotkey: no same-session win32kbase view found; target-PC toggle disabled.");return;}
+    const std::uint64_t array=modBase+0x24F8C0;
+    Log("Hotkey: watching target-PC key state via pid %lu (win32kbase 0x%llX).",keyPid,static_cast<unsigned long long>(modBase));
+    bool held=false;
+    while(running&&!stop.stop_requested()){
+        const auto vk=GetSettings().espToggleKey;
+        if(vk>0){
+            std::array<std::uint8_t,64> keys{};bool ok=false;
+            Dma::Transfer(false,[&]{DWORD got=0;ok=VMMDLL_MemReadEx(Dma::vmm,keyPid,array,keys.data(),64,&got,VMMDLL_FLAG_NOCACHE)&&got==64;});
+            if(ok){
+                const bool down=(keys[vk>>2]>>((vk&3)*2))&1;
+                if(down&&!held){
+                    {std::lock_guard lock(stateMutex);settings.esp=!settings.esp;}
+                    espTogglePersist=true;
+                    Log("ESP %s (target-PC key 0x%02X)",GetSettings().esp?"enabled":"disabled",vk);
+                }
+                held=down;
+            }
+        }
+        Pause(std::chrono::milliseconds(60));
+    }
+}
 static void Worker() {
     while(running&&!Dma::vmm){
         Dma::vmm=OpenDma();
@@ -186,6 +249,9 @@ static void Worker() {
         });
         std::jthread grenadeThread([base](std::stop_token stop){
             try{GrenadeWorker(base,stop);}catch(const std::exception& e){Log("Grenade reader stopped: %s",e.what());}
+        });
+        std::jthread keyThread([pid](std::stop_token stop){
+            try{KeyWorker(pid,stop);}catch(const std::exception& e){Log("Hotkey reader stopped: %s",e.what());}
         });
         std::jthread slow([base](std::stop_token stop){
             try{Discover(base,stop);}catch(const std::exception& e){Log("Discovery error: %s",e.what());running=false;}
@@ -925,7 +991,7 @@ static bool Menu(const std::string& message,float hz){
     if(ImGui::BeginTabBar("SettingsTabs")){
     if(ImGui::BeginTabItem("ESP")){
     ImGui::Spacing();changed|=ImGui::Checkbox("Enable ESP",&edit.esp);
-    if(ImGui::IsItemHovered())ImGui::SetTooltip("F6 toggles ESP from anywhere (radar unaffected).");
+    if(ImGui::IsItemHovered())ImGui::SetTooltip("F6 toggles ESP from anywhere (radar unaffected).\nThe same toggle works from the TARGET PC's keyboard (key code %d / 0x%02X, set EspToggleKey in the ini).",edit.espToggleKey,edit.espToggleKey);
     ImGui::SeparatorText("Player visuals");
     changed|=ImGui::Checkbox("Black background",&edit.blackBackground);
     changed|=ImGui::Checkbox("Box",&edit.box);ImGui::SameLine(215);changed|=ImGui::Checkbox("Skeleton",&edit.skeleton);
@@ -1226,6 +1292,7 @@ int main(int argc,char** argv){
         const bool menuChanged=Menu(message,hz);
         profiler.Add(FrameProfiler::MenuStage,stageStart);
         if(menuChanged&&!test)dirtyAt=Seconds();
+        if(espTogglePersist.exchange(false))dirtyAt=Seconds();
         if(!test&&dirtyAt&&Seconds()-dirtyAt>1){std::lock_guard lock(stateMutex);SettingsFile(true);dirtyAt=0;}
         const bool blackBackground=GetSettings().blackBackground;
         // Per-pixel alpha does the switch: the clear color below is all that

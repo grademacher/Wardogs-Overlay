@@ -2790,19 +2790,27 @@ static int WatchKeyaddrMode(int argc,char** argv){
     if(!modBase){Log("ERROR: win32k module not found.");return 1;}
     const std::uint64_t addr=isRva?modBase+addrOrRva:addrOrRva;
     Log("watch target: 0x%llX (module 0x%llX)",static_cast<unsigned long long>(addr),static_cast<unsigned long long>(modBase));
-    // win32kbase .data is session-private at the same VA — read the window
-    // through EVERY working session process and report per-pid values, so a
-    // mapping that only updates in the console session shows up immediately.
-    struct View {DWORD pid;std::string name;std::vector<std::uint8_t> prev;};
+    // win32kbase .data is session-private at the same VA — enumerate EVERY
+    // process on the target and watch through each one that maps the module,
+    // logging its session id, so the live session's copy reveals itself.
+    struct View {DWORD pid;DWORD session;std::string name;std::vector<std::uint8_t> prev;};
     std::vector<View> views;
-    for(const char* proc:{Wardogs::ProcessName,"explorer.exe","csrss.exe","winlogon.exe"}){
-        DWORD pid{};
-        VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1);
-        if(!VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(proc),&pid)||!pid)continue;
-        std::array<std::uint8_t,2> mz{};DWORD got=0;
-        if(!VMMDLL_MemReadEx(Dma::vmm,pid,modBase,mz.data(),2,&got,0)||got!=2||mz[0]!='M'||mz[1]!='Z')continue;
-        views.push_back({pid,proc,{}});
+    {
+        DWORD pids[1024]{};SIZE_T count=1024;
+        if(VMMDLL_PidList(Dma::vmm,pids,&count)){
+            for(SIZE_T i=0;i<count;++i){
+                VMMDLL_PROCESS_INFORMATION info{};info.magic=VMMDLL_PROCESS_INFORMATION_MAGIC;info.wVersion=VMMDLL_PROCESS_INFORMATION_VERSION;info.wSize=sizeof(info);
+                SIZE_T infoSize=sizeof(info);
+                if(!VMMDLL_ProcessGetInformation(Dma::vmm,pids[i],&info,&infoSize))continue;
+                if(info.tpMemoryModel!=VMMDLL_MEMORYMODEL_X64)continue;
+                std::array<std::uint8_t,2> mz{};DWORD got=0;
+                if(!VMMDLL_MemReadEx(Dma::vmm,pids[i],modBase,mz.data(),2,&got,0)||got!=2||mz[0]!='M'||mz[1]!='Z')continue;
+                views.push_back({pids[i],info.win.dwSessionId,info.szName,{}});
+            }
+        }
     }
+    {std::string v;for(const auto& vw:views){char t[80];std::snprintf(t,sizeof t,"%s(%lu,s%lu) ",vw.name.c_str(),vw.pid,vw.session);v+=t;}
+     Log("module-mapped processes: %s",v.c_str());}
     if(views.empty()){Log("ERROR: no interactive-session process readable. Is the game up?");return 1;}
     const std::uint64_t window=(addr&~std::uint64_t(0x7FF)); // 4KB page-pair window
     constexpr int WinSize=0x1000;
