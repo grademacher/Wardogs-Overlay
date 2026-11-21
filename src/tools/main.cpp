@@ -2956,6 +2956,10 @@ static int FindClockMode(int argc,char** argv){
         Log("tracking %zu objects (%zu actors within %.0f m, max %d).",objs.size(),nearby.size(),radius,maxActors);
     };
     struct Stat {std::array<unsigned,3> fresh{};std::uint64_t mask{};};
+    // Per-object breakdown (keyed by object address) for the final report.
+    std::unordered_map<std::uint64_t,std::array<unsigned,3>> objSamples;
+    std::map<std::pair<std::uint64_t,std::uint64_t>,std::array<unsigned,3>> objFresh; // (addr, slot key) -> fresh per bucket
+    std::unordered_map<std::uint64_t,std::pair<std::uint64_t,std::string>> objInfo; // addr -> (cls, actor label)
     std::unordered_map<std::uint64_t,Stat> stats; // key: cls<<32 | off<<8 | dbl<<4 | clock
     std::unordered_map<std::uint32_t,std::array<unsigned,3>> classSamples;
     int mark=0;double markAt=-100;KeyEdge f6Edge,f8Edge,f9Edge;
@@ -2992,6 +2996,7 @@ static int FindClockMode(int argc,char** argv){
             std::vector<std::uint8_t> slab(o.size);
             if(!reader.ReadRaw(o.addr,slab.data(),slab.size()))continue;
             ++classSamples[o.cls][bucket];
+            ++objSamples[o.addr][bucket];objInfo[o.addr]={o.cls,o.actor};
             auto test=[&](std::size_t off,bool dbl,double v){
                 if(!std::isfinite(v)||v<1)return;
                 for(std::size_t c=0;c<clocks.size();++c){
@@ -3000,6 +3005,7 @@ static int FindClockMode(int argc,char** argv){
                     if(age>=-0.05&&age<=0.25){
                         auto& s=stats[(std::uint64_t(o.cls)<<32)|(std::uint64_t(off)<<8)|(dbl?16u:0u)|c];
                         ++s.fresh[bucket];if(i<64)s.mask|=1ull<<i;
+                        if(c==0)++objFresh[{o.addr,(std::uint64_t(off)<<8)|(dbl?16u:0u)}][bucket];
                     }
                 }
             };
@@ -3037,6 +3043,23 @@ static int FindClockMode(int argc,char** argv){
     Log("== slots equal to a world clock (sorted: fresh while LOOKING minus fresh while AWAY) ==");
     if(rows.empty())Log("none - no slot in the tracked actors/components ever matched a world clock.");
     for(std::size_t i=0;i<rows.size()&&i<40;++i)Log("%s",describe(rows[i]).c_str());
+    // Per-object breakdown of the busiest clock-#0 slots: which actual
+    // object (e.g. which of the local character's meshes) was fresh when.
+    std::vector<const Row*> top;
+    for(const auto& r:rows)if((r.key&0xF)==0&&top.size()<6)top.push_back(&r);
+    for(const auto* r:top){
+        const auto cls=std::uint32_t(r->key>>32);const auto slot=r->key&0xFFFFFFFFull&~0xFull;
+        Log("-- per object: %s+0x%03llX %s --",classNames[cls].c_str(),static_cast<unsigned long long>(slot>>8),(slot&16)?"double":"float");
+        for(const auto& [addr,info]:objInfo){
+            if(info.first!=cls)continue;
+            const auto& n=objSamples[addr];
+            const auto it=objFresh.find({addr,slot});
+            const std::array<unsigned,3> fr=it==objFresh.end()?std::array<unsigned,3>{}:it->second;
+            auto pct=[&](int b){return n[b]?int(100.*fr[b]/n[b]):-1;};
+            Log("   0x%llX (%s): looking %d%% away %d%% unmarked %d%% (samples %u/%u/%u)",static_cast<unsigned long long>(addr),info.second.c_str(),
+                pct(1),pct(2),pct(0),n[1],n[2],n[0]);
+        }
+    }
     Log("Read: a render-time field is fresh ~100%% while LOOKING and ~0%% while AWAY; a tick/animation timer is fresh in both.");
     return 0;
 }
