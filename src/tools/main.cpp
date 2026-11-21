@@ -3063,6 +3063,131 @@ static int FindClockMode(int argc,char** argv){
     Log("Read: a render-time field is fresh ~100%% while LOOKING and ~0%% while AWAY; a tick/animation timer is fresh in both.");
     return 0;
 }
+// --check-render [--seconds=N] [--players=N] (2026-11-20): marks-free
+// validation of the --find-clock render-time candidates on OTHER players, in
+// any live match. Every 200 ms it reads the world clock (World+0x180,
+// double) and, for the nearest players, the candidate stamps mesh+0x358 /
+// mesh+0x35C (floats; LastRenderTime / LastRenderTimeOnScreen pattern) and
+// actor+0x1A0 (float). Ground truth comes from our own camera: a player whose
+// body is clearly OUTSIDE the view (behind us or well off-screen) cannot be
+// drawn on screen, so an on-screen stamp must go stale for them; players
+// clearly INSIDE the view are on screen unless something blocks them. Edge
+// cases (near the screen border) are excluded. Reports fresh rates by stamp,
+// view class and distance band, the stamp age while fresh (sets the overlay's
+// visibility window), and writes a per-sample CSV.
+static int CheckRenderMode(int argc,char** argv){
+    int seconds=180,playersWanted=12;
+    for(int i=2;i<argc;++i){
+        const std::string_view arg(argv[i]);
+        if(arg.starts_with("--seconds="))seconds=std::atoi(argv[i]+10);
+        if(arg.starts_with("--players="))playersWanted=std::clamp(std::atoi(argv[i]+10),1,40);
+    }
+    constexpr std::uint64_t worldClockOff=0x180;
+    struct Field {const char* label;bool onActor;std::uint64_t offset;};
+    static constexpr Field fields[3]={{"mesh+0x358 (any pass)",false,0x358},{"mesh+0x35C (on screen)",false,0x35C},{"actor+0x1A0",true,0x1A0}};
+    VmmCloser closer;
+    const std::uint64_t base=AttachGame();
+    if(!base)return 1;
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
+        [&](const auto& ranges){memory.Prefetch(ranges);});
+    namespace O=Wardogs::Offsets;
+    struct Track {std::uint64_t pawn{},mesh{};std::string name;};
+    std::vector<Track> tracked;
+    std::uint64_t camManager=0;int camOffset=-1;
+    // stats[field][view 0 in / 1 out][band 0..3] = {fresh,total}
+    std::array<std::array<std::array<std::array<unsigned,2>,4>,2>,3> stats{};
+    std::array<std::vector<float>,3> freshAges; // ages of fresh in-view samples
+    unsigned edgeSkipped=0,unreadable=0;
+    CsvFile csv;
+    if((csv.f=OpenCsv("render")))std::fprintf(csv.f,"t,pawn,name,distance_m,view,screen_x,screen_y,world,age_358,age_35C,age_1A0\n");
+    auto band=[](double m){return m<50?0:m<150?1:m<300?2:3;};
+    static constexpr const char* bandName[4]={"<50 m","50-150 m","150-300 m","300+ m"};
+    Log("Checking render stamps against our own camera for %d s on the nearest %d players. Just play; no keys needed.",seconds,playersWanted);
+    Log("Best data: turn around often (players behind you = guaranteed off-screen) and look at players in the open at various ranges.");
+    const auto deadline=Clock::now()+std::chrono::seconds(seconds);
+    double lastRoster=-100,lastBeat=0;
+    constexpr double W=1920,H=1080,margin=0.10;
+    while(running&&Clock::now()<deadline){
+        const double now=Seconds();
+        memory.Clear();
+        if(now-lastRoster>=2){
+            lastRoster=now;
+            auto frame=reader.Capture(false,1000.0,true,false);
+            if(frame.valid){
+                camManager=frame.cameraManager;camOffset=frame.cameraOffset;
+                std::vector<const Wardogs::Player*> others;
+                for(const auto& p:frame.players)if(!p.dead&&p.pawn&&p.mesh)others.push_back(&p);
+                std::sort(others.begin(),others.end(),[&](const auto* a,const auto* b){
+                    return (a->position-frame.local.position).Length()<(b->position-frame.local.position).Length();});
+                if(int(others.size())>playersWanted)others.resize(playersWanted);
+                tracked.clear();
+                for(const auto* p:others)tracked.push_back({p->pawn,p->mesh,p->name});
+            }else if(now-lastBeat>=5){Log("waiting: %s",frame.status.c_str());lastBeat=now;}
+        }
+        const auto world=reader.Ptr(base+O::GWorld);
+        double worldTime{};
+        std::array<std::uint8_t,0x60> cam{};
+        if(!world||!reader.Read(world+worldClockOff,worldTime)||!std::isfinite(worldTime)||worldTime<=0||
+           !camManager||camOffset<0||!reader.Read(camManager+std::uint64_t(camOffset),cam)){
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));continue;
+        }
+        Wardogs::Camera camera{};
+        std::memcpy(&camera.location,cam.data()+0x10,24);std::memcpy(&camera.rotation,cam.data()+0x28,24);std::memcpy(&camera.fov,cam.data()+0x40,4);
+        const Wardogs::ProjectionContext projection(camera,W,H);
+        for(const auto& t:tracked){
+            Wardogs::Vector pos{};
+            if(!reader.Position(t.pawn,pos)){++unreadable;continue;}
+            const auto center=pos+Wardogs::Vector{0,0,40}; // mid-body
+            double x{},y{};
+            const bool projected=projection.Project(center,x,y);
+            int view;
+            if(!projected||x<-W*margin||x>W*(1+margin)||y<-H*margin||y>H*(1+margin))view=1; // clearly outside
+            else if(x>W*margin&&x<W*(1-margin)&&y>H*margin&&y<H*(1-margin))view=0;     // clearly inside
+            else{++edgeSkipped;continue;}
+            const double meters=(pos-camera.location).Length()/100.;
+            std::array<double,3> age{};
+            for(int f=0;f<3;++f){
+                float v{};const auto obj=fields[f].onActor?t.pawn:t.mesh;
+                age[f]=reader.Read(obj+fields[f].offset,v)&&std::isfinite(v)&&v>0?worldTime-double(v):std::numeric_limits<double>::quiet_NaN();
+                if(!std::isfinite(age[f]))continue;
+                auto& s=stats[f][view][band(meters)];
+                ++s[1];
+                if(age[f]>=-0.05&&age[f]<=0.25){++s[0];if(view==0)freshAges[f].push_back(float(age[f]));}
+            }
+            if(csv.f)std::fprintf(csv.f,"%.3f,0x%llX,%s,%.1f,%s,%.0f,%.0f,%.3f,%.3f,%.3f,%.3f\n",now,static_cast<unsigned long long>(t.pawn),
+                t.name.c_str(),meters,view?"out":"in",projected?x:-1.,projected?y:-1.,worldTime,age[0],age[1],age[2]);
+        }
+        if(now-lastBeat>=15){
+            unsigned in=0,out=0;for(int b=0;b<4;++b){in+=stats[1][0][b][1];out+=stats[1][1][b][1];}
+            Log("heartbeat: %zu tracked | samples in view %u / out of view %u | world %.1f",tracked.size(),in,out,worldTime);
+            lastBeat=now;}
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+    Log("== render stamps vs our camera (fresh = stamp within 0.25 s of world time) ==");
+    for(int f=0;f<3;++f){
+        Log("%s:",fields[f].label);
+        for(int view=0;view<2;++view){
+            std::string line;unsigned fr=0,tot=0;
+            for(int b=0;b<4;++b){
+                const auto& s=stats[f][view][b];fr+=s[0];tot+=s[1];
+                char cell[48];
+                if(s[1])std::snprintf(cell,sizeof(cell)," | %s %d%% (%u)",bandName[b],int(100.*s[0]/s[1]),s[1]);
+                else std::snprintf(cell,sizeof(cell)," | %s -",bandName[b]);
+                line+=cell;
+            }
+            Log("  %s view: fresh %d%% of %u%s",view?"OUT of":"IN    ",tot?int(100.*fr/tot):-1,tot,line.c_str());
+        }
+        auto& a=freshAges[f];
+        if(!a.empty()){
+            std::sort(a.begin(),a.end());
+            Log("  stamp age while fresh in view: median %.3f s | p95 %.3f s | max %.3f s",a[a.size()/2],a[std::min(a.size()-1,a.size()*95/100)],a.back());
+        }
+    }
+    Log("excluded near the screen edge: %u | unreadable positions: %u",edgeSkipped,unreadable);
+    Log("Read: an on-screen stamp must be ~0%% fresh OUT of view. IN view it should be high unless players were behind cover; a drop by distance band marks the draw-distance cutoff.");
+    return 0;
+}
 // --probe-life [--seconds=N]: checks the pawn-side life-tag fallback
 // (Offsets::PawnLifeTag, pawn+0x80C — the same address as the start of
 // FWDCharacterVitalityState, never verified as a tag) against the
@@ -4533,6 +4658,7 @@ static int Usage(){
         "--probe-weapon      one-shot weapon-resolution dump (tag + class fallback)",
         "--probe-life        compare the pawn life-tag fallback with the verified PlayerState tag [--seconds=N]",
         "--find-clock        solo render-time hunt: world clock, then fields equal to it [--seconds=N --radius=M --actors=N]",
+        "--check-render      validate render stamps on other players against our own camera view [--seconds=N --players=N]",
         "--find-keystate    locate the win32k async-key array (target-PC keybinds)",
         "--watch-keyaddr    live-watch a candidate key-state byte: 0xADDR [--seconds=N]",
         "--read-kernel      dump kernel memory for offline analysis: 0xADDR --len=N [--out=f]",
@@ -4592,6 +4718,7 @@ int main(int argc,char** argv){
     if(argc>1&&std::string_view(argv[1])=="--probe-weapon") return ProbeWeaponMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--probe-life") return ProbeLifeMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--find-clock") return FindClockMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--check-render") return CheckRenderMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--find-keystate") return FindKeystateMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--watch-keyaddr") return WatchKeyaddrMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--read-kernel") return ReadKernelMode(argc,argv);
