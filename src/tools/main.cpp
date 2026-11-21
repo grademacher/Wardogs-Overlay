@@ -3063,31 +3063,40 @@ static int FindClockMode(int argc,char** argv){
     Log("Read: a render-time field is fresh ~100%% while LOOKING and ~0%% while AWAY; a tick/animation timer is fresh in both.");
     return 0;
 }
-// --check-render [--seconds=N] [--players=N] (2026-11-20): marks-free
-// validation of the --find-clock render-time candidates on OTHER players, in
-// any live match. Every 200 ms it reads the world clock (World+0x180,
-// double) and, for the nearest players, the candidate stamps mesh+0x358 /
-// mesh+0x35C (floats; LastRenderTime / LastRenderTimeOnScreen pattern) and
-// actor+0x1A0 (float). Ground truth comes from our own camera: a player whose
-// body is clearly OUTSIDE the view (behind us or well off-screen) cannot be
-// drawn on screen, so an on-screen stamp must go stale for them; players
-// clearly INSIDE the view are on screen unless something blocks them. Edge
-// cases (near the screen border) are excluded. Reports fresh rates by stamp,
-// view class and distance band, the stamp age while fresh (sets the overlay's
-// visibility window), and writes a per-sample CSV.
+// --check-render [--seconds=N] [--players=N] [--focus=name] [--scenes=f6|off]
+// (2026-11-20): marks-free validation of the render-time stamps on OTHER
+// players. Every 200 ms it reads the world clock (World+0x180, double) and,
+// for the tracked players, mesh+0x35C (LastRenderTimeOnScreen, confirmed
+// 2026-11-20), mesh+0x358 (LastRenderTime, any pass incl. shadows) and
+// actor+0x1A0 (actor-level stamp). Ground truth for the generic run comes
+// from our own camera: a player clearly OUTSIDE the view cannot be on screen;
+// one clearly INSIDE is on screen unless something blocks them (near-edge
+// samples excluded).
+// Co-op mode: --focus=<friend> tracks only that player (any team) and turns
+// on F6 scenarios (TARGET PC key; first F6 starts scenario 1, next F6 ends
+// it, and so on; 1 s settling after each start). The report then adds a
+// per-scenario table — fresh rates in/out of view, stamp age, distance — so
+// each scenario of the co-op plan answers its own question.
 static int CheckRenderMode(int argc,char** argv){
-    int seconds=180,playersWanted=12;
+    int seconds=180,playersWanted=12,scenesArg=-1;std::string focus;bool csvOn=true;
     for(int i=2;i<argc;++i){
         const std::string_view arg(argv[i]);
         if(arg.starts_with("--seconds="))seconds=std::atoi(argv[i]+10);
         if(arg.starts_with("--players="))playersWanted=std::clamp(std::atoi(argv[i]+10),1,40);
+        if(arg.starts_with("--focus="))focus=std::string(arg.substr(8));
+        if(arg=="--scenes=f6")scenesArg=1;
+        if(arg=="--scenes=off")scenesArg=0;
+        if(arg=="--csv=off")csvOn=false;
     }
+    const bool scenes=scenesArg<0?!focus.empty():scenesArg==1;
     constexpr std::uint64_t worldClockOff=0x180;
     struct Field {const char* label;bool onActor;std::uint64_t offset;};
     static constexpr Field fields[3]={{"mesh+0x358 (any pass)",false,0x358},{"mesh+0x35C (on screen)",false,0x35C},{"actor+0x1A0",true,0x1A0}};
     VmmCloser closer;
     const std::uint64_t base=AttachGame();
     if(!base)return 1;
+    TargetKeys keys;
+    if(scenes&&!keys.Init(Dma::pid)){Log("ERROR: F6 scenarios need the target-PC key array. Rerun with --scenes=off.");return 1;}
     Dma::FrameMemory memory;
     Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
         [&](const auto& ranges){memory.Prefetch(ranges);});
@@ -3099,16 +3108,40 @@ static int CheckRenderMode(int argc,char** argv){
     std::array<std::array<std::array<std::array<unsigned,2>,4>,2>,3> stats{};
     std::array<std::vector<float>,3> freshAges; // ages of fresh in-view samples
     unsigned edgeSkipped=0,unreadable=0;
+    struct Scene {
+        int id{};double start{},end{};
+        std::array<unsigned,3> samples{};                 // in / out / edge
+        std::array<std::array<unsigned,2>,3> fresh{};    // [field][view]
+        std::vector<float> age35C,distance;
+    };
+    std::vector<Scene> sceneLog;bool inScene=false;double sceneStart=0;KeyEdge f6Edge;
     CsvFile csv;
-    if((csv.f=OpenCsv("render")))std::fprintf(csv.f,"t,pawn,name,distance_m,view,screen_x,screen_y,world,age_358,age_35C,age_1A0\n");
+    if(csvOn&&(csv.f=OpenCsv("render")))std::fprintf(csv.f,"t,scene,pawn,name,distance_m,view,screen_x,screen_y,world,age_358,age_35C,age_1A0\n");
     auto band=[](double m){return m<50?0:m<150?1:m<300?2:3;};
     static constexpr const char* bandName[4]={"<50 m","50-150 m","150-300 m","300+ m"};
-    Log("Checking render stamps against our own camera for %d s on the nearest %d players. Just play; no keys needed.",seconds,playersWanted);
-    Log("Best data: turn around often (players behind you = guaranteed off-screen) and look at players in the open at various ranges.");
+    double lastDistance=-1,lastAge=std::numeric_limits<double>::quiet_NaN();int lastView=-1;
+    auto pollKeys=[&]{
+        if(!scenes)return;
+        const int f6=keys.Held(VK_F6);
+        if(f6<0||!f6Edge.Pressed(f6==1))return;
+        const double now=Seconds();
+        if(!inScene){
+            inScene=true;sceneStart=now;Scene s{};s.id=int(sceneLog.size())+1;s.start=now;sceneLog.push_back(std::move(s));
+            Log("SCENARIO %d START (t=%.1f) | friend %.0f m",sceneLog.back().id,now,lastDistance);
+        }else{
+            inScene=false;auto& s=sceneLog.back();s.end=now;
+            Log("SCENARIO %d END (%.1f s) | samples in view %u, out of view %u",s.id,now-s.start,s.samples[0],s.samples[1]);
+        }
+    };
+    if(focus.empty())Log("Checking render stamps against our own camera for %d s on the nearest %d players. Just play; no keys needed.",seconds,playersWanted);
+    else Log("Co-op check for %d s on '%s' (any team).%s",seconds,focus.c_str(),
+        scenes?" F6 on the TARGET PC starts a scenario, F6 again ends it. Heartbeat shows the friend's live distance and stamp age.":"");
     const auto deadline=Clock::now()+std::chrono::seconds(seconds);
     double lastRoster=-100,lastBeat=0;
     constexpr double W=1920,H=1080,margin=0.10;
+    const std::string needle=LowerStr(focus);
     while(running&&Clock::now()<deadline){
+        pollKeys();
         const double now=Seconds();
         memory.Clear();
         if(now-lastRoster>=2){
@@ -3117,10 +3150,17 @@ static int CheckRenderMode(int argc,char** argv){
             if(frame.valid){
                 camManager=frame.cameraManager;camOffset=frame.cameraOffset;
                 std::vector<const Wardogs::Player*> others;
-                for(const auto& p:frame.players)if(!p.dead&&p.pawn&&p.mesh)others.push_back(&p);
+                for(const auto& p:frame.players){
+                    if(p.dead||!p.pawn||!p.mesh)continue;
+                    if(!needle.empty()&&(p.name.empty()||LowerStr(p.name).find(needle)==std::string::npos))continue;
+                    others.push_back(&p);
+                }
                 std::sort(others.begin(),others.end(),[&](const auto* a,const auto* b){
                     return (a->position-frame.local.position).Length()<(b->position-frame.local.position).Length();});
                 if(int(others.size())>playersWanted)others.resize(playersWanted);
+                if(!needle.empty()&&!others.empty()&&(tracked.empty()||tracked.front().pawn!=others.front()->pawn))
+                    Log("tracking %s (pawn 0x%llX, mesh 0x%llX)",others.front()->name.c_str(),
+                        static_cast<unsigned long long>(others.front()->pawn),static_cast<unsigned long long>(others.front()->mesh));
                 tracked.clear();
                 for(const auto* p:others)tracked.push_back({p->pawn,p->mesh,p->name});
             }else if(now-lastBeat>=5){Log("waiting: %s",frame.status.c_str());lastBeat=now;}
@@ -3130,11 +3170,13 @@ static int CheckRenderMode(int argc,char** argv){
         std::array<std::uint8_t,0x60> cam{};
         if(!world||!reader.Read(world+worldClockOff,worldTime)||!std::isfinite(worldTime)||worldTime<=0||
            !camManager||camOffset<0||!reader.Read(camManager+std::uint64_t(camOffset),cam)){
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));continue;
+            for(int i=0;i<5&&running;++i){std::this_thread::sleep_for(std::chrono::milliseconds(40));pollKeys();}
+            continue;
         }
         Wardogs::Camera camera{};
         std::memcpy(&camera.location,cam.data()+0x10,24);std::memcpy(&camera.rotation,cam.data()+0x28,24);std::memcpy(&camera.fov,cam.data()+0x40,4);
         const Wardogs::ProjectionContext projection(camera,W,H);
+        Scene* scene=(scenes&&inScene&&now-sceneStart>=1.0&&!sceneLog.empty())?&sceneLog.back():nullptr;
         for(const auto& t:tracked){
             Wardogs::Vector pos{};
             if(!reader.Position(t.pawn,pos)){++unreadable;continue;}
@@ -3144,26 +3186,45 @@ static int CheckRenderMode(int argc,char** argv){
             int view;
             if(!projected||x<-W*margin||x>W*(1+margin)||y<-H*margin||y>H*(1+margin))view=1; // clearly outside
             else if(x>W*margin&&x<W*(1-margin)&&y>H*margin&&y<H*(1-margin))view=0;     // clearly inside
-            else{++edgeSkipped;continue;}
+            else view=2;                                                                  // near the edge
             const double meters=(pos-camera.location).Length()/100.;
             std::array<double,3> age{};
             for(int f=0;f<3;++f){
                 float v{};const auto obj=fields[f].onActor?t.pawn:t.mesh;
                 age[f]=reader.Read(obj+fields[f].offset,v)&&std::isfinite(v)&&v>0?worldTime-double(v):std::numeric_limits<double>::quiet_NaN();
+            }
+            if(&t==&tracked.front()){lastDistance=meters;lastAge=age[1];lastView=view;}
+            if(scene){
+                ++scene->samples[view];
+                if(std::isfinite(age[1]))scene->age35C.push_back(float(age[1]));
+                scene->distance.push_back(float(meters));
+                if(view<2)for(int f=0;f<3;++f)if(std::isfinite(age[f])&&age[f]>=-0.05&&age[f]<=0.25)++scene->fresh[f][view];
+            }
+            if(csv.f)std::fprintf(csv.f,"%.3f,%d,0x%llX,%s,%.1f,%s,%.0f,%.0f,%.3f,%.3f,%.3f,%.3f\n",now,scene?scene->id:0,static_cast<unsigned long long>(t.pawn),
+                t.name.c_str(),meters,view==0?"in":view==1?"out":"edge",projected?x:-1.,projected?y:-1.,worldTime,age[0],age[1],age[2]);
+            if(view==2){++edgeSkipped;continue;}
+            for(int f=0;f<3;++f){
                 if(!std::isfinite(age[f]))continue;
                 auto& s=stats[f][view][band(meters)];
                 ++s[1];
                 if(age[f]>=-0.05&&age[f]<=0.25){++s[0];if(view==0)freshAges[f].push_back(float(age[f]));}
             }
-            if(csv.f)std::fprintf(csv.f,"%.3f,0x%llX,%s,%.1f,%s,%.0f,%.0f,%.3f,%.3f,%.3f,%.3f\n",now,static_cast<unsigned long long>(t.pawn),
-                t.name.c_str(),meters,view?"out":"in",projected?x:-1.,projected?y:-1.,worldTime,age[0],age[1],age[2]);
         }
         if(now-lastBeat>=15){
-            unsigned in=0,out=0;for(int b=0;b<4;++b){in+=stats[1][0][b][1];out+=stats[1][1][b][1];}
-            Log("heartbeat: %zu tracked | samples in view %u / out of view %u | world %.1f",tracked.size(),in,out,worldTime);
+            if(!needle.empty()){
+                const char* sc=!scenes?"":inScene?" | in scenario":" | between scenarios";
+                if(tracked.empty())Log("heartbeat: '%s' not in the roster%s",focus.c_str(),sc);
+                else Log("heartbeat: %s %.0f m | %s | on-screen stamp age %.2f s (%s)%s",tracked.front().name.c_str(),lastDistance,
+                    lastView==0?"IN view":lastView==1?"OUT of view":"near edge",lastAge,
+                    std::isfinite(lastAge)&&lastAge<=0.25?"FRESH":"stale",sc);
+            }else{
+                unsigned in=0,out=0;for(int b=0;b<4;++b){in+=stats[1][0][b][1];out+=stats[1][1][b][1];}
+                Log("heartbeat: %zu tracked | samples in view %u / out of view %u | world %.1f",tracked.size(),in,out,worldTime);
+            }
             lastBeat=now;}
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        for(int i=0;i<5&&running;++i){std::this_thread::sleep_for(std::chrono::milliseconds(40));pollKeys();}
     }
+    if(inScene&&!sceneLog.empty()){sceneLog.back().end=Seconds();Log("SCENARIO %d still open at exit; closed.",sceneLog.back().id);}
     Log("== render stamps vs our camera (fresh = stamp within 0.25 s of world time) ==");
     for(int f=0;f<3;++f){
         Log("%s:",fields[f].label);
@@ -3185,7 +3246,22 @@ static int CheckRenderMode(int argc,char** argv){
         }
     }
     Log("excluded near the screen edge: %u | unreadable positions: %u",edgeSkipped,unreadable);
-    Log("Read: an on-screen stamp must be ~0%% fresh OUT of view. IN view it should be high unless players were behind cover; a drop by distance band marks the draw-distance cutoff.");
+    if(!sceneLog.empty()){
+        Log("== per scenario (fresh = age <= 0.25 s; samples counted from 1 s after F6) ==");
+        Log("  #  | dur  | dist med | IN view: n  0x35C  0x358  0x1A0 | OUT: n  0x35C | edge | 0x35C age median / p90");
+        auto pct=[](unsigned a,unsigned b){return b?int(100.*a/b):-1;};
+        for(auto& s:sceneLog){
+            std::sort(s.distance.begin(),s.distance.end());std::sort(s.age35C.begin(),s.age35C.end());
+            const float dist=s.distance.empty()?-1.f:s.distance[s.distance.size()/2];
+            const float ageMed=s.age35C.empty()?-1.f:s.age35C[s.age35C.size()/2];
+            const float age90=s.age35C.empty()?-1.f:s.age35C[std::min(s.age35C.size()-1,s.age35C.size()*9/10)];
+            Log("  %-2d | %4.0fs | %6.0f m | %4u  %4d%%  %4d%%  %4d%% | %4u  %4d%% | %4u | %.2f / %.2f s",
+                s.id,s.end-s.start,dist,s.samples[0],pct(s.fresh[1][0],s.samples[0]),pct(s.fresh[0][0],s.samples[0]),pct(s.fresh[2][0],s.samples[0]),
+                s.samples[1],pct(s.fresh[1][1],s.samples[1]),s.samples[2],ageMed,age90);
+        }
+        Log("  (-1%% = no samples in that view class)");
+    }
+    Log("Read: an on-screen stamp must be ~0%% fresh OUT of view. IN view it is high when the player is actually drawn; low IN view = occluded or culled.");
     return 0;
 }
 // --probe-life [--seconds=N]: checks the pawn-side life-tag fallback
@@ -4658,7 +4734,7 @@ static int Usage(){
         "--probe-weapon      one-shot weapon-resolution dump (tag + class fallback)",
         "--probe-life        compare the pawn life-tag fallback with the verified PlayerState tag [--seconds=N]",
         "--find-clock        solo render-time hunt: world clock, then fields equal to it [--seconds=N --radius=M --actors=N]",
-        "--check-render      validate render stamps on other players against our own camera view [--seconds=N --players=N]",
+        "--check-render      validate render stamps vs our camera view [--seconds=N --players=N --focus=name --scenes=f6|off]",
         "--find-keystate    locate the win32k async-key array (target-PC keybinds)",
         "--watch-keyaddr    live-watch a candidate key-state byte: 0xADDR [--seconds=N]",
         "--read-kernel      dump kernel memory for offline analysis: 0xADDR --len=N [--out=f]",
