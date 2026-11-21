@@ -360,7 +360,7 @@ public:
     // be dropped because every resolved id came from the old anchor. A
     // discovered layout index goes first in decode order; -1 keeps the
     // default order.
-    void SetGNamesAnchor(std::uint64_t rva,int layout=-1) { gnamesRva_=rva; gnamesLayout_=layout; names_.clear(); }
+    void SetGNamesAnchor(std::uint64_t rva,int layout=-1) { gnamesRva_=rva; gnamesLayout_=layout; names_.clear(); nameMisses_.clear(); }
     // Bulk read for section scanning. Same failure contract as Read: partial
     // transfers report failure rather than handing back torn data.
     bool ReadRaw(std::uint64_t address,void* destination,std::size_t length) const {
@@ -398,6 +398,14 @@ public:
     std::string Name(std::uint32_t id) {
         if(auto it=names_.find(id);it!=names_.end()) return it->second;
         if((id>>16)>8191) return {};
+        // Negative cache (review 2026-11-20): an unresolvable id used to be
+        // re-decoded through all four layouts on every call. Misses expire
+        // after 30 s so a briefly unreadable pool page can't stick.
+        const double now=std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        if(auto miss=nameMisses_.find(id);miss!=nameMisses_.end()){
+            if(now-miss->second<30.) return {};
+            nameMisses_.erase(miss);
+        }
         // A discovered layout preference decodes first; the rest stay as
         // fallback because a single id can occasionally decode by luck.
         std::array<int,4> order{};int n=0;
@@ -410,6 +418,7 @@ public:
         }
         if(names_.size()>16384) names_.clear();
         if(!text.empty()) names_[id]=text;
+        else {if(nameMisses_.size()>4096)nameMisses_.clear();nameMisses_[id]=now;}
         return text;
     }
     // Decode through one specific pool layout (anchor discovery/diagnostics;
@@ -435,7 +444,7 @@ public:
         if(!Read(base_+Offsets::GWorld,world)){frame.status="World read unavailable";return frame;}
         if(world&&!Pointer(world)){frame.status="World pointer invalid";return frame;}
         frame.world=world;
-        if(world!=world_) {lifeTags_={};finalDeaths_.clear();previousPlayers_.clear();previousLocal_={};names_.clear();maps_.clear();world_=world;}
+        if(world!=world_) {lifeTags_={};finalDeaths_.clear();previousPlayers_.clear();previousLocal_={};names_.clear();nameMisses_.clear();maps_.clear();world_=world;}
         if(!world) return frame;
 
         auto controller=Controller(world);
@@ -665,6 +674,7 @@ private:
     std::unordered_map<std::uint64_t,PreviousPlayer> previousPlayers_;
     struct BoneMap {std::vector<int> parents;std::array<int,22> selected;};
     std::unordered_map<std::uint32_t,std::string> names_;
+    std::unordered_map<std::uint32_t,double> nameMisses_;
     std::unordered_map<std::uint64_t,BoneMap> maps_;
 
 

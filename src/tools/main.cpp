@@ -2810,6 +2810,78 @@ static int WatchSoundMode(int argc,char** argv){
     }
     return 0;
 }
+// --probe-life [--seconds=N]: checks the pawn-side life-tag fallback
+// (Offsets::PawnLifeTag, pawn+0x80C — the same address as the start of
+// FWDCharacterVitalityState, never verified as a tag) against the
+// live-verified PlayerState life tag (state+0x6C4) for the local player and
+// every roster player, once per second. Logs each player's first reading and
+// every change, then tallies (PlayerState tag | pawn+0x80C) pairs. Verdict:
+// the fallback is real only if pawn+0x80C decodes to the SAME vitality tag
+// as the PlayerState in every state seen (alive, critical, dead).
+static int ProbeLifeMode(int argc,char** argv){
+    int seconds=60;
+    for(int i=2;i<argc;++i)if(std::string_view(argv[i]).starts_with("--seconds="))seconds=std::atoi(argv[i]+10);
+    VmmCloser closer;
+    const std::uint64_t base=AttachGame();
+    if(!base)return 1;
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
+        [&](const auto& ranges){memory.Prefetch(ranges);});
+    namespace O=Wardogs::Offsets;
+    auto describe=[&](std::uint64_t address){
+        std::uint32_t id{};
+        if(!reader.Read(address,id))return std::string("<unreadable>");
+        if(!id)return std::string("0");
+        const auto name=reader.Name(id);
+        char buf[160];
+        std::snprintf(buf,sizeof(buf),"%s (0x%X)",name.empty()?"<no name>":name.c_str(),id);
+        return std::string(buf);
+    };
+    std::map<std::string,unsigned> tally;
+    std::unordered_map<std::uint64_t,std::string> last;
+    unsigned agree=0,disagree=0,stateOnly=0;
+    Log("Comparing PlayerState+0x%llX (verified) with pawn+0x%llX (fallback) for %d s, once per second.",
+        static_cast<unsigned long long>(O::PlayerStateLifeTag),static_cast<unsigned long long>(O::PawnLifeTag),seconds);
+    const auto deadline=Clock::now()+std::chrono::seconds(seconds);
+    double lastStatus=0;
+    while(running&&Clock::now()<deadline){
+        memory.Clear();
+        auto frame=reader.Capture(false,1000.0,true,false);
+        if(!frame.valid){
+            if(Seconds()-lastStatus>=5){Log("waiting: %s",frame.status.c_str());lastStatus=Seconds();}
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));continue;
+        }
+        std::vector<const Wardogs::Player*> all{&frame.local};
+        for(const auto& p:frame.players)all.push_back(&p);
+        for(const auto* p:all){
+            if(!p->pawn)continue;
+            const std::string stateTag=p->state?describe(p->state+O::PlayerStateLifeTag):std::string("<no state>");
+            const std::string pawnTag=describe(p->pawn+O::PawnLifeTag);
+            const std::string key=stateTag+" | "+pawnTag;
+            ++tally[key];
+            const bool stateKnown=stateTag.find("State.Player.Vitality.")!=std::string::npos;
+            const bool pawnKnown=pawnTag.find("State.Player.Vitality.")!=std::string::npos;
+            if(stateKnown&&pawnKnown)(stateTag==pawnTag?agree:disagree)++;
+            else if(stateKnown)++stateOnly;
+            auto& seen=last[p->pawn];
+            if(seen!=key){
+                Log("%s%s: state %s | pawn+0x%llX %s",p==&frame.local?"(local) ":"",p->name.empty()?"?":p->name.c_str(),
+                    stateTag.c_str(),static_cast<unsigned long long>(O::PawnLifeTag),pawnTag.c_str());
+                seen=key;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+    }
+    Log("== (PlayerState tag | pawn+0x%llX) pairs, sample counts ==",static_cast<unsigned long long>(O::PawnLifeTag));
+    for(const auto& [key,n]:tally)Log("%6u  %s",n,key.c_str());
+    Log("both decode to vitality tags: %u agree, %u disagree | state tag only (pawn+0x%llX not a vitality tag): %u",
+        agree,disagree,static_cast<unsigned long long>(O::PawnLifeTag),stateOnly);
+    if(disagree)Log("VERDICT: pawn+0x%llX contradicts the verified tag -> remove or fix the fallback.",static_cast<unsigned long long>(O::PawnLifeTag));
+    else if(agree&&!stateOnly)Log("VERDICT: pawn+0x%llX matched the verified tag in every sample -> fallback looks valid (check the pairs cover alive AND downed/dead).",static_cast<unsigned long long>(O::PawnLifeTag));
+    else if(!agree)Log("VERDICT: pawn+0x%llX never decoded to a vitality tag -> the fallback is dead code at this offset.",static_cast<unsigned long long>(O::PawnLifeTag));
+    else Log("VERDICT: mixed -> inspect the pairs above.");
+    return 0;
+}
 // --probe-weapon: one-shot weapon-resolution dump for the local player and
 // every roster player: inventory/held pointers, the ItemId gameplay tag (raw
 // id + decoded name), the held item's class name, and the Reader's resulting
@@ -4206,6 +4278,7 @@ static int Usage(){
         "--watch-visible     diff visibility fields [--seconds=N --focus=name --marks=crouch --scenes=f6|off --csv=off]",
         "--watch-sound       hunt sound/movement correlates [--seconds=N --players=N --focus=name --csv=off]",
         "--probe-weapon      one-shot weapon-resolution dump (tag + class fallback)",
+        "--probe-life        compare the pawn life-tag fallback with the verified PlayerState tag [--seconds=N]",
         "--find-keystate    locate the win32k async-key array (target-PC keybinds)",
         "--watch-keyaddr    live-watch a candidate key-state byte: 0xADDR [--seconds=N]",
         "--read-kernel      dump kernel memory for offline analysis: 0xADDR --len=N [--out=f]",
@@ -4263,6 +4336,7 @@ int main(int argc,char** argv){
     if(argc>1&&std::string_view(argv[1])=="--watch-visible") return WatchVisibleMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--watch-sound") return WatchSoundMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--probe-weapon") return ProbeWeaponMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--probe-life") return ProbeLifeMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--find-keystate") return FindKeystateMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--watch-keyaddr") return WatchKeyaddrMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--read-kernel") return ReadKernelMode(argc,argv);

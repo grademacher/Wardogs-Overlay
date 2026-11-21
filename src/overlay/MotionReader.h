@@ -226,8 +226,11 @@ public:
             std::sort(pose.indices.begin(),pose.indices.end());pose.indices.erase(std::unique(pose.indices.begin(),pose.indices.end()),pose.indices.end());
             for(int index:pose.indices) ranges.push_back({pose.array.data+std::uint64_t(index)*sizeof(Transform),sizeof(Transform)});
             ranges.push_back({p.mesh+source.poseOffset,sizeof(Array)});
-            poseMarks_[p.pawn]={p.position,0};
         }
+        // Age every mark; a player's mark resets to 0 below only once a pose
+        // actually produced bones (review 2026-11-20: resetting at queue time
+        // sent a player whose pose read then failed to the back of the
+        // rotation with no fresh skeleton).
         for(auto& entry:poseMarks_) ++entry.second.age;
         // Camera is captured in the last phase alongside the poses.
         ranges.push_back({seed.cameraManager+seed.cameraOffset,0x60});
@@ -280,6 +283,7 @@ public:
             }
             const double spine=(p.bones[0]-p.bones[5]).Length();
             p.hasBones=p.boneValid[0]&&p.boneValid[1]&&p.boneValid[2]&&p.boneValid[5]&&spine>=15&&spine<=200;
+            if(p.hasBones)poseMarks_[p.pawn]={p.position,0};
         }
         frame.status="Wardogs motion stream";return frame;
     }

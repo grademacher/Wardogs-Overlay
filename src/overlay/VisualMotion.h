@@ -239,6 +239,9 @@ public:
                 } else if(player.boneValid[bone]) player.bones[bone]=player.bones[bone]+shift;
             }
             player.position=root;
+            // Interpolation/extrapolation can validate bones the latest sample
+            // lacked; keep hasBones consistent with boneValid (review 2026-11-20).
+            player.hasBones=player.boneValid[0]&&player.boneValid[1]&&player.boneValid[2]&&player.boneValid[5];
         }
     }
     Frame SampleAt(double now,double delay,bool adaptive=false,double playbackTime=-1) const {

@@ -111,8 +111,10 @@ static void Discover(std::uint64_t base,std::stop_token stop) {
     Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},[&](const auto& ranges){memory.Prefetch(ranges);});
     while(running&&!stop.stop_requested()){
         const auto begin=Clock::now();auto opts=GetSettings();memory.Clear();
-        if(!opts.esp&&!opts.radar){Pause(std::chrono::milliseconds(100));continue;}
-        auto frame=reader.Capture(opts.esp&&opts.skeleton,opts.range,opts.esp&&(opts.names||opts.squadPanel),opts.esp&&opts.weapon);
+        // The squad panel needs the roster (and names) even with ESP and radar
+        // off — e.g. after the F6 quick-toggle hides ESP (review 2026-11-20).
+        if(!opts.esp&&!opts.radar&&!opts.squadPanel){Pause(std::chrono::milliseconds(100));continue;}
+        auto frame=reader.Capture(opts.esp&&opts.skeleton,opts.range,(opts.esp&&opts.names)||opts.squadPanel,opts.esp&&opts.weapon);
         const auto end=Clock::now();const auto elapsed=std::chrono::duration<double,std::milli>(end-begin).count();
         const bool valid=frame.valid;
         if(valid&&opts.weapon&&Seconds()-lastWeaponReport>=15){
@@ -241,7 +243,9 @@ static void Worker() {
         if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid))
             base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
         if(!base){Status("Waiting for Wardogs process / readable module");Pause(std::chrono::milliseconds(2000));continue;}
-        Dma::pid=pid;processReady=true;
+        // Write Dma::pid under the transfer lock: the render thread's camera
+        // refresh reads it inside Dma::Transfer (review 2026-11-20).
+        Dma::Transfer(true,[&]{Dma::pid=pid;});processReady=true;
         {std::lock_guard lock(stateMutex);discovery.reset();history=std::make_shared<const Wardogs::VisualMotion>();discoveryAt=discoveryMs=0;readHz=0;}
         Log("Game found: PID %lu, module 0x%llX. Waiting for a readable match...",pid,static_cast<unsigned long long>(base));
         std::jthread mapThread([base](std::stop_token stop){
@@ -350,7 +354,7 @@ static void Worker() {
         }
         processReady=false;mapThread.request_stop();slow.request_stop();mapThread.join();slow.join();
         {std::lock_guard lock(stateMutex);discovery.reset();history=std::make_shared<const Wardogs::VisualMotion>();readHz=0;}
-        Dma::pid=0;
+        Dma::Transfer(true,[&]{Dma::pid=0;});
     }
 }
 // Live grenade warning thread: continuously sweeps the level actor array for
@@ -667,11 +671,25 @@ static bool DrawMap(const Wardogs::Frame& frame,const Settings& opts,float width
     if(map.world!=frame.world||Seconds()-map.sampledAt>.25||!map.Layout(width,height))return false;
     auto draw=ImGui::GetBackgroundDrawList();
     draw->PushClipRect({float(map.left),float(map.top)},{float(map.left+map.width),float(map.top+map.height)},true);
+    // Same filter as the ESP (review 2026-11-20): squadmates always, in the
+    // squad color; with team check on, only confirmed enemies otherwise.
+    // Faction colors come from the decoded faction tag name — the numeric
+    // team byte is unverified post-season (team is always -1).
+    auto factionSlot=[](const std::string& faction){
+        std::string lower=faction;for(auto& c:lower)c=char(std::tolower(static_cast<unsigned char>(c)));
+        if(lower.find("lonestar")!=std::string::npos)return int(MapLonestar);
+        if(lower.find("valkyra")!=std::string::npos)return int(MapValkyra);
+        if(lower.find("manticore")!=std::string::npos)return int(MapManticore);
+        return int(MapUnknown);
+    };
     for(const auto& p:frame.players){
         if(p.pawn==frame.local.pawn||p.dead||(!opts.downed&&p.downed)||!p.position.Valid()||
             (p.position-frame.local.position).Length()>opts.mapRange*100.)continue;
+        const bool squad=opts.squadEsp&&IsSquadMember(frame,p);
+        if(opts.team&&!squad&&Wardogs::TeamRelation(frame.local,p)!=Wardogs::Relation::Enemy)continue;
         double x{},y{};if(!map.Project(p.position,x,y))continue;
-        int slot=MapUnknown;if(p.team>=0&&p.team<3)slot=MapLonestar+p.team;
+        int slot=squad?int(SquadColor):factionSlot(p.faction);
+        if(!squad&&slot==MapUnknown&&p.team>=0&&p.team<3)slot=MapLonestar+p.team;
         const ImVec2 point{float(x),float(y)};
         draw->AddCircleFilled(point,3.5f+float(opts.radarBlipBorder),PackedColor(opts.colors[slot]),12);
     }
@@ -1006,7 +1024,7 @@ static bool Menu(const std::string& message,float hz){
     changed|=ImGui::Checkbox("Player names",&edit.names);
     changed|=ImGui::Checkbox("Compact labels (faster)",&edit.compactLabels);
     changed|=ImGui::SliderInt("Motion update rate",&edit.motionHz,10,60,"%d Hz",ImGuiSliderFlags_AlwaysClamp);
-    if(ImGui::IsItemHovered())ImGui::SetTooltip("Player position read rate. Higher = smoother motion, more DMA load. Default 30.");
+    if(ImGui::IsItemHovered())ImGui::SetTooltip("Player position read rate. Higher = smoother motion, more DMA load. Default 60.");
     changed|=ImGui::Checkbox("Current weapon",&edit.weapon);
     changed|=ImGui::Checkbox("M map markers (experimental)",&edit.map);
     if(edit.map){
@@ -1104,7 +1122,7 @@ static bool Menu(const std::string& message,float hz){
     const auto position=ImGui::GetWindowPos(),size=ImGui::GetWindowSize();
     menuBounds={LONG(position.x),LONG(position.y),LONG(position.x+size.x),LONG(position.y+size.y)};
     ImGui::End();
-    if(changed){std::lock_guard lock(stateMutex);if(edit.skeleton!=settings.skeleton||edit.range>settings.range||edit.esp!=settings.esp||edit.radar!=settings.radar||edit.names!=settings.names||edit.weapon!=settings.weapon)rescan=true;settings=edit;}
+    if(changed){std::lock_guard lock(stateMutex);if(edit.skeleton!=settings.skeleton||edit.range>settings.range||edit.esp!=settings.esp||edit.radar!=settings.radar||edit.names!=settings.names||edit.weapon!=settings.weapon||edit.squadPanel!=settings.squadPanel)rescan=true;settings=edit;}
     return changed;
 }
 static Wardogs::Frame TestFrame(double time){
@@ -1180,7 +1198,7 @@ int main(int argc,char** argv){
     const bool overlayTest=blackTest||(argc>1&&std::string_view(argv[1])=="--overlay-test");
     expandColorsTest=argc>1&&std::string_view(argv[1])=="--colors-test";
     const bool test=radarTest||overlayTest||expandColorsTest||(argc>1&&std::string_view(argv[1])=="--self-test");
-    Log("Wardogs Lite starting. DELETE: menu | END: exit. Console output only; no log files.");
+    Log("Wardogs Lite starting. DELETE: menu | END: exit. Console output is also saved to WardogsLite-console.log.");
     const bool check=argc>1&&std::string_view(argv[1])=="--check-runtime";
     if(!test&&!Runtime()){
         if(!check)MessageBoxW(nullptr,L"A runtime library could not be loaded. See the console for the filename and Windows error.",L"Wardogs Lite",MB_ICONERROR);
@@ -1267,7 +1285,7 @@ int main(int argc,char** argv){
             frame.valid=false; // SampleInto overwrites fully; keep capacity when idle
             auto [world,pawn]=snapshots->Identity();
             const auto targetTime=playback.Advance(renderNow,snapshots->Delay(.025,true),world,pawn);
-            if(renderSettings.esp||(renderSettings.radar&&renderSettings.radarSmoothing))snapshots->SampleInto(frame,renderNow,.025,true,targetTime);
+            if(renderSettings.esp||(renderSettings.radar&&renderSettings.radarSmoothing)||renderSettings.squadPanel)snapshots->SampleInto(frame,renderNow,.025,true,targetTime);
             const auto cameraStart=Clock::now();
             RefreshCamera(frame); // project with the live view; player smoothing untouched
             profiler.Add(FrameProfiler::CameraStage,cameraStart);
