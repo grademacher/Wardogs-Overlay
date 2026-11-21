@@ -756,18 +756,16 @@ private:
             p.health=static_cast<int>(std::clamp(h.current/h.max*100.f,0.f,100.f));
         std::uint8_t bleedout{};
         const bool hasBleedout=Offsets::BleedoutByteVerified&&Read(p.pawn+Offsets::PawnVitalityState+Offsets::VitalityStateBleedoutByte,bleedout);
-        // Only accept decoded vitality tags from known tag fields. Offset 0x7FC
-        // is part of FWDCharacterVitalityState, not a proven FName source.
+        // The PlayerState tag is the only life-tag source. The pawn-side
+        // fallback (Offsets::PawnLifeTag, pawn+0x80C) was removed 2026-11-20:
+        // --probe-life read it as 0 in all 12,437 samples (alive, critical and
+        // dead players) — it is the vitality struct's start, not a tag.
         std::string life;
         auto recognized=[](const std::string& tag){return tag=="State.Player.Vitality.Dead"||tag=="State.Player.Vitality.Critical"||tag=="State.Player.Vitality.Alive";};
         if(p.state) life=Tag(p.state+Offsets::PlayerStateLifeTag);
-        if(!recognized(life)) life=Tag(p.pawn+Offsets::PawnLifeTag);
-        // Retain the exact source of the recognized life tag for fast change detection.
-        p.lifeAddress=p.state?p.state+Offsets::PlayerStateLifeTag:p.pawn+Offsets::PawnLifeTag;
-        Read(p.lifeAddress,p.lifeId);
-        for(auto address:{p.state?p.state+Offsets::PlayerStateLifeTag:0,p.pawn+Offsets::PawnLifeTag}) {
-            if(address&&Tag(address)==life&&recognized(life)) {p.lifeAddress=address;Read(address,p.lifeId);break;}
-        }
+        // Retain the tag's address for fast change detection in the motion stream.
+        p.lifeAddress=p.state?p.state+Offsets::PlayerStateLifeTag:0;
+        if(p.lifeAddress)Read(p.lifeAddress,p.lifeId);
         if(p.lifeId&&recognized(life))lifeTags_[life=="State.Player.Vitality.Alive"?0:life=="State.Player.Vitality.Critical"?1:2]=p.lifeId;
         // Name-independent tag learning: the bleedout byte plus health
         // positively identify the state a raw tag id accompanied, so remember

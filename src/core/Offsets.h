@@ -33,7 +33,7 @@ namespace Wardogs::Offsets {
     inline constexpr std::uint64_t SquadMembers = 0x01A0; // live 2026-11-15: TArray on UWDSquadComponent, count == squad size; entry type provisional (assumed PlayerState pointers — verify via the overlay 'squad N' log metric)
     inline constexpr std::uint64_t VitalityStateBleedoutByte = 0x001D; // live 2026-11-15: pawn+0x80C+0x1D flipped 0->2 at down, back at revive; enum mapping unconfirmed, gated by BleedoutByteVerified
     inline constexpr bool BleedoutByteVerified = false; // enum semantics of the new byte unknown (2 at down); tag path (PlayerStateLifeTag) is the primary discriminator
-    inline constexpr std::uint64_t PawnLifeTag = 0x80C;                // Updated from 0x7FC
+    inline constexpr std::uint64_t PawnLifeTag = 0x80C; // DISPROVEN 2026-11-20 (--probe-life: always 0 across 12,437 alive/critical/dead samples; it is the FWDCharacterVitalityState start). No longer read by the Reader; kept only for --dump-offsets reflection and --probe-life.
     inline constexpr std::uint64_t FactionComponentFaction = 0x0080; // live-verified 2026-11-13 via --find-teams: faction component -> faction object (was 0x0128 CachedFaction on build 516586)
     inline constexpr std::uint64_t FactionComponentTag = 0x0110; // fallback only; SDK 516586: UWDFactionComponent.FactionTag
     inline constexpr std::uint64_t FactionComponentTagAlt = 0x0100; // fallback only; SDK 516586: UWDFactionComponent.DefaultFactionTag
