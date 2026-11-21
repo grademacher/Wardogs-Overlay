@@ -2168,18 +2168,91 @@ static int WatchLifeMode(int argc,char** argv){
     return 0;
 }
 static std::string LowerStr(std::string s); // defined with the console-mode helpers below
+static std::uint64_t AttachGame(); // defined below, after the watch modes
+// Shared helpers for the co-op watch modes (2026-11-20).
+//
+// FrameMemory caches every page it reads until Clear(). A watch loop MUST
+// Clear() at the top of every sampling pass, or every read between clears
+// returns the same bytes. (Before 2026-11-20 --watch-visible and --watch-sound
+// cleared only at the 2 s roster refresh: 9 of every 10 samples were stale,
+// which capped the visible tick rate near 0.1 and explains the three empty
+// visibility runs; --watch-sound saw zero speed for 19 of 20 samples.)
+//
+// TargetKeys reads the TARGET PC's win32kbase async key-state array (same
+// route as the overlay's F6 ESP toggle, live-validated 2026-11-19): 64 bytes
+// at win32kbase+0x24F8C0, two bits per VK, even bit = held. The array is
+// session-private, so it is read through the game (or that session's csrss).
+struct TargetKeys {
+    DWORD pid=0;std::uint64_t array=0;
+    bool Init(DWORD gamePid){
+        std::uint64_t modBase=0;
+        VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1);
+        PVMMDLL_MAP_MODULEENTRY entry=nullptr;
+        if(VMMDLL_Map_GetModuleFromNameU(Dma::vmm,4,const_cast<char*>("win32kbase.sys"),&entry,0)&&entry)modBase=entry->vaBase;
+        if(entry)VMMDLL_MemFree(entry);
+        if(!modBase){Log("target keys: win32kbase.sys not found.");return false;}
+        auto mapsModule=[&](DWORD p){
+            std::array<std::uint8_t,2> mz{};DWORD got=0;
+            return VMMDLL_MemReadEx(Dma::vmm,p,modBase,mz.data(),2,&got,0)&&got==2&&mz[0]=='M'&&mz[1]=='Z';};
+        if(mapsModule(gamePid))pid=gamePid;
+        if(!pid){
+            DWORD gameSession=0xFFFFFFFF;
+            VMMDLL_PROCESS_INFORMATION info{};info.magic=VMMDLL_PROCESS_INFORMATION_MAGIC;info.wVersion=VMMDLL_PROCESS_INFORMATION_VERSION;info.wSize=sizeof(info);
+            SIZE_T sz=sizeof(info);
+            if(VMMDLL_ProcessGetInformation(Dma::vmm,gamePid,&info,&sz))gameSession=info.win.dwSessionId;
+            DWORD pids[1024]{};SIZE_T count=1024;
+            if(VMMDLL_PidList(Dma::vmm,pids,&count))
+                for(SIZE_T i=0;i<count&&!pid;++i){
+                    VMMDLL_PROCESS_INFORMATION pi{};pi.magic=VMMDLL_PROCESS_INFORMATION_MAGIC;pi.wVersion=VMMDLL_PROCESS_INFORMATION_VERSION;pi.wSize=sizeof(pi);
+                    SIZE_T psz=sizeof(pi);
+                    if(!VMMDLL_ProcessGetInformation(Dma::vmm,pids[i],&pi,&psz))continue;
+                    if(_stricmp(pi.szName,"csrss.exe")||pi.win.dwSessionId!=gameSession)continue;
+                    if(mapsModule(pids[i]))pid=pids[i];
+                }
+        }
+        if(!pid){Log("target keys: no same-session win32kbase view found.");return false;}
+        array=modBase+0x24F8C0;
+        Log("target keys: watching target-PC key state via pid %lu.",pid);
+        return true;
+    }
+    // -1 = read failed, else 0/1 held.
+    int Held(int vk) const {
+        if(!pid)return -1;
+        std::array<std::uint8_t,64> keys{};DWORD got=0;
+        if(!VMMDLL_MemReadEx(Dma::vmm,pid,array,keys.data(),64,&got,VMMDLL_FLAG_NOCACHE)||got!=64)return -1;
+        return (keys[vk>>2]>>((vk&3)*2))&1;
+    }
+};
+struct KeyEdge {bool held=false;bool Pressed(bool down){const bool p=down&&!held;held=down;return p;}};
+// Raw per-sample dump next to the console log, so a run whose ranking comes
+// out empty can be re-analysed offline instead of needing another co-op
+// session. Timestamped name: never overwritten by the next launch.
+static FILE* OpenCsv(const char* mode){
+    SYSTEMTIME t;GetLocalTime(&t);
+    char name[160];
+    sprintf_s(name,"WardogsTools-%s-%04u%02u%02u-%02u%02u%02u.csv",mode,t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond);
+    FILE* f=nullptr;
+    if(fopen_s(&f,name,"w")!=0)f=nullptr;
+    if(f)Log("raw samples -> %s",name);else Log("WARNING: could not open %s; no raw sample dump.",name);
+    return f;
+}
+struct CsvFile {FILE* f=nullptr;~CsvFile(){if(f)std::fclose(f);}};
+struct VmmCloser {~VmmCloser(){if(Dma::vmm){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}}};
+
 // --watch-visible: hunt for UPrimitiveComponent render-time fields, the offsets
 // behind a visibility check (a mesh that rendered recently is on someone's
-// screen). Reads a slab of each tracked enemy's SkinnedMeshComponent at ~5 Hz
+// screen). Reads a slab of each tracked player's SkinnedMeshComponent at ~5 Hz
 // and tracks which float fields keep ticking (tracking world time) vs freeze.
-// Operator marks ground truth with F8 = "looking at tracked enemies now" and
-// F9 = "tracked enemies occluded now". At the end, offsets are ranked by how
-// well their tick pattern matches the marked windows: a LastRenderTimeOnScreen
-// candidate ticks while visible and freezes while occluded. The value of a
-// confirmed candidate at a VISIBLE mark is also the world time at that moment,
-// which later anchors the UWorld->TimeSeconds search.
+//
+// Ground truth: F8/F9 on the dev PC, or --marks=crouch (the operator on the
+// TARGET PC crouches = friend VISIBLE, stands = OCCLUDED; -inv flips). Crouch
+// marks default to F6 scenario gating (--scenes=f6): F6 on the target PC
+// starts a scenario, F6 again ends it; only samples inside a scenario count,
+// so walking between positions never pollutes the stats. Samples within 1 s
+// of a scenario start or mark change are dropped (settling). The final report
+// ranks offsets, then breaks the best candidates down per scenario.
 static int WatchVisibleMode(int argc,char** argv){
-    int seconds=180,playersWanted=6;std::string focus;bool cameraMarks=false,crouchMarks=false,crouchInv=false;
+    int seconds=180,playersWanted=6,scenesArg=-1;std::string focus;bool cameraMarks=false,crouchMarks=false,crouchInv=false,csvOn=true;
     for(int i=2;i<argc;++i){
         const std::string_view arg(argv[i]);
         if(arg.starts_with("--seconds="))seconds=std::atoi(std::string(arg.substr(10)).c_str());
@@ -2188,82 +2261,84 @@ static int WatchVisibleMode(int argc,char** argv){
         if(arg=="--marks=camera")cameraMarks=true;
         if(arg=="--marks=crouch")crouchMarks=true;
         if(arg=="--marks=crouch-inv"){crouchMarks=true;crouchInv=true;}
+        if(arg=="--scenes=f6")scenesArg=1;
+        if(arg=="--scenes=off")scenesArg=0;
+        if(arg=="--csv=off")csvOn=false;
     }
-    SetConsoleCtrlHandler(ConsoleControl,TRUE);
-    Dma::vmm=OpenDma();
-    if(!Dma::vmm)return 1;
-    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
-    std::uint64_t base{};
-    for(int tries=0;running&&tries<300&&!base;++tries){
-        DWORD pid{};
-        // -norefresh: wake the process cache periodically or a game that
-        // starts after this tool is never seen.
-        if(!(tries%25))VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1);
-        if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
-            base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
-            if(base)Dma::pid=pid;
-        }
-        if(!base){if(!tries)Log("Waiting for %s ...",Wardogs::ProcessName);
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));}
+    const bool scenes=scenesArg<0?crouchMarks:scenesArg==1;
+    VmmCloser closer;
+    const std::uint64_t base=AttachGame();
+    if(!base)return 1;
+    TargetKeys keys;
+    if(scenes&&!keys.Init(Dma::pid)){
+        Log("ERROR: F6 scenario marks need the target-PC key array. Rerun with --scenes=off to count every marked sample.");
+        return 1;
     }
-    if(!base){Log("ERROR: game process not found within 60 seconds.");return 1;}
-    Log("Game found: PID %lu, module 0x%llX",Dma::pid,static_cast<unsigned long long>(base));
     Dma::FrameMemory memory;
     Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
         [&](const auto& ranges){memory.Prefetch(ranges);});
     constexpr std::uint64_t slabBase=0x100;constexpr std::size_t slabSize=0xB00; // mesh+0x100 .. +0xC00
     constexpr std::size_t slotCount=slabSize/4;
-    struct Track {std::uint64_t mesh{};std::string name;std::array<float,slotCount> values{};bool primed=false;};
+    struct Track {std::uint64_t mesh{};std::string name;std::array<float,slotCount> values{};bool primed=false;double lastSample{},distance{};};
     std::unordered_map<std::uint64_t,Track> tracks; // keyed by pawn
     // tick = value rose >0.05 since the previous sample (world time advances
     // ~0.2 per 5 Hz sample); stats aggregate per slab offset across all meshes.
     struct OffsetStat {unsigned visibleTick{},visibleTotal{},occludedTick{},occludedTotal{};float last{};};
     std::array<OffsetStat,slotCount> stats{};
-    int markState=0;bool f8Held=false,f9Held=false; // 0 unknown, 1 visible, 2 occluded
-    double lastPitch{},lastEyeZ{},maxEyeZ{},lastDistance{}; // mark telemetry for heartbeat
-    Log("Watching mesh render-time candidates for %d s on up to %d nearest enemies.",seconds,playersWanted);
-    if(cameraMarks)Log("Camera marks active (target PC): look STRAIGHT UP = visible, STRAIGHT DOWN = occluded. Marks latch; glance and return.");
-    else if(crouchMarks)Log("Crouch marks active (target PC): YOU crouch = %s, stand = %s. Self-calibrates from your standing eye height; heartbeat prints it.",
-        crouchInv?"OCCLUDED":"VISIBLE",crouchInv?"VISIBLE":"OCCLUDED");
-    else Log("Mark ground truth: F8 = tracked enemies VISIBLE | F9 = OCCLUDED. Alternate cover/open sightlines during the session.");
-    const auto deadline=Clock::now()+std::chrono::seconds(seconds);
-    double lastRoster=0,lastBeat=0;std::vector<std::uint64_t> order;
-    while(running&&Clock::now()<deadline){
-        const bool f8=(GetAsyncKeyState(VK_F8)&0x8000)!=0,f9=(GetAsyncKeyState(VK_F9)&0x8000)!=0;
-        if(f8&&!f8Held){markState=1;Log("OPERATOR MARK: visible (t=%.1f)",Seconds());}
-        if(f9&&!f9Held){markState=2;Log("OPERATOR MARK: occluded (t=%.1f)",Seconds());}
-        f8Held=f8;f9Held=f9;
+    struct Scene {int id{};double start{},end{};unsigned samples[3]{};std::vector<OffsetStat> stats;};
+    std::vector<Scene> sceneLog;
+    int markState=0; // 0 unknown, 1 visible, 2 occluded
+    KeyEdge f8Edge,f9Edge,f6Edge;
+    bool inScene=!scenes;int sceneId=0;double sceneStart=0,markChangedAt=-1e9;
+    constexpr double settle=1.0;
+    double lastPitch{},lastEyeZ{},maxEyeZ{},lastDistance{};
+    std::array<double,3> eyeRecent{}; int eyeCount=0;
+    std::uint64_t camManager=0,localPawn=0;int camOffset=-1;
+    CsvFile csv;
+    if(csvOn&&(csv.f=OpenCsv("visible"))){
+        std::fprintf(csv.f,"t,scene,inScene,counted,mark,pawn,distance_m,eye_cm");
+        for(std::size_t s=0;s<slotCount;++s)std::fprintf(csv.f,",m%03zX",s*4+slabBase);
+        std::fputc('\n',csv.f);
+    }
+    auto setMark=[&](int mark,const char* why){
+        if(!mark||mark==markState)return;
+        markState=mark;markChangedAt=Seconds();
+        Log("MARK (%s): %s (t=%.1f)%s",why,mark==1?"VISIBLE":"OCCLUDED",markChangedAt,inScene&&scenes?"":" [between scenarios]");
+    };
+    auto pollKeys=[&]{
+        if(f8Edge.Pressed((GetAsyncKeyState(VK_F8)&0x8000)!=0))setMark(1,"F8");
+        if(f9Edge.Pressed((GetAsyncKeyState(VK_F9)&0x8000)!=0))setMark(2,"F9");
+        if(!scenes)return;
+        const int f6=keys.Held(VK_F6);
+        if(f6<0||!f6Edge.Pressed(f6==1))return;
         const double now=Seconds();
+        if(!inScene){
+            inScene=true;sceneStart=now;
+            Scene s{};s.id=++sceneId;s.start=now;s.stats.resize(slotCount);sceneLog.push_back(std::move(s));
+            Log("SCENARIO %d START (t=%.1f) | mark %s | friend %.0f m",sceneId,now,
+                markState==1?"VISIBLE":markState==2?"OCCLUDED":"UNMARKED (crouch/stand first!)",lastDistance);
+        }else{
+            inScene=false;auto& s=sceneLog.back();s.end=now;
+            Log("SCENARIO %d END (t=%.1f, %.1f s) | counted samples: visible %u, occluded %u",s.id,now,now-s.start,s.samples[1],s.samples[2]);
+        }
+    };
+    Log("Watching mesh render-time candidates for %d s on up to %d players%s.",seconds,playersWanted,focus.empty()?" (nearest enemies)":" (focus)");
+    if(cameraMarks)Log("Camera marks active (target PC): look STRAIGHT UP = visible, STRAIGHT DOWN = occluded. Marks latch.");
+    else if(crouchMarks)Log("Crouch marks active (target PC): YOU crouch = %s, stand = %s. Stand once first to calibrate; heartbeat prints it.",
+        crouchInv?"OCCLUDED":"VISIBLE",crouchInv?"VISIBLE":"OCCLUDED");
+    else Log("Mark ground truth: F8 = tracked players VISIBLE | F9 = OCCLUDED.");
+    if(scenes)Log("Scenario gating ON: press F6 on the TARGET PC to start a scenario and F6 again to end it. Only in-scenario samples count (first %.0f s after a start or mark change dropped).",settle);
+    const auto deadline=Clock::now()+std::chrono::seconds(seconds);
+    double lastRoster=-100,lastBeat=0;std::vector<std::uint64_t> order;
+    while(running&&Clock::now()<deadline){
+        pollKeys();
+        const double now=Seconds();
+        memory.Clear(); // fresh pages every pass (see the note above TargetKeys)
         if(now-lastRoster>=2){ // refresh tracked set from the roster
             lastRoster=now;
-            memory.Clear();
             auto frame=reader.Capture(true,1000.0,true,false);
             if(frame.valid){
-                if(cameraMarks){
-                    // Mark via the target PC: camera pitch past ±75° latches the
-                    // mark, so scenarios never need a hand on the dev keyboard.
-                    // Sign convention unverified — the heartbeat prints pitch;
-                    // if up reads negative, flip the thresholds below.
-                    lastPitch=frame.camera.rotation.x;
-                    const int camMark=lastPitch>=75.?1:lastPitch<=-75.?2:0;
-                    if(camMark&&camMark!=markState){markState=camMark;
-                        Log("OPERATOR MARK (camera pitch %.1f): %s (t=%.1f)",lastPitch,markState==1?"visible":"occluded",Seconds());}
-                }
-                if(crouchMarks){
-                    // Mark via the local crouch state (Garrett 2026-11-17 — his
-                    // posture never affects whether the FRIEND's mesh renders,
-                    // unlike camera pitch which changes frustum culling).
-                    // Eye height = camera z above root position; crouched =
-                    // below 70% of the tallest eye height seen this session.
-                    lastEyeZ=frame.camera.location.z-frame.local.position.z;
-                    if(lastEyeZ>maxEyeZ)maxEyeZ=lastEyeZ;
-                    if(maxEyeZ>20.){
-                        const bool crouched=lastEyeZ<maxEyeZ*.7,stood=lastEyeZ>=maxEyeZ*.9;
-                        const int crouchMark=crouched?(crouchInv?2:1):stood?(crouchInv?1:2):0;
-                        if(crouchMark&&crouchMark!=markState){markState=crouchMark;
-                            Log("OPERATOR MARK (local %s, eye %.1f cm): %s (t=%.1f)",crouched?"crouched":"standing",lastEyeZ,markState==1?"visible":"occluded",Seconds());}
-                    }
-                }
+                camManager=frame.cameraManager;camOffset=frame.cameraOffset;localPawn=frame.local.pawn;
                 std::vector<const Wardogs::Player*> enemies;
                 const std::string needle=LowerStr(focus);
                 for(const auto& p:frame.players){
@@ -2282,37 +2357,91 @@ static int WatchVisibleMode(int argc,char** argv){
                     order.push_back(p->pawn);
                     auto& t=tracks[p->pawn];
                     if(t.mesh!=p->mesh){t={};t.mesh=p->mesh;} // mesh object changed: re-prime
+                    t.distance=(p->position-frame.local.position).Length()/100.;
                     if(!p->name.empty()&&p->name!=t.name){t.name=p->name;Log("tracking %s (pawn 0x%llX, mesh 0x%llX)",t.name.c_str(),
                         static_cast<unsigned long long>(p->pawn),static_cast<unsigned long long>(p->mesh));}
                 }
             }
         }
+        // Marks are read every pass (not just at roster refresh) from the
+        // camera-manager slot and local root the last capture resolved.
+        if((crouchMarks||cameraMarks)&&camManager&&camOffset>=0&&localPawn){
+            std::array<double,6> cam{}; // location xyz, rotation pitch/yaw/roll
+            Wardogs::Vector pos{};
+            if(reader.Read(camManager+std::uint64_t(camOffset)+0x10,cam)&&reader.Position(localPawn,pos)){
+                if(cameraMarks&&std::isfinite(cam[3])){
+                    lastPitch=cam[3];
+                    setMark(lastPitch>=75.?1:lastPitch<=-75.?2:0,"camera pitch");
+                }
+                if(crouchMarks&&std::isfinite(cam[2])){
+                    lastEyeZ=cam[2]-pos.z;
+                    // Standing calibration only rises on a SUSTAINED height (min
+                    // of the last 3 reads): one spike from a vault, fall or torn
+                    // read can no longer inflate it for the rest of the session.
+                    eyeRecent[eyeCount++%3]=lastEyeZ;
+                    if(eyeCount>=3){
+                        const double sustained=*std::min_element(eyeRecent.begin(),eyeRecent.end());
+                        if(sustained>20.&&sustained<250.&&sustained>maxEyeZ){
+                            if(maxEyeZ>20.&&sustained>maxEyeZ*1.1)Log("stand calibration raised %.1f -> %.1f cm",maxEyeZ,sustained);
+                            maxEyeZ=sustained;
+                        }
+                    }
+                    if(maxEyeZ>20.){
+                        const bool crouched=lastEyeZ<maxEyeZ*.7,stood=lastEyeZ>=maxEyeZ*.9;
+                        setMark(crouched?(crouchInv?2:1):stood?(crouchInv?1:2):0,crouched?"local crouched":"local standing");
+                    }
+                }
+            }
+        }
+        const bool counted=inScene&&markState!=0&&now-sceneStart>=settle&&now-markChangedAt>=settle;
         for(const auto pawn:order){
             auto it=tracks.find(pawn);
             if(it==tracks.end()||!it->second.mesh)continue;
             auto& t=it->second;
             std::array<float,slotCount> sample{};
             if(!memory.Read(t.mesh+slabBase,sample.data(),slabSize))continue;
-            if(!t.primed){t.values=sample;t.primed=true;continue;}
+            // A gap (read failure, or the player left and re-entered the tracked
+            // set) re-primes instead of comparing against stale values.
+            const bool fresh=t.primed&&now-t.lastSample<=0.6;
+            t.lastSample=now;
+            if(csv.f){
+                std::fprintf(csv.f,"%.3f,%d,%d,%d,%d,0x%llX,%.1f,%.1f",now,scenes?sceneId:0,inScene?1:0,counted&&fresh?1:0,markState,
+                    static_cast<unsigned long long>(pawn),t.distance,lastEyeZ);
+                for(const float v:sample)std::fprintf(csv.f,",%.7g",v);
+                std::fputc('\n',csv.f);
+            }
+            if(!fresh){t.values=sample;t.primed=true;continue;}
+            Scene* scene=(scenes&&inScene&&!sceneLog.empty())?&sceneLog.back():nullptr;
+            if(counted&&scene)++scene->samples[markState];
             for(std::size_t slot=0;slot<slotCount;++slot){
                 const float v=sample[slot];
                 if(!std::isfinite(v)||v<=0.f||v>1e6f)continue;
                 const bool tick=v>t.values[slot]+0.05f;
-                auto& s=stats[slot];
-                if(markState==1){++s.visibleTotal;if(tick)++s.visibleTick;}
-                else if(markState==2){++s.occludedTotal;if(tick)++s.occludedTick;}
-                if(tick)s.last=v;
+                if(tick)stats[slot].last=v;
+                if(!counted)continue;
+                for(auto* s:{&stats[slot],scene?&scene->stats[slot]:nullptr}){
+                    if(!s)continue;
+                    if(markState==1){++s->visibleTotal;if(tick)++s->visibleTick;}
+                    else{++s->occludedTotal;if(tick)++s->occludedTick;}
+                }
             }
             t.values=sample;
         }
         if(now-lastBeat>=15){
             const char* ms=markState==1?"VISIBLE":markState==2?"OCCLUDED":"unmarked";
-            if(cameraMarks)Log("heartbeat: %zu tracked | %s | pitch %.1f | friend %.0f m",order.size(),ms,lastPitch,lastDistance);
-            else if(crouchMarks)Log("heartbeat: %zu tracked | %s | eye %.1f cm (stand cal %.1f) | friend %.0f m",order.size(),ms,lastEyeZ,maxEyeZ,lastDistance);
-            else Log("heartbeat: %zu tracked | %s | F8/F9 to mark | friend %.0f m",order.size(),ms,lastDistance);
+            char scene[64];
+            if(!scenes)std::snprintf(scene,sizeof(scene),"ungated");
+            else if(inScene)std::snprintf(scene,sizeof(scene),"SCENARIO %d %.0f s",sceneId,now-sceneStart);
+            else std::snprintf(scene,sizeof(scene),"between scenarios (not counted)");
+            if(cameraMarks)Log("heartbeat: %zu tracked | %s | %s | pitch %.1f | friend %.0f m",order.size(),scene,ms,lastPitch,lastDistance);
+            else if(crouchMarks)Log("heartbeat: %zu tracked | %s | %s | eye %.1f cm (stand cal %.1f) | friend %.0f m",order.size(),scene,ms,lastEyeZ,maxEyeZ,lastDistance);
+            else Log("heartbeat: %zu tracked | %s | %s | F8/F9 to mark | friend %.0f m",order.size(),scene,ms,lastDistance);
             lastBeat=now;}
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        // 200 ms between samples, polling marks every 40 ms so a short F6 tap
+        // on the target PC is never missed.
+        for(int i=0;i<5&&running;++i){std::this_thread::sleep_for(std::chrono::milliseconds(40));pollKeys();}
     }
+    if(inScene&&scenes&&!sceneLog.empty()){sceneLog.back().end=Seconds();Log("SCENARIO %d still open at exit; closed.",sceneLog.back().id);}
     struct Ranked {std::size_t slot;double vRate,oRate;float last;};
     std::vector<Ranked> ranked;
     for(std::size_t slot=0;slot<slotCount;++slot){
@@ -2323,35 +2452,35 @@ static int WatchVisibleMode(int argc,char** argv){
     }
     std::sort(ranked.begin(),ranked.end(),[](const auto& a,const auto& b){return (a.vRate-a.oRate)>(b.vRate-b.oRate);});
     Log("== render-time candidates (mesh+offset | tick rate visible/occluded | last value ~ world time when visible) ==");
+    std::vector<Ranked> bySep;
     if(ranked.empty()){
-        // Failure diagnostics (2026-11-17: three clean-protocol runs ranked
-        // empty and we were blind as to why). Show what the slab actually did:
-        // (a) how many slots ever ticked at all, (b) top slots by visible tick
-        // rate, (c) top slots by |vRate-oRate| separation. If nothing ever
-        // ticks, the field is outside the slab or not a float; if slots tick
-        // in BOTH states, occlusion never freezes rendering (premise problem).
+        // Failure diagnostics: (a) how many slots ever ticked at all, (b) top
+        // slots by visible tick rate, (c) top slots by |vRate-oRate|. If
+        // nothing ticks, the field is outside the slab or not a float; if slots
+        // tick in BOTH states, occlusion never freezes rendering.
         unsigned everTicked=0,sampled=0;double maxVRate=0,maxORate=0;
-        std::vector<Ranked> byVisible,bySep;
+        std::vector<Ranked> byVisible;
         for(std::size_t slot=0;slot<slotCount;++slot){
             const auto& s=stats[slot];
             if(s.visibleTick+s.occludedTick>0)++everTicked;
             if(s.visibleTotal+s.occludedTotal>0)++sampled;
             if(!s.visibleTotal||!s.occludedTotal)continue;
             const double vRate=double(s.visibleTick)/s.visibleTotal,oRate=double(s.occludedTick)/s.occludedTotal;
-            if(vRate>maxVRate)maxVRate=vRate;
-            if(oRate>maxORate)maxORate=oRate;
+            maxVRate=std::max(maxVRate,vRate);maxORate=std::max(maxORate,oRate);
             byVisible.push_back({slot,vRate,oRate,s.last});
             bySep.push_back({slot,vRate,oRate,s.last});
         }
         Log("no offset separated visible from occluded (thresholds: vRate>=0.6, vRate-oRate>=0.4, >=10 samples each).");
         Log("slab activity: %u/%zu slots sampled, %u ever ticked | best vRate %.2f | best oRate %.2f",
             sampled,slotCount,everTicked,maxVRate,maxORate);
-        if(!everTicked)
+        if(!sampled)
+            Log("DIAGNOSIS: no counted samples in one or both states -> check marks%s.",scenes?" and that F6 scenarios were started (SCENARIO START lines)":"");
+        else if(!everTicked)
             Log("DIAGNOSIS: nothing in mesh+0x100..0xC00 ticked in EITHER state -> render-time field is outside this slab, not a float, or rendering never ticked it. Probe the mesh live (--probe-addr) while staring at the friend and look for climbing values.");
         else if(maxORate>=0.6)
             Log("DIAGNOSIS: slots ticked while OCCLUDED too (best oRate %.2f) -> the mesh kept rendering behind cover (shadow pass / weak occlusion culling). A LastRenderTime-style check may not exist for this game; consider the 'rendered recently' semantics pivot.",maxORate);
         else
-            Log("DIAGNOSIS: slots ticked but separation stayed under threshold -> borderline field or mixed ground truth. Inspect the tables below.");
+            Log("DIAGNOSIS: slots ticked but separation stayed under threshold -> borderline field or mixed ground truth. Inspect the tables below and the CSV.");
         std::sort(byVisible.begin(),byVisible.end(),[](const auto& a,const auto& b){return a.vRate>b.vRate;});
         std::sort(bySep.begin(),bySep.end(),[](const auto& a,const auto& b){
             return std::fabs(a.vRate-a.oRate)>std::fabs(b.vRate-b.oRate);});
@@ -2370,39 +2499,66 @@ static int WatchVisibleMode(int argc,char** argv){
     }
     for(const auto& r:ranked)
         Log("mesh+0x%03zX: %.2f / %.2f | last %.2f",r.slot*4+slabBase,r.vRate,r.oRate,r.last);
+    // Per-scenario breakdown of the best candidates: each scenario's tick rate
+    // answers its own question (phase 2 can run many scenarios in one session).
+    if(scenes&&!sceneLog.empty()){
+        const auto& cands=ranked.empty()?bySep:ranked;
+        const std::size_t n=std::min<std::size_t>(cands.size(),5);
+        if(n){
+            std::string header="scenario | mark samples V/O | ";
+            for(std::size_t i=0;i<n;++i){char h[24];std::snprintf(h,sizeof(h),"mesh+0x%03zX  ",cands[i].slot*4+slabBase);header+=h;}
+            Log("== per-scenario tick rate for the top %zu candidates (tick rate in that scenario's marked state) ==",n);
+            Log("%s",header.c_str());
+            for(const auto& sc:sceneLog){
+                std::string row;char cell[48];
+                std::snprintf(cell,sizeof(cell),"#%-3d %5.1f s | %3u/%3u | ",sc.id,sc.end-sc.start,sc.samples[1],sc.samples[2]);row+=cell;
+                for(std::size_t i=0;i<n;++i){
+                    const auto& s=sc.stats[cands[i].slot];
+                    if(s.visibleTotal&&s.occludedTotal)std::snprintf(cell,sizeof(cell),"V%.2f O%.2f  ",double(s.visibleTick)/s.visibleTotal,double(s.occludedTick)/s.occludedTotal);
+                    else if(s.visibleTotal)std::snprintf(cell,sizeof(cell),"V%.2f        ",double(s.visibleTick)/s.visibleTotal);
+                    else if(s.occludedTotal)std::snprintf(cell,sizeof(cell),"O%.2f        ",double(s.occludedTick)/s.occludedTotal);
+                    else std::snprintf(cell,sizeof(cell),"--           ");
+                    row+=cell;
+                }
+                Log("%s",row.c_str());
+            }
+        }
+        else Log("(no candidates to break down per scenario)");
+    }
     return 0;
 }
 // --watch-sound [--seconds=N] [--players=N] [--focus=name]: hunt for memory
 // correlates of audible events, the data behind the noise indicator (roadmap
-// §4). Movement needs no operator marks — velocity is computed from position
-// deltas and every sample is bucketed still (<0.5 m/s) / walk (0.5-4) /
-// sprint (>4) / air (|vz|>2). F8 marks reload-style events (noise without
-// movement; the LOCAL player can supply them solo — reload on F8). Tracked
-// players (local + focus/nearest) get a pawn slab (0x700..0xB00, covers the
-// vitality-state region) and a held-item slab (0x300..0x500, around ItemId)
-// at 10 Hz. Report: per-offset dominant byte value per speed bucket (a
-// movement-state byte separates buckets), plus fields that changed within
-// +-1 s of an F8 mark (reload-state candidates).
-static std::uint64_t AttachGame(); // defined below, after the watch modes
+// Active). Movement needs no operator marks — velocity is computed from
+// position deltas and every sample is bucketed still (<0.5 m/s) / walk
+// (0.5-4) / sprint (>4) / air (|vz|>2 m/s and steeper than a walkable slope).
+// F8 marks reload-style events (noise without movement; the LOCAL player can
+// supply them solo — reload on F8). Tracked: the local player plus up to N
+// others (focus/nearest). Each gets a pawn slab (0x700..0xB00) and a held-item
+// slab (0x300..0x500) at 10 Hz. Local and remote pawns keep SEPARATE stats: a
+// field found on the local (autonomous) pawn may not replicate to other
+// players, so anything found solo must be confirmed on the friend's pawn.
 static int WatchSoundMode(int argc,char** argv){
-    int seconds=180,playersWanted=4;std::string focus;
+    int seconds=180,playersWanted=3;std::string focus;bool csvOn=true;
     for(int i=2;i<argc;++i){
         const std::string_view arg(argv[i]);
         if(arg.starts_with("--seconds="))seconds=std::atoi(std::string(arg.substr(10)).c_str());
-        if(arg.starts_with("--players="))playersWanted=std::clamp(std::atoi(std::string(arg.substr(10)).c_str()),1,8);
+        if(arg.starts_with("--players="))playersWanted=std::clamp(std::atoi(std::string(arg.substr(10)).c_str()),0,8);
         if(arg.starts_with("--focus="))focus=std::string(arg.substr(8));
+        if(arg=="--csv=off")csvOn=false;
     }
+    VmmCloser closer;
     const std::uint64_t base=AttachGame();
     if(!base)return 1;
-    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
     Dma::FrameMemory memory;
     Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
         [&](const auto& ranges){memory.Prefetch(ranges);});
     constexpr std::uint64_t pawnBase=0x700;constexpr std::size_t pawnSize=0x400; // pawn+0x700..0xB00
     constexpr std::uint64_t heldBase=0x300;constexpr std::size_t heldSize=0x200; // held+0x300..0x500
+    constexpr std::uint32_t heldKey=0x10000u,remoteKey=0x20000u;
     struct Track {
-        std::uint64_t pawn{},held{};std::string name;bool primed=false;
-        Wardogs::Vector lastPos{};double lastPosT{};
+        std::uint64_t pawn{},held{};std::string name;bool local=false,primed=false,heldPrimed=false;
+        Wardogs::Vector lastPos{};double lastPosT{},speed{},vz{};int bucket{};
         std::array<std::uint8_t,pawnSize> pawnSlab{};
         std::array<std::uint8_t,heldSize> heldSlab{};
     };
@@ -2412,44 +2568,53 @@ static int WatchSoundMode(int argc,char** argv){
         std::array<std::unordered_map<std::uint8_t,unsigned>,4> buckets; // still/walk/sprint/air
         unsigned markChanges{},totalChanges{};std::uint8_t last{};bool primed=false;
     };
-    std::unordered_map<std::uint32_t,OffsetStat> stats; // key = slab offset; pawn offsets < 0x10000, held offsets | 0x10000
+    // key = slab offset | heldKey (held-item slab) | remoteKey (non-local pawn)
+    std::unordered_map<std::uint32_t,OffsetStat> stats;
     std::vector<double> markTimes;
-    bool f8Held=false;
-    Log("Watching sound correlates for %d s on local + up to %d tracked players.",seconds,playersWanted);
-    Log("Protocol: nobody needs to mark movement (velocity buckets self-calibrate). Press F8 at the instant of a reload/quiet noise event. Local player counts — solo runs work.");
+    KeyEdge f8Edge;
+    static constexpr const char* bucketName[4]={"still","walk","sprint","air"};
+    CsvFile csv;
+    if(csvOn&&(csv.f=OpenCsv("sound")))
+        std::fprintf(csv.f,"kind,t,pawn,local,speed_ms,vz_ms,bucket,near_mark,pawn_700_B00_hex,held_300_500_hex\n");
+    auto pollMark=[&]{
+        if(!f8Edge.Pressed((GetAsyncKeyState(VK_F8)&0x8000)!=0))return;
+        const double t=Seconds();markTimes.push_back(t);Log("OPERATOR MARK: noise event (t=%.1f)",t);
+        if(csv.f)std::fprintf(csv.f,"mark,%.3f,,,,,,,,\n",t);
+    };
+    Log("Watching sound correlates for %d s on the local player + up to %d other players.",seconds,playersWanted);
+    Log("Protocol: nobody needs to mark movement (velocity buckets self-calibrate; heartbeat prints live speed). Press F8 at the instant of a reload/quiet noise event. Solo runs work, but confirm solo finds on a remote player.");
     const auto deadline=Clock::now()+std::chrono::seconds(seconds);
-    double lastRoster=0,lastBeat=0;std::vector<std::uint64_t> order;
+    double lastRoster=-100,lastBeat=0;std::vector<std::uint64_t> order;
     while(running&&Clock::now()<deadline){
-        const bool f8=(GetAsyncKeyState(VK_F8)&0x8000)!=0;
-        if(f8&&!f8Held){markTimes.push_back(Seconds());Log("OPERATOR MARK: noise event (t=%.1f)",Seconds());}
-        f8Held=f8;
+        pollMark();
         const double now=Seconds();
+        memory.Clear(); // fresh pages every pass (see the note above TargetKeys)
         if(now-lastRoster>=2){
             lastRoster=now;
-            memory.Clear();
             auto frame=reader.Capture(false,1000.0,true,false);
             if(frame.valid){
-                std::vector<const Wardogs::Player*> wanted;
-                wanted.push_back(&frame.local); // local player: solo-capable ground truth
+                std::vector<const Wardogs::Player*> others;
                 const std::string needle=LowerStr(focus);
                 for(const auto& p:frame.players){
-                    if(p.dead||!p.pawn)continue;
+                    if(p.dead||!p.pawn||p.pawn==frame.local.pawn)continue;
                     if(!needle.empty()){
-                        if(!p.name.empty()&&LowerStr(p.name).find(needle)!=std::string::npos)wanted.push_back(&p);
+                        if(!p.name.empty()&&LowerStr(p.name).find(needle)!=std::string::npos)others.push_back(&p);
                     }
-                    else wanted.push_back(&p);
+                    else others.push_back(&p);
                 }
-                std::sort(wanted.begin()+1,wanted.end(),[&](const auto* a,const auto* b){
+                std::sort(others.begin(),others.end(),[&](const auto* a,const auto* b){
                     return (a->position-frame.local.position).Length()<(b->position-frame.local.position).Length();});
+                if(int(others.size())>playersWanted)others.resize(playersWanted);
+                std::vector<const Wardogs::Player*> wanted;
+                if(frame.local.pawn)wanted.push_back(&frame.local); // local player: solo-capable ground truth
+                wanted.insert(wanted.end(),others.begin(),others.end());
                 order.clear();
                 for(const auto* p:wanted){
-                    if(int(order.size())>=playersWanted)break;
-                    if(!p->pawn)continue;
                     order.push_back(p->pawn);
                     auto& t=tracks[p->pawn];
-                    if(t.pawn!=p->pawn){t={};t.pawn=p->pawn;}
-                    if(!p->name.empty()&&p->name!=t.name){t.name=p->name;Log("tracking %s (pawn 0x%llX)",t.name.c_str(),static_cast<unsigned long long>(p->pawn));}
-                    if(t.name.empty()&&p==&frame.local)t.name="(local)";
+                    if(!t.pawn){t.pawn=p->pawn;t.local=p==&frame.local;}
+                    const std::string label=t.local?(p->name.empty()?"(local)":p->name+" (local)"):p->name;
+                    if(!label.empty()&&label!=t.name){t.name=label;Log("tracking %s (pawn 0x%llX)",t.name.c_str(),static_cast<unsigned long long>(p->pawn));}
                 }
             }
         }
@@ -2460,52 +2625,73 @@ static int WatchSoundMode(int argc,char** argv){
             // Velocity from the mover root transform (same read the overlay uses).
             Wardogs::Vector pos{};
             if(!reader.Position(pawn,pos))continue;
+            const bool fresh=t.primed&&now-t.lastPosT<=0.6;
             double speed=0,vz=0;
-            if(t.primed&&now>t.lastPosT){
+            if(fresh&&now-t.lastPosT>=0.02){
                 const double dt=now-t.lastPosT;
                 speed=std::hypot(pos.x-t.lastPos.x,pos.y-t.lastPos.y)/dt/100.; // m/s
                 vz=(pos.z-t.lastPos.z)/dt/100.;
             }
             t.lastPos=pos;t.lastPosT=now;
-            const int bucket=std::abs(vz)>2.?3:speed>4.?2:speed>=0.5?1:0;
-            // Held item: follow swaps so a weapon switch re-primes the slab.
+            // Air = fast vertical motion steeper than a walkable slope: sprinting
+            // down a 20-degree hill (~2 m/s vertical at 6 m/s) stays "sprint".
+            const int bucket=(std::abs(vz)>2.&&std::abs(vz)>0.6*speed)?3:speed>4.?2:speed>=0.5?1:0;
+            t.speed=speed;t.vz=vz;t.bucket=bucket;
+            // Held item: follow swaps; a swap re-primes the held slab so the
+            // next sample is a baseline, not a diff against zeros.
             const auto inventory=reader.Ptr(pawn+Wardogs::Offsets::PlayerInventory);
             const auto held=inventory?reader.Ptr(inventory+Wardogs::Offsets::InventoryHeldItem):0;
-            if(held!=t.held){t.held=held;t.heldSlab.fill(0);}
+            if(held!=t.held){t.held=held;t.heldPrimed=false;}
             std::array<std::uint8_t,pawnSize> pawnSample{};
-            if(!memory.Read(pawn+pawnBase,pawnSample.data(),pawnSize))continue;
+            if(!memory.Read(pawn+pawnBase,pawnSample.data(),pawnSize)){t.primed=false;continue;}
             std::array<std::uint8_t,heldSize> heldSample{};
             const bool heldOk=held&&memory.Read(held+heldBase,heldSample.data(),heldSize);
             const bool nearMark=std::any_of(markTimes.begin(),markTimes.end(),[&](double mt){return std::abs(now-mt)<=1.0;});
-            auto slabStats=[&](const auto& sample,auto& previous,std::uint32_t keyBase){
+            const std::uint32_t who=t.local?0u:remoteKey;
+            auto slabStats=[&](const auto& sample,const auto& previous,std::uint32_t keyBase,bool compare){
                 for(std::size_t i=0;i<sample.size();++i){
-                    auto& s=stats[std::uint32_t(keyBase+i)];
-                    s.buckets[bucket][sample[i]]++;
-                    if(t.primed&&sample[i]!=previous[i]){
+                    auto& s=stats[std::uint32_t(keyBase+i)|who];
+                    if(fresh)s.buckets[bucket][sample[i]]++; // unprimed/gap samples have no valid velocity
+                    if(compare&&sample[i]!=previous[i]){
                         ++s.totalChanges;
                         if(nearMark)++s.markChanges;
                     }
                     s.last=sample[i];s.primed=true;
                 }
             };
-            slabStats(pawnSample,t.pawnSlab,std::uint32_t(pawnBase));
-            if(heldOk)slabStats(heldSample,t.heldSlab,std::uint32_t(heldBase)|0x10000u);
+            slabStats(pawnSample,t.pawnSlab,std::uint32_t(pawnBase),fresh);
+            if(heldOk)slabStats(heldSample,t.heldSlab,std::uint32_t(heldBase)|heldKey,fresh&&t.heldPrimed);
+            if(csv.f){
+                std::fprintf(csv.f,"sample,%.3f,0x%llX,%d,%.2f,%.2f,%s,%d,",now,static_cast<unsigned long long>(pawn),t.local?1:0,speed,vz,bucketName[bucket],nearMark?1:0);
+                for(const auto b:pawnSample)std::fprintf(csv.f,"%02X",b);
+                std::fputc(',',csv.f);
+                if(heldOk)for(const auto b:heldSample)std::fprintf(csv.f,"%02X",b);
+                std::fputc('\n',csv.f);
+            }
             t.pawnSlab=pawnSample;
-            if(heldOk)t.heldSlab=heldSample;
+            if(heldOk){t.heldSlab=heldSample;t.heldPrimed=true;}
             t.primed=true;
         }
         if(now-lastBeat>=15){
-            Log("heartbeat: %zu tracked | %zu marks | bucket legend: still/walk/sprint/air",order.size(),markTimes.size());
+            std::string live;
+            for(const auto pawn:order)if(auto it=tracks.find(pawn);it!=tracks.end()){
+                char cell[96];std::snprintf(cell,sizeof(cell)," | %s %.1f m/s %s",it->second.name.empty()?"?":it->second.name.c_str(),it->second.speed,bucketName[it->second.bucket]);
+                live+=cell;}
+            Log("heartbeat: %zu tracked | %zu marks%s",order.size(),markTimes.size(),live.c_str());
             lastBeat=now;}
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        for(int i=0;i<2&&running;++i){std::this_thread::sleep_for(std::chrono::milliseconds(50));pollMark();}
     }
+    auto label=[&](std::uint32_t key,char* out,std::size_t size){
+        const bool remote=key&remoteKey,heldSlab=key&heldKey;
+        std::snprintf(out,size,"%s %s+0x%03X",remote?"remote":"local ",heldSlab?"held":"pawn",key&0xFFFFu);
+    };
     // Bucket separation: an offset whose dominant value differs between still
     // and moving buckets is a movement-state candidate.
     struct Ranked {std::uint32_t offset;double score;std::array<std::pair<int,unsigned>,4> dominant;unsigned samples;};
     std::vector<Ranked> ranked;
     for(auto& [off,s]:stats){
         if(!s.primed)continue;
-        Ranked r{};r.offset=off;unsigned total=0;bool separates=false;
+        Ranked r{};r.offset=off;unsigned total=0;
         int stillVal=-1,moveVal=-1;
         for(int b=0;b<4;++b){
             int bestV=-1;unsigned bestN=0;
@@ -2516,9 +2702,10 @@ static int WatchSoundMode(int argc,char** argv){
         if(total<50)continue;
         r.samples=total;
         const bool stillVsMove=(stillVal>=0&&moveVal>=0&&stillVal!=moveVal);
-        separates=stillVsMove||(r.dominant[1].first>=0&&r.dominant[2].first>=0&&r.dominant[1].second>=10&&r.dominant[2].second>=10&&r.dominant[1].first!=r.dominant[2].first);
+        const bool separates=stillVsMove||(r.dominant[1].first>=0&&r.dominant[2].first>=0&&r.dominant[1].second>=10&&r.dominant[2].second>=10&&r.dominant[1].first!=r.dominant[2].first);
         if(!separates)continue;
-        // Score: dominance purity in the separating buckets.
+        // Score: dominance purity in the populated buckets; a state byte is
+        // near-constant within each bucket, a float byte is not.
         double purity=0;int used=0;
         for(int b=0;b<4;++b){unsigned sum=0;for(const auto& [v,n]:s.buckets[b])sum+=n;
             if(sum>=10){purity+=double(r.dominant[b].second)/sum;++used;}}
@@ -2527,13 +2714,11 @@ static int WatchSoundMode(int argc,char** argv){
     }
     std::sort(ranked.begin(),ranked.end(),[](const auto& a,const auto& b){return a.score>b.score;});
     Log("== movement-state candidates (dominant byte per bucket: still/walk/sprint/air, with counts) ==");
-    if(ranked.empty())Log("none — no byte field separated the speed buckets. Movement state may be a bitmask, a float, or outside the slabs.");
+    if(ranked.empty())Log("none — no byte field separated the speed buckets. Movement state may be a bitmask, a float, or outside the slabs (e.g. on the mover component).");
     for(std::size_t i=0;i<ranked.size()&&i<30;++i){
-        const auto& r=ranked[i];
-        const char* base_=r.offset&0x10000u?"held+":"pawn+";
-        const std::uint32_t rel=(r.offset&0x10000u)?(r.offset&0xFFFFu)+std::uint32_t(heldBase):r.offset;
-        Log("%s0x%03X: still %d(%u) walk %d(%u) sprint %d(%u) air %d(%u) | purity %.2f",
-            base_,rel,r.dominant[0].first,r.dominant[0].second,r.dominant[1].first,r.dominant[1].second,
+        const auto& r=ranked[i];char name[48];label(r.offset,name,sizeof(name));
+        Log("%s: still %d(%u) walk %d(%u) sprint %d(%u) air %d(%u) | purity %.2f",
+            name,r.dominant[0].first,r.dominant[0].second,r.dominant[1].first,r.dominant[1].second,
             r.dominant[2].first,r.dominant[2].second,r.dominant[3].first,r.dominant[3].second,r.score);
     }
     // Mark correlation: fields that changed within +-1 s of an F8 mark far more
@@ -2546,10 +2731,8 @@ static int WatchSoundMode(int argc,char** argv){
     Log("== reload/event candidates (changed within +-1 s of >=2 F8 marks; changed/total | last value) ==");
     if(marked.empty())Log(markTimes.empty()?"none — no F8 marks were given.":"none — no field correlated with the %zu marks given.",markTimes.size());
     for(std::size_t i=0;i<marked.size()&&i<30;++i){
-        const auto& m=marked[i];
-        const char* base_=m.offset&0x10000u?"held+":"pawn+";
-        const std::uint32_t rel=(m.offset&0x10000u)?(m.offset&0xFFFFu)+std::uint32_t(heldBase):m.offset;
-        Log("%s0x%03X: %u/%u | last %u",base_,rel,m.markChanges,m.totalChanges,unsigned(m.last));
+        const auto& m=marked[i];char name[48];label(m.offset,name,sizeof(name));
+        Log("%s: %u/%u | last %u",name,m.markChanges,m.totalChanges,unsigned(m.last));
     }
     return 0;
 }
@@ -3431,6 +3614,7 @@ static int WatchProjectilesMode(int argc,char** argv){
     // Post-scan candidates are promoted straight into `tracked` (see addWatch).
     const auto deadline=Clock::now()+std::chrono::seconds(seconds);
     while(running&&Clock::now()<deadline){
+        memory.Clear(); // fresh pages every pass: positions/slabs were frozen between the 2 s roster clears (fixed 2026-11-20)
         const double now=Seconds();
         const bool f8=(GetAsyncKeyState(VK_F8)&0x8000)!=0;
         if(f8&&!f8Held){
@@ -3648,6 +3832,7 @@ static int WatchSpectateMode(int argc,char** argv){
     std::unordered_map<std::uint64_t,int> nearMark; // (object<<32)|offset -> changes within 3 s of a mark
     double lastMark=-100;
     while(running&&Clock::now()<deadline){
+        memory.Clear(); // fresh pages every pass: without this every slab read returned the first sample forever (fixed 2026-11-20)
         const bool f8=(GetAsyncKeyState(VK_F8)&0x8000)!=0,f9=(GetAsyncKeyState(VK_F9)&0x8000)!=0;
         if(f8&&!f8Held){markState=1;lastMark=Seconds();Log("MARK: spectating (t=%.1f)",lastMark);}
         if(f9&&!f9Held){markState=0;lastMark=Seconds();Log("MARK: not spectating (t=%.1f)",lastMark);}
@@ -3944,8 +4129,8 @@ static int Usage(){
         "--probe-health      one-shot roster health-field dump (inline + component)",
         "--find-downed       locate downed-state fields [--seconds=N --players=N --focus=name]",
         "--verify-downed     verify the downed-state read [--seconds=N]",
-        "--watch-visible     diff visibility fields [--seconds=N --focus=name]",
-        "--watch-sound       hunt sound/movement correlates [--seconds=N --focus=name]",
+        "--watch-visible     diff visibility fields [--seconds=N --focus=name --marks=crouch --scenes=f6|off --csv=off]",
+        "--watch-sound       hunt sound/movement correlates [--seconds=N --players=N --focus=name --csv=off]",
         "--probe-weapon      one-shot weapon-resolution dump (tag + class fallback)",
         "--find-keystate    locate the win32k async-key array (target-PC keybinds)",
         "--watch-keyaddr    live-watch a candidate key-state byte: 0xADDR [--seconds=N]",

@@ -17,3 +17,6 @@ bin/WardogsLite-console.log
 WardogsLite-console.log
 WardogsTools-console.log
 bin/WardogsTools-console.log
+
+# Raw sample dumps from the watch modes
+WardogsTools-*.csv
