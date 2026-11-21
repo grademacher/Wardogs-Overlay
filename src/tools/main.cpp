@@ -2555,12 +2555,57 @@ static int WatchSoundMode(int argc,char** argv){
         [&](const auto& ranges){memory.Prefetch(ranges);});
     constexpr std::uint64_t pawnBase=0x700;constexpr std::size_t pawnSize=0x400; // pawn+0x700..0xB00
     constexpr std::uint64_t heldBase=0x300;constexpr std::size_t heldSize=0x200; // held+0x300..0x500
-    constexpr std::uint32_t heldKey=0x10000u,remoteKey=0x20000u;
+    // Movement components (2026-11-20): pawns are mover-plugin characters, so
+    // the movement mode / stance most likely lives on a component the pawn
+    // points at, not in the pawn slab. Each tracked pawn's first 0x1000 bytes
+    // are scanned once for pointers to objects whose class name contains
+    // "mover"/"movement" (movement mode, stance) or "weaponbehavior"/
+    // "actionsystem" (fire/reload/ability state; first seen live 2026-11-20 at
+    // pawn+0x780 / +0x3A8). Pool names, discovery path only; up to 6 are
+    // slabbed at comp+0x000..0x800 and reported as compN. Ordered by pawn offset, so the index
+    // means the same component on every pawn of the same class.
+    constexpr std::size_t moverSize=0x800,maxMovers=6;
+    constexpr std::uint32_t heldKey=0x10000u,remoteKey=0x20000u,moverKey=0x40000u;
+    struct Mover {std::uint32_t pawnOffset{};std::uint64_t address{};std::string cls;bool primed=false;std::array<std::uint8_t,moverSize> slab{};};
     struct Track {
         std::uint64_t pawn{},held{};std::string name;bool local=false,primed=false,heldPrimed=false;
         Wardogs::Vector lastPos{};double lastPosT{},speed{},vz{};int bucket{};
         std::array<std::uint8_t,pawnSize> pawnSlab{};
         std::array<std::uint8_t,heldSize> heldSlab{};
+        std::vector<Mover> movers;double moverScanAt=-100;
+    };
+    bool componentsListed=false;
+    auto discoverMovers=[&](Track& t){
+        t.movers.clear();
+        std::array<std::uint64_t,0x1000/8> q{};
+        if(!reader.ReadRaw(t.pawn,q.data(),sizeof(q)))return;
+        std::unordered_set<std::uint64_t> seen;
+        std::vector<std::string> listing;
+        for(std::size_t i=0;i<q.size();++i){
+            const auto p=q[i];
+            if(!Wardogs::Pointer(p)||p==t.pawn||!seen.insert(p).second)continue;
+            const auto klass=reader.Ptr(p+Wardogs::Offsets::UObjectClass);
+            if(!Wardogs::Pointer(klass))continue;
+            std::uint32_t id{};
+            if(!reader.Read(klass+0x18,id)||!id)continue;
+            const std::string cls=reader.Name(id);
+            if(cls.empty())continue;
+            char line[160];std::snprintf(line,sizeof(line),"pawn+0x%03zX -> %s",i*8,cls.c_str());listing.push_back(line);
+            const auto lower=LowerStr(cls);
+            if(t.movers.size()<maxMovers&&(lower.find("mover")!=std::string::npos||lower.find("movement")!=std::string::npos||
+               lower.find("weaponbehavior")!=std::string::npos||lower.find("actionsystem")!=std::string::npos)){
+                Mover m{};m.pawnOffset=std::uint32_t(i*8);m.address=p;m.cls=cls;t.movers.push_back(std::move(m));
+            }
+        }
+        if(!componentsListed&&!listing.empty()){ // once per run: every named object the pawn points at
+            componentsListed=true;
+            Log("-- objects referenced by %s's pawn (first 0x1000 bytes) --",t.name.empty()?"the first tracked":t.name.c_str());
+            for(const auto& l:listing)Log("  %s",l.c_str());
+        }
+        if(t.movers.empty())Log("slabbed components: none found on %s (see the listing)",t.name.c_str());
+        for(std::size_t i=0;i<t.movers.size();++i)
+            Log("slabbed component comp%zu for %s: pawn+0x%03X -> %s (0x%llX)",i,t.name.c_str(),t.movers[i].pawnOffset,
+                t.movers[i].cls.c_str(),static_cast<unsigned long long>(t.movers[i].address));
     };
     std::unordered_map<std::uint64_t,Track> tracks; // keyed by pawn
     // Per byte-offset value histograms conditioned on the speed bucket.
@@ -2575,14 +2620,22 @@ static int WatchSoundMode(int argc,char** argv){
     static constexpr const char* bucketName[4]={"still","walk","sprint","air"};
     CsvFile csv;
     if(csvOn&&(csv.f=OpenCsv("sound")))
-        std::fprintf(csv.f,"kind,t,pawn,local,speed_ms,vz_ms,bucket,near_mark,pawn_700_B00_hex,held_300_500_hex\n");
+        std::fprintf(csv.f,"kind,t,pawn,local,speed_ms,vz_ms,bucket,near_mark,pawn_700_B00_hex,held_300_500_hex,comps_000_800_hex\n");
+    // Event marks: F8 on the dev PC, or F6 on the TARGET PC (2026-11-20) so a
+    // solo player can mark their own reloads/shots without a second keyboard.
+    TargetKeys keys;KeyEdge f6Edge;
+    const bool targetMarks=keys.Init(Dma::pid);
+    if(!targetMarks)Log("target-PC F6 marks unavailable; use F8 on the dev PC.");
     auto pollMark=[&]{
-        if(!f8Edge.Pressed((GetAsyncKeyState(VK_F8)&0x8000)!=0))return;
-        const double t=Seconds();markTimes.push_back(t);Log("OPERATOR MARK: noise event (t=%.1f)",t);
-        if(csv.f)std::fprintf(csv.f,"mark,%.3f,,,,,,,,\n",t);
+        const bool dev=f8Edge.Pressed((GetAsyncKeyState(VK_F8)&0x8000)!=0);
+        int f6=targetMarks?keys.Held(VK_F6):-1;
+        const bool target=f6>=0&&f6Edge.Pressed(f6==1);
+        if(!dev&&!target)return;
+        const double t=Seconds();markTimes.push_back(t);Log("MARK (%s): noise event (t=%.1f)",dev?"F8 dev PC":"F6 target PC",t);
+        if(csv.f)std::fprintf(csv.f,"mark,%.3f,,,,,,,,,\n",t);
     };
     Log("Watching sound correlates for %d s on the local player + up to %d other players.",seconds,playersWanted);
-    Log("Protocol: nobody needs to mark movement (velocity buckets self-calibrate; heartbeat prints live speed). Press F8 at the instant of a reload/quiet noise event. Solo runs work, but confirm solo finds on a remote player.");
+    Log("Protocol: nobody needs to mark movement (velocity buckets self-calibrate; heartbeat prints live speed). Press F6 (target PC) or F8 (dev PC) at the instant of a reload/shot/noise event. Solo runs work, but confirm solo finds on a remote player.");
     const auto deadline=Clock::now()+std::chrono::seconds(seconds);
     double lastRoster=-100,lastBeat=0;std::vector<std::uint64_t> order;
     while(running&&Clock::now()<deadline){
@@ -2615,6 +2668,9 @@ static int WatchSoundMode(int argc,char** argv){
                     if(!t.pawn){t.pawn=p->pawn;t.local=p==&frame.local;}
                     const std::string label=t.local?(p->name.empty()?"(local)":p->name+" (local)"):p->name;
                     if(!label.empty()&&label!=t.name){t.name=label;Log("tracking %s (pawn 0x%llX)",t.name.c_str(),static_cast<unsigned long long>(p->pawn));}
+                    // Discover movement components on first sight; retry every
+                    // 30 s while none are found (component may not exist yet).
+                    if(t.moverScanAt<0||(t.movers.empty()&&now-t.moverScanAt>=30)){t.moverScanAt=now;discoverMovers(t);}
                 }
             }
         }
@@ -2661,13 +2717,27 @@ static int WatchSoundMode(int argc,char** argv){
             };
             slabStats(pawnSample,t.pawnSlab,std::uint32_t(pawnBase),fresh);
             if(heldOk)slabStats(heldSample,t.heldSlab,std::uint32_t(heldBase)|heldKey,fresh&&t.heldPrimed);
+            std::vector<bool> moverOk(t.movers.size());
+            std::vector<std::array<std::uint8_t,moverSize>> moverSamples(t.movers.size());
+            for(std::size_t m=0;m<t.movers.size();++m){
+                auto& mv=t.movers[m];
+                moverOk[m]=memory.Read(mv.address,moverSamples[m].data(),moverSize);
+                if(!moverOk[m]){mv.primed=false;continue;}
+                slabStats(moverSamples[m],mv.slab,moverKey|std::uint32_t(m<<20),fresh&&mv.primed);
+            }
             if(csv.f){
                 std::fprintf(csv.f,"sample,%.3f,0x%llX,%d,%.2f,%.2f,%s,%d,",now,static_cast<unsigned long long>(pawn),t.local?1:0,speed,vz,bucketName[bucket],nearMark?1:0);
                 for(const auto b:pawnSample)std::fprintf(csv.f,"%02X",b);
                 std::fputc(',',csv.f);
                 if(heldOk)for(const auto b:heldSample)std::fprintf(csv.f,"%02X",b);
+                std::fputc(',',csv.f);
+                for(std::size_t m=0;m<t.movers.size();++m){ // movers separated by '|', empty if unread
+                    if(m)std::fputc('|',csv.f);
+                    if(moverOk[m])for(const auto b:moverSamples[m])std::fprintf(csv.f,"%02X",b);
+                }
                 std::fputc('\n',csv.f);
             }
+            for(std::size_t m=0;m<t.movers.size();++m)if(moverOk[m]){t.movers[m].slab=moverSamples[m];t.movers[m].primed=true;}
             t.pawnSlab=pawnSample;
             if(heldOk){t.heldSlab=heldSample;t.heldPrimed=true;}
             t.primed=true;
@@ -2679,11 +2749,14 @@ static int WatchSoundMode(int argc,char** argv){
                 live+=cell;}
             Log("heartbeat: %zu tracked | %zu marks%s",order.size(),markTimes.size(),live.c_str());
             lastBeat=now;}
-        for(int i=0;i<2&&running;++i){std::this_thread::sleep_for(std::chrono::milliseconds(50));pollMark();}
+        for(int i=0;i<3&&running;++i){std::this_thread::sleep_for(std::chrono::milliseconds(33));pollMark();}
     }
     auto label=[&](std::uint32_t key,char* out,std::size_t size){
-        const bool remote=key&remoteKey,heldSlab=key&heldKey;
-        std::snprintf(out,size,"%s %s+0x%03X",remote?"remote":"local ",heldSlab?"held":"pawn",key&0xFFFFu);
+        const bool remote=key&remoteKey,heldSlab=key&heldKey,mover=key&moverKey;
+        char slab[16];
+        if(mover)std::snprintf(slab,sizeof(slab),"comp%u",(key>>20)&0xFu);
+        else std::snprintf(slab,sizeof(slab),"%s",heldSlab?"held":"pawn");
+        std::snprintf(out,size,"%s %s+0x%03X",remote?"remote":"local ",slab,key&0xFFFFu);
     };
     // Bucket separation: an offset whose dominant value differs between still
     // and moving buckets is a movement-state candidate.
@@ -2714,7 +2787,7 @@ static int WatchSoundMode(int argc,char** argv){
     }
     std::sort(ranked.begin(),ranked.end(),[](const auto& a,const auto& b){return a.score>b.score;});
     Log("== movement-state candidates (dominant byte per bucket: still/walk/sprint/air, with counts) ==");
-    if(ranked.empty())Log("none — no byte field separated the speed buckets. Movement state may be a bitmask, a float, or outside the slabs (e.g. on the mover component).");
+    if(ranked.empty())Log("none - no byte field separated the speed buckets. Movement state may be a bitmask, a float, or outside the slabs (e.g. on the mover component).");
     for(std::size_t i=0;i<ranked.size()&&i<30;++i){
         const auto& r=ranked[i];char name[48];label(r.offset,name,sizeof(name));
         Log("%s: still %d(%u) walk %d(%u) sprint %d(%u) air %d(%u) | purity %.2f",
@@ -2728,8 +2801,8 @@ static int WatchSoundMode(int argc,char** argv){
     for(auto& [off,s]:stats)
         if(s.markChanges>=2&&s.markChanges*4>=s.totalChanges)marked.push_back({off,s.markChanges,s.totalChanges,s.last});
     std::sort(marked.begin(),marked.end(),[](const auto& a,const auto& b){return a.markChanges>b.markChanges;});
-    Log("== reload/event candidates (changed within +-1 s of >=2 F8 marks; changed/total | last value) ==");
-    if(marked.empty())Log(markTimes.empty()?"none — no F8 marks were given.":"none — no field correlated with the %zu marks given.",markTimes.size());
+    Log("== reload/event candidates (changed within +-1 s of >=2 marks; changed/total | last value) ==");
+    if(marked.empty())Log(markTimes.empty()?"none - no marks were given.":"none - no field correlated with the %zu marks given.",markTimes.size());
     for(std::size_t i=0;i<marked.size()&&i<30;++i){
         const auto& m=marked[i];char name[48];label(m.offset,name,sizeof(name));
         Log("%s: %u/%u | last %u",name,m.markChanges,m.totalChanges,unsigned(m.last));
