@@ -2531,7 +2531,8 @@ static int WatchVisibleMode(int argc,char** argv){
 // correlates of audible events, the data behind the noise indicator (roadmap
 // Active). Movement needs no operator marks — velocity is computed from
 // position deltas and every sample is bucketed still (<0.5 m/s) / walk
-// (0.5-4) / sprint (>4) / air (|vz|>2 m/s and steeper than a walkable slope).
+// (0.5-5.2) / sprint (>5.2; measured 2026-11-20: crouch-walk ~2.7, walk ~4.4,
+// sprint ~6.1, prone ~0.8 m/s) / air (|vz|>2 m/s and steeper than a walkable slope).
 // F8 marks reload-style events (noise without movement; the LOCAL player can
 // supply them solo — reload on F8). Tracked: the local player plus up to N
 // others (focus/nearest). Each gets a pawn slab (0x700..0xB00) and a held-item
@@ -2691,7 +2692,7 @@ static int WatchSoundMode(int argc,char** argv){
             t.lastPos=pos;t.lastPosT=now;
             // Air = fast vertical motion steeper than a walkable slope: sprinting
             // down a 20-degree hill (~2 m/s vertical at 6 m/s) stays "sprint".
-            const int bucket=(std::abs(vz)>2.&&std::abs(vz)>0.6*speed)?3:speed>4.?2:speed>=0.5?1:0;
+            const int bucket=(std::abs(vz)>2.&&std::abs(vz)>0.6*speed)?3:speed>5.2?2:speed>=0.5?1:0;
             t.speed=speed;t.vz=vz;t.bucket=bucket;
             // Held item: follow swaps; a swap re-primes the held slab so the
             // next sample is a baseline, not a diff against zeros.
