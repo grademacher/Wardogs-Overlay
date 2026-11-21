@@ -17,6 +17,7 @@
 #include <set>
 #include <map>
 #include <functional>
+#include <bit>
 #include <cstring>
 #include "core/Console.h"
 #include "core/Dma.h"
@@ -2810,6 +2811,235 @@ static int WatchSoundMode(int argc,char** argv){
     }
     return 0;
 }
+// --find-clock [--seconds=N] [--radius=M] [--actors=N] (2026-11-20): solo,
+// firing-range-friendly render-time hunt. The live-match --watch-visible run
+// showed no clock-like float in mesh+0x100..0xC00, so this mode stops
+// guessing where the field is and matches VALUES instead:
+//  Phase A (~4 s): sample the World (0x1000) and GameState (0x800) slabs and
+//    find floats/doubles that rise at 1.0 per real second -> world clocks.
+//  Phase B: every 200 ms, read the clocks plus the nearest actors (local pawn
+//    included) and every mesh/primitive component they point at (0x1000
+//    each), as floats AND doubles, and count slots whose value equals a world
+//    clock (within 0.25 s, never ahead of it). Render time equals world time
+//    only while the object is being drawn, so it is "fresh" while you look at
+//    the object and goes stale when you look away; tick/animation timers stay
+//    fresh either way. Marks: F6 on the TARGET PC toggles looking/away (F8 /
+//    F9 on the dev PC also work); 1 s settling after each change.
+static int FindClockMode(int argc,char** argv){
+    int seconds=180,maxActors=12;double radius=60;
+    for(int i=2;i<argc;++i){
+        const std::string_view arg(argv[i]);
+        if(arg.starts_with("--seconds="))seconds=std::atoi(argv[i]+10);
+        if(arg.starts_with("--radius="))radius=std::atof(argv[i]+9);
+        if(arg.starts_with("--actors="))maxActors=std::clamp(std::atoi(argv[i]+9),1,40);
+    }
+    VmmCloser closer;
+    const std::uint64_t base=AttachGame();
+    if(!base)return 1;
+    TargetKeys keys;const bool targetMarks=keys.Init(Dma::pid);
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
+        [&](const auto& ranges){memory.Prefetch(ranges);});
+    namespace O=Wardogs::Offsets;
+    auto className=[&](std::uint64_t obj){
+        const auto klass=reader.Ptr(obj+O::UObjectClass);
+        std::uint32_t id{};
+        if(!klass||!reader.Read(klass+0x18,id)||!id)return std::string();
+        return reader.Name(id);
+    };
+    // ---- Phase A: world clocks ----
+    memory.Clear();
+    const auto world=reader.Ptr(base+O::GWorld);
+    if(!world){Log("ERROR: GWorld unreadable.");return 1;}
+    const auto gameState=reader.Ptr(world+O::WorldGameState);
+    struct ClockSource {const char* label;std::uint64_t obj;std::size_t size;};
+    std::vector<ClockSource> sources{{"World",world,0x1000}};
+    if(gameState)sources.push_back({"GameState",gameState,0x800});
+    std::vector<std::vector<std::vector<std::uint8_t>>> series(sources.size());
+    std::vector<double> times;
+    Log("Phase A: sampling World%s for 4 s to find world clocks...",gameState?" and GameState":"");
+    for(int k=0;k<20&&running;++k){
+        memory.Clear();
+        times.push_back(Seconds());
+        for(std::size_t s=0;s<sources.size();++s){
+            std::vector<std::uint8_t> slab(sources[s].size);
+            if(!reader.ReadRaw(sources[s].obj,slab.data(),slab.size()))slab.clear();
+            series[s].push_back(std::move(slab));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+    struct WorldClock {std::size_t source;std::size_t offset;bool isDouble;double value;};
+    std::vector<WorldClock> clocks;
+    auto valueAt=[](const std::vector<std::uint8_t>& slab,std::size_t off,bool dbl)->double{
+        if(slab.size()<off+(dbl?8:4))return std::numeric_limits<double>::quiet_NaN();
+        if(dbl){double d;std::memcpy(&d,slab.data()+off,8);return d;}
+        float f;std::memcpy(&f,slab.data()+off,4);return f;
+    };
+    for(std::size_t s=0;s<sources.size();++s)
+        for(int pass=0;pass<2;++pass){
+            const bool dbl=pass==1;
+            for(std::size_t off=0;off+(dbl?8:4)<=sources[s].size;off+=dbl?8:4){
+                int pairs=0,good=0;double last=0;
+                for(std::size_t k=1;k<times.size();++k){
+                    const double a=valueAt(series[s][k-1],off,dbl),b=valueAt(series[s][k],off,dbl),dt=times[k]-times[k-1];
+                    if(!std::isfinite(a)||!std::isfinite(b)||dt<0.05)continue;
+                    ++pairs;const double rate=(b-a)/dt;
+                    if(rate>0.9&&rate<1.1)++good;
+                    last=b;
+                }
+                if(pairs>=10&&good>=pairs*0.85&&last>1&&last<1e7)clocks.push_back({s,off,dbl,last});
+            }
+        }
+    if(clocks.empty()){Log("DIAGNOSIS: no float/double in World 0x0..0x1000 or GameState 0x0..0x800 rose at 1.0/s. Is the game paused or in a menu?");return 1;}
+    Log("== world-clock candidates (rise 0.9-1.1 per real second) ==");
+    for(std::size_t i=0;i<clocks.size()&&i<16;++i)
+        Log("  %s+0x%03zX %s = %.3f",sources[clocks[i].source].label,clocks[i].offset,clocks[i].isDouble?"double":"float ",clocks[i].value);
+    // Doubles first (UE5 world time is a double), at most 4 clocks matched against.
+    std::stable_sort(clocks.begin(),clocks.end(),[](const auto& a,const auto& b){return a.isDouble>b.isDouble;});
+    if(clocks.size()>4)clocks.resize(4);
+    for(std::size_t i=0;i<clocks.size();++i)
+        Log("matching against clock #%zu: %s+0x%03zX (%s)",i,sources[clocks[i].source].label,clocks[i].offset,clocks[i].isDouble?"double":"float");
+    // ---- Phase B: render-time search ----
+    struct Obj {std::uint64_t addr;std::size_t size;std::uint32_t cls;std::string actor;};
+    std::vector<Obj> objs;
+    std::vector<std::string> classNames;std::unordered_map<std::string,std::uint32_t> classIds;
+    auto classId=[&](const std::string& name){
+        auto it=classIds.find(name);if(it!=classIds.end())return it->second;
+        const auto id=std::uint32_t(classNames.size());classNames.push_back(name);classIds[name]=id;return id;
+    };
+    auto discover=[&]{
+        objs.clear();memory.Clear();
+        auto frame=reader.Capture(false,1000.0,false,false);
+        const auto localPawn=frame.valid?frame.local.pawn:0;
+        const auto localPos=frame.valid?frame.local.position:Wardogs::Vector{};
+        std::vector<std::pair<double,std::uint64_t>> nearby;
+        if(localPawn)nearby.push_back({0.,localPawn});
+        const auto level=reader.Ptr(world+O::WorldPersistentLevel);
+        Wardogs::Array arr{};
+        if(level&&reader.Read(level+O::LevelActors,arr)&&Wardogs::Pointer(arr.data)&&arr.count>0&&arr.count<100000&&frame.valid){
+            std::vector<std::uint64_t> actors(std::min(arr.count,20000));
+            if(reader.ReadRaw(arr.data,actors.data(),actors.size()*8)){
+                std::vector<Wardogs::Reader::Range> ranges;
+                for(const auto a:actors)if(Wardogs::Pointer(a))ranges.push_back({a+O::ActorRootComponent,8});
+                memory.Prefetch(ranges);ranges.clear();
+                std::vector<std::pair<std::uint64_t,std::uint64_t>> roots;
+                for(const auto a:actors)if(Wardogs::Pointer(a)&&a!=localPawn)if(const auto r=reader.Ptr(a+O::ActorRootComponent)){roots.push_back({a,r});ranges.push_back({r+O::SceneRelativeLocation,24});}
+                memory.Prefetch(ranges);
+                for(const auto& [a,r]:roots){
+                    Wardogs::Vector p{};
+                    if(!reader.Read(r+O::SceneRelativeLocation,p)||!p.Valid()||(p.x==0&&p.y==0&&p.z==0))continue;
+                    const double d=(p-localPos).Length()/100.;
+                    if(d<=radius)nearby.push_back({d,a});
+                }
+            }
+        }
+        std::sort(nearby.begin()+(localPawn?1:0),nearby.end());
+        if(int(nearby.size())>maxActors+1)nearby.resize(maxActors+1);
+        for(const auto& [d,a]:nearby){
+            const auto actorClass=className(a);
+            const std::string label=actorClass.empty()?"?":actorClass;
+            objs.push_back({a,0x800,classId("actor "+label),label});
+            std::array<std::uint64_t,0x1000/8> q{};
+            if(!reader.ReadRaw(a,q.data(),sizeof(q)))continue;
+            std::unordered_set<std::uint64_t> seen;int comps=0;std::string compList;
+            for(const auto p:q){
+                if(comps>=4||!Wardogs::Pointer(p)||p==a||!seen.insert(p).second)continue;
+                const auto cls=className(p);
+                const auto lower=LowerStr(cls);
+                if(lower.find("mesh")==std::string::npos&&lower.find("primitive")==std::string::npos)continue;
+                if(lower.find("asset")!=std::string::npos||lower=="skeletalmesh"||lower=="staticmesh")continue; // assets, not components
+                objs.push_back({p,0x1000,classId(cls),label});++comps;compList+=" "+cls;
+            }
+            Log("  object: %s%s at %.0f m (0x%llX)%s%s",a==localPawn?"(local) ":"",label.c_str(),d,static_cast<unsigned long long>(a),
+                comps?" | components:":"",compList.c_str());
+        }
+        Log("tracking %zu objects (%zu actors within %.0f m, max %d).",objs.size(),nearby.size(),radius,maxActors);
+    };
+    struct Stat {std::array<unsigned,3> fresh{};std::uint64_t mask{};};
+    std::unordered_map<std::uint64_t,Stat> stats; // key: cls<<32 | off<<8 | dbl<<4 | clock
+    std::unordered_map<std::uint32_t,std::array<unsigned,3>> classSamples;
+    int mark=0;double markAt=-100;KeyEdge f6Edge,f8Edge,f9Edge;
+    auto setMark=[&](int m,const char* why){
+        if(m==mark)return;mark=m;markAt=Seconds();
+        Log("MARK (%s): %s (t=%.1f)",why,m==1?"LOOKING at the objects":"looking AWAY",markAt);
+    };
+    auto pollMarks=[&]{
+        if(f8Edge.Pressed((GetAsyncKeyState(VK_F8)&0x8000)!=0))setMark(1,"F8");
+        if(f9Edge.Pressed((GetAsyncKeyState(VK_F9)&0x8000)!=0))setMark(2,"F9");
+        const int f6=targetMarks?keys.Held(VK_F6):-1;
+        if(f6>=0&&f6Edge.Pressed(f6==1))setMark(mark==1?2:1,"F6 target PC");
+    };
+    Log("Phase B: %d s. Look at the nearest NPCs/objects and press F6 (target PC) = LOOKING; turn fully away and press F6 again = AWAY; repeat every ~15 s.%s",
+        seconds,targetMarks?"":" (target-PC keys unavailable: use F8 = looking, F9 = away on the dev PC)");
+    discover();
+    const auto deadline=Clock::now()+std::chrono::seconds(seconds);
+    double lastDiscover=Seconds(),lastBeat=0;
+    while(running&&Clock::now()<deadline){
+        pollMarks();
+        const double now=Seconds();
+        if(now-lastDiscover>=20){lastDiscover=now;discover();}
+        memory.Clear();
+        std::array<double,4> W{};bool any=false;
+        for(std::size_t c=0;c<clocks.size();++c){
+            const auto& k=clocks[c];double v=std::numeric_limits<double>::quiet_NaN();
+            if(k.isDouble){double d{};if(reader.Read(sources[k.source].obj+k.offset,d))v=d;}
+            else{float f{};if(reader.Read(sources[k.source].obj+k.offset,f))v=f;}
+            W[c]=v;any|=std::isfinite(v);
+        }
+        const int bucket=(mark&&now-markAt>=1.0)?mark:0;
+        if(any)for(std::size_t i=0;i<objs.size();++i){
+            const auto& o=objs[i];
+            std::vector<std::uint8_t> slab(o.size);
+            if(!reader.ReadRaw(o.addr,slab.data(),slab.size()))continue;
+            ++classSamples[o.cls][bucket];
+            auto test=[&](std::size_t off,bool dbl,double v){
+                if(!std::isfinite(v)||v<1)return;
+                for(std::size_t c=0;c<clocks.size();++c){
+                    if(!std::isfinite(W[c]))continue;
+                    const double age=W[c]-v;
+                    if(age>=-0.05&&age<=0.25){
+                        auto& s=stats[(std::uint64_t(o.cls)<<32)|(std::uint64_t(off)<<8)|(dbl?16u:0u)|c];
+                        ++s.fresh[bucket];if(i<64)s.mask|=1ull<<i;
+                    }
+                }
+            };
+            for(std::size_t off=0;off+4<=slab.size();off+=4){float f;std::memcpy(&f,slab.data()+off,4);test(off,false,f);}
+            for(std::size_t off=0;off+8<=slab.size();off+=8){double d;std::memcpy(&d,slab.data()+off,8);test(off,true,d);}
+        }
+        if(now-lastBeat>=15){
+            Log("heartbeat: %zu objects | %s | clock #0 = %.2f",objs.size(),mark==1?"LOOKING":mark==2?"AWAY":"unmarked",W[0]);
+            lastBeat=now;}
+        for(int i=0;i<5&&running;++i){std::this_thread::sleep_for(std::chrono::milliseconds(40));pollMarks();}
+    }
+    struct Row {std::uint64_t key;double look,away,unmarked;int objects;unsigned freshTotal;};
+    std::vector<Row> rows;
+    for(const auto& [key,s]:stats){
+        const auto cls=std::uint32_t(key>>32);
+        const auto& n=classSamples[cls];
+        const unsigned total=s.fresh[0]+s.fresh[1]+s.fresh[2];
+        if(total<5)continue;
+        auto rate=[&](int b){return n[b]?double(s.fresh[b])/n[b]:-1.;};
+        rows.push_back({key,rate(1),rate(2),rate(0),int(std::popcount(s.mask)),total});
+    }
+    // Render-time candidates first: fresh while looking, stale while away.
+    std::sort(rows.begin(),rows.end(),[](const Row& a,const Row& b){
+        const double sa=(a.look>=0&&a.away>=0)?a.look-a.away:-1,sb=(b.look>=0&&b.away>=0)?b.look-b.away:-1;
+        if(sa!=sb)return sa>sb;return a.freshTotal>b.freshTotal;});
+    auto describe=[&](const Row& r){
+        const auto cls=std::uint32_t(r.key>>32);const auto off=(r.key>>8)&0xFFFFFF;const bool dbl=(r.key>>4)&1;const auto c=r.key&0xF;
+        char buf[256];
+        std::snprintf(buf,sizeof(buf),"%s+0x%03llX %s clock#%llu | fresh: looking %s away %s unmarked %s | objects %d | hits %u",
+            classNames[cls].c_str(),static_cast<unsigned long long>(off),dbl?"double":"float ",static_cast<unsigned long long>(c),
+            r.look<0?"  -  ":(std::to_string(int(r.look*100))+"%").c_str(),r.away<0?"  -  ":(std::to_string(int(r.away*100))+"%").c_str(),
+            r.unmarked<0?"  -  ":(std::to_string(int(r.unmarked*100))+"%").c_str(),r.objects,r.freshTotal);
+        return std::string(buf);
+    };
+    Log("== slots equal to a world clock (sorted: fresh while LOOKING minus fresh while AWAY) ==");
+    if(rows.empty())Log("none - no slot in the tracked actors/components ever matched a world clock.");
+    for(std::size_t i=0;i<rows.size()&&i<40;++i)Log("%s",describe(rows[i]).c_str());
+    Log("Read: a render-time field is fresh ~100%% while LOOKING and ~0%% while AWAY; a tick/animation timer is fresh in both.");
+    return 0;
+}
 // --probe-life [--seconds=N]: checks the pawn-side life-tag fallback
 // (Offsets::PawnLifeTag, pawn+0x80C — the same address as the start of
 // FWDCharacterVitalityState, never verified as a tag) against the
@@ -4279,6 +4509,7 @@ static int Usage(){
         "--watch-sound       hunt sound/movement correlates [--seconds=N --players=N --focus=name --csv=off]",
         "--probe-weapon      one-shot weapon-resolution dump (tag + class fallback)",
         "--probe-life        compare the pawn life-tag fallback with the verified PlayerState tag [--seconds=N]",
+        "--find-clock        solo render-time hunt: world clock, then fields equal to it [--seconds=N --radius=M --actors=N]",
         "--find-keystate    locate the win32k async-key array (target-PC keybinds)",
         "--watch-keyaddr    live-watch a candidate key-state byte: 0xADDR [--seconds=N]",
         "--read-kernel      dump kernel memory for offline analysis: 0xADDR --len=N [--out=f]",
@@ -4337,6 +4568,7 @@ int main(int argc,char** argv){
     if(argc>1&&std::string_view(argv[1])=="--watch-sound") return WatchSoundMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--probe-weapon") return ProbeWeaponMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--probe-life") return ProbeLifeMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--find-clock") return FindClockMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--find-keystate") return FindKeystateMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--watch-keyaddr") return WatchKeyaddrMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--read-kernel") return ReadKernelMode(argc,argv);
