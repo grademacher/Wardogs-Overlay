@@ -95,11 +95,13 @@ inline void PredictionChecks() {
         Check(p.location.x==1&&p.location.y==2&&p.location.z==3&&p.rotation.x==4&&p.rotation.y==5&&p.rotation.z==6&&p.fov==77,"single sample changed");
         Check(c.capped==0,"single sample counted as capped");
     }
-    {   // capped counts speed-cap and span-cap paths, not plain predictions
+    {   // motion faster than MaxSpeed between samples is a boundary, never
+        // extrapolated (20000 cm/s here); span cap counted, plain prediction not
         CameraPredictor c;
         for(int i=0;i<4;++i){Camera k;k.fov=90;k.location={200.*i,0,0};c.Add(1.0+i*.01,k);}
-        c.Predict(1.03+.01);
-        Check(c.capped==1,"speed cap not counted");
+        Camera p=c.Predict(1.03+.01);
+        Check(c.resets==3&&p.location.x==600,"over-MaxSpeed camera motion was extrapolated");
+        Check(c.capped==0,"reset camera counted as capped");
         CameraPredictor d;
         for(int i=0;i<4;++i){Camera k;k.fov=90;k.location={10.*i,0,0};d.Add(1.0+i*.01,k);}
         d.Predict(1.03+.01);
@@ -115,7 +117,21 @@ inline void PredictionChecks() {
         Camera p=c.Predict(1.02);
         Check(Close(p.location.x,100,1e-6),"bad-timestamp sample altered the fit");
     }
-    std::cout<<"PASS: velocity fit, capped extrapolation, camera predictor (wrap, cut reset, angular cap)\n";
+    {   // a 3 m location snap inside one 16 ms interval (seat change, camera
+        // mode switch) resets instead of streaking along the snap; prediction
+        // resumes once two post-snap samples exist
+        CameraPredictor c;
+        const double step=.016;
+        for(int i=0;i<3;++i){Camera k;k.fov=90;k.location={100.*i,0,0};c.Add(1.0+i*step,k);}
+        Camera snap;snap.fov=90;snap.location={200.+300.,0,0};c.Add(1.0+3*step,snap);
+        Check(c.resets==1,"camera snap under JumpDistance did not reset");
+        Camera p=c.Predict(1.0+3*step+.03);
+        Check(p.location.x==500,"camera extrapolated across a 3 m snap");
+        Camera next;next.fov=90;next.location={600.,0,0};c.Add(1.0+4*step,next);
+        p=c.Predict(1.0+4*step+.016);
+        Check(c.resets==1&&Close(p.location.x,600.+6250.*.016,1e-6),"camera prediction did not resume after a snap");
+    }
+    std::cout<<"PASS: velocity fit, capped extrapolation, camera predictor (wrap, cut/snap reset, angular cap)\n";
 }
 
 // PredictInto: players extrapolated to a display time, skeleton moved rigidly.
@@ -313,7 +329,54 @@ inline void PredictIntoChecks() {
             Check(stats.players==0&&std::isfinite(stats.newestAgeMs),"non-finite: stats wrong");
         }
     }
-    std::cout<<"PASS: PredictInto constant velocity, rigid stale pose, teleport/identity/life/source/removal boundaries, bone backfill, span cap, unread repair, expiry, non-finite times\n";
+    {   // a 3 m one-sample snap between 16 ms samples (vault snap, server
+        // correction) is a boundary: no extrapolation along it; prediction
+        // resumes from two post-snap samples
+        const double s=.016,speed=6250.;const Vector snap{300,0,0};
+        auto frame=[&](int i){
+            const double t=t0+i*s;Frame f=MovingFrame(t,true);f.players[0]=MovingPlayer(t,true,speed);
+            if(i>=4){auto& p=f.players[0];p.position=p.position+snap;for(auto& b:p.bones)b=b+snap;}
+            return f;
+        };
+        VisualMotion m;
+        for(int i=0;i<=4;++i)m.Push(frame(i),t0+i*s);
+        const double t4=t0+4*s;
+        Frame out;
+        auto stats=m.PredictInto(out,t4+.005,t4+.030);
+        Check(out.valid&&out.players.size()==1,"player snap: no player");
+        Check(Close(out.players[0].position.x,speed*t4+300.,1e-6),"player snap: extrapolated across a 3 m snap");
+        Check(BonesAtOffsets(out.players[0]),"player snap: bones lost their offsets");
+        Check(stats.boundaries==1&&stats.capped==0,"player snap: boundary not counted");
+        m.Push(frame(5),t0+5*s);
+        const double t5=t0+5*s;
+        stats=m.PredictInto(out,t5+.005,t5+.030);
+        Check(Close(out.players[0].position.x,speed*(t5+.030)+300.,1e-6),"player snap: prediction did not resume");
+        Check(BonesAtOffsets(out.players[0])&&stats.boundaries==0,"player snap: resumed prediction wrong");
+    }
+    {   // pose search window: a pose older than clamp(Interval()*1.5,.18,.35)
+        // before the newest sample supplies no bones; one inside it does
+        for(const auto& [posedAt,expectBones]:{std::pair{0,false},std::pair{12,true}}){
+            VisualMotion m;
+            for(int i=0;i<30;++i){const double t=t0+i*step;m.Push(MovingFrame(t,i==posedAt),t);}
+            const double last=t0+29*step;
+            Frame out;
+            m.PredictInto(out,last+.005,last+.030);
+            Check(out.valid&&out.players.size()==1&&Close(out.players[0].position.x,2000.*(last+.030),1e-6),"pose window: position inexact");
+            Check(out.players[0].hasBones==expectBones,expectBones?"pose window: pose inside the window not used":"pose window: pose older than the window used");
+            if(expectBones)Check(BonesAtOffsets(out.players[0]),"pose window: bones lost their offsets");
+        }
+    }
+    {   // an unposed player's walk stops once the fit is full and the pose
+        // window is exhausted instead of walking the whole history
+        VisualMotion m;
+        for(int i=0;i<60;++i){const double t=t0+i*step;m.Push(MovingFrame(t,false),t);}
+        const double last=t0+59*step;
+        Frame out;
+        const auto stats=m.PredictInto(out,last+.005,last+.030);
+        Check(out.valid&&out.players.size()==1&&Close(out.players[0].position.x,2000.*(last+.030),1e-6),"early stop: position inexact");
+        Check(stats.walked>0&&stats.walked<=2*20,"early stop: unposed walk visited the whole history");
+    }
+    std::cout<<"PASS: PredictInto constant velocity, rigid stale pose, teleport/snap/identity/life/source/removal boundaries, pose window, early walk stop, bone backfill, span cap, unread repair, expiry, non-finite times\n";
 }
 
 }

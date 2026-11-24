@@ -62,7 +62,11 @@ public:
         if(count>0&&!(time-samples[0].time>=.001))return;
         if(count>0){
             const Sample& prev=samples[0];
-            bool jump=(c.location-prev.camera.location).Length()>JumpDistance
+            // A move faster than MaxSpeed between consecutive samples (seat
+            // change, camera-mode switch) is a snap, not motion: reset rather
+            // than fit it. Time steps are >= 1 ms (checked above).
+            const double moved=(c.location-prev.camera.location).Length();
+            bool jump=moved>JumpDistance||moved/(time-prev.time)>MaxSpeed
                 ||std::abs(std::remainder(c.rotation.x-prev.raw.x,360.))>JumpAngle
                 ||std::abs(std::remainder(c.rotation.y-prev.raw.y,360.))>JumpAngle
                 ||std::abs(std::remainder(c.rotation.z-prev.raw.z,360.))>JumpAngle;
@@ -92,8 +96,9 @@ public:
         const double latestTime=samples[0].time;
         bool clamped=target-latestTime>MaxSpan;
         Vector velocity=Detail::Slope({location.data(),count});
-        double length=velocity.Length();
-        if(length>MaxSpeed){velocity=velocity*(MaxSpeed/length);clamped=true;}
+        // A fit that would need clamping to MaxSpeed is not trusted: hold the
+        // location still (Add already resets on per-step over-speed moves).
+        if(!(velocity.Length()<=MaxSpeed)){velocity={};clamped=true;}
         Vector angular=Detail::Slope({rotation.data(),count});
         Vector limited{Detail::Clamp(angular.x,MaxAngularSpeed),Detail::Clamp(angular.y,MaxAngularSpeed),Detail::Clamp(angular.z,MaxAngularSpeed)};
         if(limited.x!=angular.x||limited.y!=angular.y||limited.z!=angular.z)clamped=true;

@@ -11,10 +11,12 @@
 // extrapolate <=150 ms (displacement-capped) from the last two posed samples
 // while waiting for the next pose under the reader's budget rotation.
 namespace Wardogs {
-// players: roster players predicted; capped: span > MaxSpan or speed at
-// MaxSpeed; boundaries: walk stopped at a teleport/identity boundary with
-// fewer than 2 usable samples; newestAgeMs: now - newest sample.
-struct PredictStats { int players{}, capped{}, boundaries{}; double newestAgeMs{}; };
+// players: roster players predicted; capped: span > MaxSpan, or a fit over
+// MaxSpeed (held at zero velocity); boundaries: walk stopped at a teleport,
+// snap or identity boundary with fewer than 2 usable samples; newestAgeMs:
+// now - newest sample; walked: history samples visited by all walks (local
+// player included).
+struct PredictStats { int players{}, capped{}, boundaries{}; double newestAgeMs{}; int walked{}; };
 class PlaybackClock {
     double target_{},last_{};std::uint64_t world_{},pawn_{};
 public:
@@ -269,36 +271,55 @@ public:
         if(!std::isfinite(now)||!std::isfinite(target))return stats;
         stats.newestAgeMs=(now-samples_.back()->time)*1000.;
         // Walk newest->oldest through this player's own captures, bridging
-        // explicit read misses only. Removals, identity/life/source changes
-        // and jumps > JumpDistance end the walk. Returns true at a boundary.
+        // explicit read misses only. Removals, identity/life/source changes,
+        // jumps > JumpDistance and steps faster than MaxSpeed end the walk.
+        // Poses (and backfill) come only from the same window SampleInto's
+        // adaptive bone repair uses, measured from the newest sample, so the
+        // rigid offsets are never older than it. Returns true at a boundary.
+        const double newestTime=samples_.back()->time;
+        const double poseWindow=std::clamp(Interval()*1.5,.18,.35);
         auto predict=[&](Player& player,auto&& lookup)->bool {
             std::array<Prediction::TimedPosition,4> fit{};size_t count=0;
             // posed: newest posed sample on the walk; backfill: the next older
             // posed sample, which supplies bones the newest pose lacks.
-            const Player* posed=nullptr;const Player* backfill=nullptr;bool boundary=false;Vector previous{};
+            const Player* posed=nullptr;const Player* backfill=nullptr;bool boundary=false;Vector previous{};double previousTime{};
             for(auto it=samples_.rbegin();it!=samples_.rend();++it) {
                 const Sample& sample=**it;
+                // Stop once the fit is full (or the walk is past FitWindow) and
+                // the pose search has nothing left to find.
+                const bool poseOpen=newestTime-sample.time<=poseWindow;
+                if(count&&(count==fit.size()||fit[0].time-sample.time>Prediction::FitWindow)&&(backfill||!poseOpen))break;
+                ++stats.walked;
                 bool missed=false;
                 const Player* found=lookup(sample,missed);
                 if(!found){if(missed)continue;boundary=true;break;}
                 if(!SameSource(found->motion,player.motion)){boundary=true;break;}
-                if(count&&(found->position-previous).Length()>Prediction::JumpDistance){boundary=true;break;}
+                if(count) {
+                    // Jumps, and snaps faster than MaxSpeed between consecutive
+                    // used samples (seat change, vault snap, server correction),
+                    // are boundaries rather than motion to extrapolate.
+                    const double moved=(found->position-previous).Length();
+                    if(moved>Prediction::JumpDistance||moved>Prediction::MaxSpeed*(previousTime-sample.time)){boundary=true;break;}
+                }
                 if(count&&fit[0].time-sample.time>.75)break;
-                previous=found->position;
+                previous=found->position;previousTime=sample.time;
                 if(count<fit.size())fit[count++]={sample.time,found->position};
-                if(found->hasBones) {
+                if(found->hasBones&&poseOpen) {
                     if(!posed) {
                         posed=found;
                         // A complete newest pose needs no backfill.
                         if(std::all_of(posed->boneValid.begin(),posed->boneValid.end(),[](bool b){return b;}))backfill=posed;
                     } else if(!backfill) backfill=found;
                 }
-                if(count==fit.size()&&backfill)break;
             }
             if(!count)return boundary;
             const Prediction::TimedPosition& newestOwn=fit[0];
-            const Vector velocity=Prediction::FitVelocity({fit.data(),count});
-            if(&player!=&out.local&&(target-newestOwn.time>Prediction::MaxSpan||velocity.Length()>=Prediction::MaxSpeed-1e-6))++stats.capped;
+            // A fit that would need clamping to MaxSpeed is not trusted: hold
+            // the root still instead of pushing it along a snap.
+            Vector velocity=Prediction::Detail::Slope({fit.data(),count});
+            const bool untrusted=!(velocity.Length()<=Prediction::MaxSpeed);
+            if(untrusted)velocity={};
+            if(&player!=&out.local&&(target-newestOwn.time>Prediction::MaxSpan||untrusted))++stats.capped;
             const Vector root=Prediction::Extrapolate(newestOwn.position,newestOwn.time,velocity,target);
             if(posed) {
                 for(size_t bone=0;bone<22;++bone) {
