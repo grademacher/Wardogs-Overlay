@@ -104,7 +104,7 @@ static void SettingsFile(bool save) {
         value=std::clamp(value,lo,hi);
         if(save)WritePrivateProfileStringW(L"ESP",key,std::to_wstring(value).c_str(),configPath.c_str());
     };
-    number(L"MapRange",settings.mapRange,1,1000);number(L"PlayerRange",settings.range,1,1000);number(L"IndicatorRange",settings.indicatorRange,50,1000);number(L"SnaplineFreeZone",settings.snaplineFreeZone,0,1000);number(L"MotionHz",settings.motionHz,10,60);
+    number(L"MapRange",settings.mapRange,1,1000);number(L"PlayerRange",settings.range,1,1000);number(L"IndicatorRange",settings.indicatorRange,50,1000);number(L"SnaplineFreeZone",settings.snaplineFreeZone,0,1000);number(L"MotionHz",settings.motionHz,10,120);
     number(L"RadarRange",settings.radarRange,10,1000);number(L"RadarSize",settings.radarSize,160,400);number(L"RadarBlipBorder",settings.radarBlipBorder,0,6);
     number(L"RadarX",settings.radarX,0,100);number(L"RadarY",settings.radarY,0,100);
     number(L"SquadPanelX",settings.squadX,0,100);number(L"SquadPanelY",settings.squadY,0,100);
@@ -268,7 +268,7 @@ static void Worker() {
         });
         {
             Dma::MotionMemory memory;
-            Wardogs::MotionReader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},[&](const auto& r){memory.Prefetch(r);});
+            Wardogs::MotionReader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},[&](const auto& r){memory.Prefetch(r);},[&]{return memory.completedAt;});
             Wardogs::VisualMotion motion;double last=Seconds(),lastReport=0,lastProcessCheck=last,lastRescan=0,lastGoodRead=last,lastStallReport=0,lastTlbRefresh=last;
             int processMisses=0;std::string motionStatus;double readHzEma=0,cycleMsEma=0,workMsEma=0;
             while(running){
@@ -310,15 +310,19 @@ static void Worker() {
                     return std::count(p.boneValid.begin(),p.boneValid.end(),true)>=18;}):0;
                 const auto enemyCount=report?std::count_if(frame.players.begin(),frame.players.end(),[&](const auto& p){return Wardogs::TeamRelation(frame.local,p)==Wardogs::Relation::Enemy;}):0;
                 const auto friendlyCount=report?std::count_if(frame.players.begin(),frame.players.end(),[&](const auto& p){return Wardogs::TeamRelation(frame.local,p)==Wardogs::Relation::Friendly;}):0;
-                motion.Push(std::move(frame),now);
+                // Stamp the sample with when its scatter read completed, not when
+                // processing finished, so interpolation sees true sample spacing.
+                const double sampledAt=frame.captureTime>0?frame.captureTime:now;
+                motion.Push(std::move(frame),sampledAt);
                 // Publish a smoothed successful-capture rate: one failed frame
                 // must not zero the display, and cycle time includes cooldown.
-                if(fresh){const double inst=std::min(60.,1/std::max(.001,now-last));readHzEma=readHzEma>0?readHzEma*.8+inst*.2:inst;}
+                if(fresh){const double inst=std::min(120.,1/std::max(.001,now-last));readHzEma=readHzEma>0?readHzEma*.8+inst*.2:inst;}
                 // Publish one immutable snapshot; the render loop copies only the pointer.
                 {std::lock_guard lock(stateMutex);history=std::make_shared<const Wardogs::VisualMotion>(motion);readHz=float(readHzEma);}
                 if(report){
-                    Log("Reader: %.1f Hz | fresh players %zu | discovery %.0f ms | scatter batches %d / descriptors %d / bytes %zu / misses %d | cycle %.0f ms / work %.0f ms",
-                        readHzEma,count,cost,memory.batches,memory.descriptors,memory.bytes,memory.failures,cycleMsEma,workMsEma);
+                    Log("Reader: %.1f Hz | fresh players %zu | discovery %.0f ms | scatter batches %d / descriptors %d / bytes %zu / misses %d | cycle %.0f ms / work %.0f ms | pose cap hits %d",
+                        readHzEma,count,cost,memory.batches,memory.descriptors,memory.bytes,memory.failures,cycleMsEma,workMsEma,reader.poseBudgetHits);
+                    reader.poseBudgetHits=0;
                     // Squad visibility metric: Guid matches and member-array
                     // hits are counted separately so a matchmade squad that
                     // only satisfies one signal is identifiable from the log.
@@ -353,7 +357,7 @@ static void Worker() {
                     lastTlbRefresh=now;
                     Dma::Transfer(true,[&]{VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_TLB,1);});
                 }
-                const auto idle=std::chrono::duration<double,std::milli>(std::max(1000./std::clamp(opts.motionHz,10,60)-elapsed,cooldown));
+                const auto idle=std::chrono::duration<double,std::milli>(std::max(1000./std::clamp(opts.motionHz,10,120)-elapsed,cooldown));
                 const auto deadline=Clock::now()+idle;
                 while(running&&Clock::now()<deadline)std::this_thread::sleep_until(std::min(deadline,Clock::now()+std::chrono::duration<double,std::milli>(5)));
             }
@@ -1035,7 +1039,7 @@ static bool Menu(const std::string& message,float hz){
     changed|=ImGui::Checkbox("Distance",&edit.distance);ImGui::SameLine(215);changed|=ImGui::Checkbox("Team check",&edit.team);
     changed|=ImGui::Checkbox("Player names",&edit.names);
     changed|=ImGui::Checkbox("Compact labels (faster)",&edit.compactLabels);
-    changed|=ImGui::SliderInt("Motion update rate",&edit.motionHz,10,60,"%d Hz",ImGuiSliderFlags_AlwaysClamp);
+    changed|=ImGui::SliderInt("Motion update rate",&edit.motionHz,10,120,"%d Hz",ImGuiSliderFlags_AlwaysClamp);
     if(ImGui::IsItemHovered())ImGui::SetTooltip("Player position read rate. Higher = smoother motion, more DMA load. Default 60.");
     changed|=ImGui::Checkbox("Current weapon",&edit.weapon);
     changed|=ImGui::Checkbox("M map markers (experimental)",&edit.map);

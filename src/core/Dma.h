@@ -123,9 +123,12 @@ template<class Fn> void Transfer(bool motion,Fn&& fn) {
 	public:
 		int batches{}, failures{}, requests{}, descriptors{}, transferFailures{};
         double waitMs{},transferMs{};
+        // Steady-clock seconds (as Seconds()) right after the last
+        // VMMDLL_Scatter_ExecuteRead returned; 0 until a batch executes.
+        double completedAt{};
 		std::size_t bytes{};
 		~MotionMemory() { if (handle) VMMDLL_Scatter_CloseHandle(handle); }
-		void Clear() { blocks.clear(); batches = failures = requests = descriptors = transferFailures = 0; bytes = 0; waitMs=transferMs=0; }
+		void Clear() { blocks.clear(); batches = failures = requests = descriptors = transferFailures = 0; bytes = 0; waitMs=transferMs=completedAt=0; }
 
 		void Prefetch(std::vector<Wardogs::Reader::Range> ranges) {
 			if (!handle) { ++failures; ++transferFailures; return; }
@@ -162,6 +165,7 @@ template<class Fn> void Transfer(bool motion,Fn&& fn) {
                     const auto begin=std::chrono::steady_clock::now();
                     waitMs+=std::chrono::duration<double,std::milli>(begin-waiting).count();
                     if(!VMMDLL_Scatter_ExecuteRead(handle)){++failures;++transferFailures;}
+                    completedAt=std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
                     transferMs+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
                 });
             }

@@ -219,7 +219,7 @@ static void ReuseBenchmark(){
 }
 int main(){
     try{
-        Differential();PoseInterpolationChecks();RadarChecks();OptimizationTests::ProjectionChecks();OptimizationTests::BufferChecks();OptimizationTests::PolicyChecks();OptimizationTests::ProjectionBenchmark();
+        Differential();PoseInterpolationChecks();RadarChecks();OptimizationTests::ProjectionChecks();OptimizationTests::SinglePhaseChecks();OptimizationTests::PolicyChecks();OptimizationTests::ProjectionBenchmark();
         OptimizationTests::LifeChecks();OptimizationTests::RelationChecks();OptimizationTests::Utf8Checks();OptimizationTests::WeaponChecks();OptimizationTests::DiscoveryChecks();
         OptimizationTests::DumpTests::DumperChecks();
         OptimizationTests::AnchorsTests::AnchorsChecks();

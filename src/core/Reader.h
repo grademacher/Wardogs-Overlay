@@ -318,6 +318,9 @@ struct Frame {
     // Only read failures, never confirmed removals or unknown life transitions.
     std::vector<Player> unreadPlayers;
     int identityRejects{},lifeRejects{};
+    // Steady-clock seconds (as Seconds()) when the capture's scatter read
+    // completed; 0 when unknown. The interpolation buffer stamps samples with it.
+    double captureTime{};
     int slots{};
     bool valid=false;
     bool resetVisual=false; // positively observed world/possession change
