@@ -51,7 +51,7 @@ struct Memory {
     std::map<std::uint64_t,std::vector<std::uint8_t>> data;
     std::vector<std::vector<Reader::Range>> batches;
     std::uint64_t failAddress{};int failPhase{};
-    double completedAt{}; // injected scatter completion clock (Frame::captureTime)
+    double sampledAt{}; // injected scatter sample clock (Frame::captureTime)
     // Strict mode models MotionMemory: a read outside every range of the latest
     // batch fails and is counted, so a field the capture forgot to queue (or
     // queued in another batch) is a test failure, not a silent fake success.
@@ -174,7 +174,7 @@ inline void SinglePhaseChecks(){
     for(int count:{1,12,50}){
         Memory original,optimized;const Frame seed=MotionScene(original,count,base);optimized.data=original.data;optimized.strict=true;
         BaselineMotionReader old(base,[&](auto a,auto p,auto n){return original.Read(a,p,n);},[&](const auto& ranges){original.batches.push_back(ranges);});
-        MotionReader current(base,[&](auto a,auto p,auto n){return optimized.Read(a,p,n);},[&](const auto& ranges){optimized.batches.push_back(ranges);},[&]{return optimized.completedAt;});
+        MotionReader current(base,[&](auto a,auto p,auto n){return optimized.Read(a,p,n);},[&](const auto& ranges){optimized.batches.push_back(ranges);},[&]{return optimized.sampledAt;});
         bool cold=true;
         for(int i=0;i<72;++i){
             auto input=seed;
@@ -182,12 +182,12 @@ inline void SinglePhaseChecks(){
             fault(i,original,input);
             // The baseline's phase-3 header re-read is this reader's only batch.
             optimized.failAddress=original.failAddress;optimized.failPhase=original.failPhase?1:0;
-            optimized.completedAt=1000.+i;
+            optimized.sampledAt=1000.+i;
             const bool bones=i%9!=4;
             const auto before=old.Capture(input,bones,1000),after=current.Capture(input,CompatibilityPolicy(bones));
             Check(optimized.batches.size()==1,"scatter phase count: capture must issue exactly one prefetch batch");
             Check(optimized.strayReads==0,"capture read a field outside its single batch");
-            if(after.valid)Check(after.captureTime==optimized.completedAt,"captureTime must equal the scatter completion time");
+            if(after.valid)Check(after.captureTime==optimized.sampledAt,"captureTime must equal the scatter sample time");
             if(cold&&after.valid){
                 CompareFrames(WithoutBones(before),after);
                 Check(std::none_of(after.players.begin(),after.players.end(),[](const auto& p){return p.hasBones;}),"first capture after a cache reset must be unposed");
@@ -243,7 +243,7 @@ inline void SinglePhaseChecks(){
         for(int j=0;j<22;++j){Transform bone;bone.translation={0,0,95.-j*5.};rig.memory.Put(array.data+j*sizeof(Transform),bone);}
         const auto changed=rig.Capture(rig.seed,policy);
         Check(changed.valid&&changed.players.size()==12&&posed(changed)==11&&!changed.players[4].hasBones,"header change must unpose exactly that player for one capture");
-        Check(changed.captureTime==0,"captureTime must be 0 without a completion clock");
+        Check(changed.captureTime==0,"captureTime must be 0 without a sample clock");
         const auto rebuilt=rig.Capture(rig.seed,policy);
         Check(posed(rebuilt)==12,"header change must re-pose on the next capture");
         Check(rebuilt.players[4].bones[0].z==95.&&rebuilt.players[3].bones[0].z==90.,"bones must come from the new pose array");
@@ -331,16 +331,24 @@ inline void SinglePhaseChecks(){
         const auto served=rig.Capture(dead,policy);
         Check(find(revived,target.pawn)->hasBones||find(served,target.pawn)->hasBones,"revived player must be posed within two captures despite a dead seed");
     }
-    // Byte cap: 130 warm poses (~2.2 KB each) exceed PoseByteCap. The capture
-    // counts one hit and the rotation serves the dropped players next.
+    // Byte cap: 1 MB holds ~470 warm poses (~2.2 KB each), so 130 (and a
+    // 5-6 KB local-space roster of ~150) fit; 500 exceed it. The capture counts
+    // one hit and the rotation serves the dropped players next.
     {
         MotionRig rig(130,base);
         rig.Capture(rig.seed,policy);
+        Check(posed(rig.Capture(rig.seed,policy))==130&&rig.reader.poseBudgetHits==0,"130 warm poses must fit the byte cap");
+        Check(MotionReader::PoseByteCap>=150*6*1024,"byte cap must fit ~150 local-space poses");
+    }
+    {
+        constexpr int many=500;
+        MotionRig rig(many,base);
+        rig.Capture(rig.seed,policy);
         Check(rig.reader.poseBudgetHits==0,"pose headers alone must fit the byte cap");
         const auto capped=rig.Capture(rig.seed,policy);
-        Check(rig.reader.poseBudgetHits==1&&posed(capped)>0&&posed(capped)<130,"byte cap must drop some poses and count one hit");
+        Check(rig.reader.poseBudgetHits==1&&posed(capped)>0&&posed(capped)<many,"byte cap must drop some poses and count one hit");
         const auto next=rig.Capture(rig.seed,policy);
-        for(std::size_t i=0;i<130;++i)Check(capped.players[i].hasBones||next.players[i].hasBones,"pose rotation must serve players dropped by the byte cap");
+        for(std::size_t i=0;i<many;++i)Check(capped.players[i].hasBones||next.players[i].hasBones,"pose rotation must serve players dropped by the byte cap");
     }
     std::cout<<"PASS: single-scatter captures ("<<compared<<" match baseline incl. partial failures, disabled bones and world resets; "<<rosterCompared
         <<" exact + rest bone-less across roster changes; no read outside the batch; header, identity, mesh and bone-map changes revalidate the pose cache; eligibility follows fresh position and life)\n";

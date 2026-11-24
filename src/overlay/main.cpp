@@ -270,7 +270,7 @@ static void Worker() {
         });
         {
             Dma::MotionMemory memory;
-            Wardogs::MotionReader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},[&](const auto& r){memory.Prefetch(r);},[&]{return memory.completedAt;});
+            Wardogs::MotionReader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},[&](const auto& r){memory.Prefetch(r);},[&]{return memory.sampledAt;});
             Wardogs::VisualMotion motion;double last=Seconds(),lastReport=0,lastProcessCheck=last,lastRescan=0,lastGoodRead=last,lastStallReport=0,lastTlbRefresh=last;
             int processMisses=0;std::string motionStatus;double readHzEma=0,cycleMsEma=0,workMsEma=0;
             while(running){
@@ -772,16 +772,18 @@ struct MotionView {
 };
 // Freshness telemetry, logged every 15 s: averages over frames that predicted,
 // sums of capped/boundary players, and camera predictor deltas for the window.
+// Camera reads: live-camera device attempts and how many were skipped because
+// the device was busy (TryTransfer); the camera stage p95 is in the Frame line.
 struct FreshnessTelemetry {
-    double windowStart=0,ageSum=0;long long playerSum=0;int frames=0,capped=0,boundaries=0,cameraResets=0,cameraCapped=0;
+    double windowStart=0,ageSum=0;long long playerSum=0;int frames=0,capped=0,boundaries=0,cameraResets=0,cameraCapped=0,cameraAttempts=0,cameraBusy=0;
     void Add(const Wardogs::PredictStats& s){++frames;ageSum+=s.newestAgeMs;playerSum+=s.players;capped+=s.capped;boundaries+=s.boundaries;}
-    void Report(double now,int latencyMs,const Wardogs::Prediction::CameraPredictor& camera){
-        if(!windowStart){windowStart=now;cameraResets=camera.resets;cameraCapped=camera.capped;return;}
+    void Report(double now,int latencyMs,const Wardogs::Prediction::CameraPredictor& camera,int attempts,int busy){
+        if(!windowStart){windowStart=now;cameraResets=camera.resets;cameraCapped=camera.capped;cameraAttempts=attempts;cameraBusy=busy;return;}
         if(now-windowStart<15)return;
         const double age=frames?ageSum/frames:0;const int players=frames?int(std::lround(double(playerSum)/frames)):0;
-        Log("Freshness: comp %d ms | newest capture age %.1f ms | players %d | capped %d | boundaries %d | camera resets %d capped %d",
-            latencyMs,age,players,capped,boundaries,camera.resets-cameraResets,camera.capped-cameraCapped);
-        ageSum=0;playerSum=0;frames=capped=boundaries=0;cameraResets=camera.resets;cameraCapped=camera.capped;windowStart=now;
+        Log("Freshness: comp %d ms | newest capture age %.1f ms | players %d | capped %d | boundaries %d | camera resets %d capped %d | camera reads %d skipped busy %d",
+            latencyMs,age,players,capped,boundaries,camera.resets-cameraResets,camera.capped-cameraCapped,attempts-cameraAttempts,busy-cameraBusy);
+        ageSum=0;playerSum=0;frames=capped=boundaries=0;cameraResets=camera.resets;cameraCapped=camera.capped;cameraAttempts=attempts;cameraBusy=busy;windowStart=now;
     }
 };
 static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,float height){
@@ -1264,17 +1266,23 @@ static bool CapturePng(const std::filesystem::path& path,bool opaque=false){
 // just the camera block right before drawing and project with the freshest
 // view; player interpolation is untouched. Any failure keeps the streamed
 // camera for this frame. Returns true only for a real, valid read (into
-// 'camera', with 'readTime' = when the transfer completed; the device lock can
-// delay it a few ms); rate-limited skips and failures return false.
+// 'camera', with 'readTime' = when the transfer completed); rate-limited skips,
+// busy-device skips and failures return false. The device lock is only tried,
+// never waited on: blocking behind the motion scatter (several ms) can push
+// the frame past vsync, while a skipped read is harmless (the camera predictor
+// continues and falls back to the streamed camera after MaxSpan).
+// Device attempts and busy-device skips are counted for the Freshness log.
+static int cameraReadAttempts=0,cameraBusySkips=0;
 static bool RefreshCamera(const Wardogs::Frame& frame,Wardogs::Camera& camera,double& readTime) {
     if(!frame.valid||!processReady.load()||!Wardogs::Pointer(frame.cameraManager)||frame.cameraOffset<0)return false;
     static double lastRefresh=0;const double now=Seconds();
     if(now-lastRefresh<0.005)return false; // never let the GUI loop outpace the device
     std::array<std::uint8_t,0x60> data{};DWORD got{};bool ok=false;
-    Dma::Transfer(true,[&]{
+    ++cameraReadAttempts;
+    if(!Dma::TryTransfer([&]{
         if(!Dma::vmm||!Dma::pid)return;
         ok=VMMDLL_MemReadEx(Dma::vmm,Dma::pid,frame.cameraManager+frame.cameraOffset,data.data(),DWORD(data.size()),&got,VMMDLL_FLAG_NOCACHE)&&got==DWORD(data.size());
-    });
+    })){++cameraBusySkips;return false;}
     const double completed=Seconds();
     if(!ok)return false;
     lastRefresh=now;
@@ -1399,7 +1407,7 @@ int main(int argc,char** argv){
             Wardogs::Camera live{};double liveTime{};const bool fresh=RefreshCamera(frame,live,liveTime);
             motionView.Project(frame,renderNow,latencyMs,fresh?&live:nullptr,liveTime);
             profiler.Add(FrameProfiler::CameraStage,cameraStart);
-            freshness.Report(renderNow,latencyMs,motionView.camera);
+            freshness.Report(renderNow,latencyMs,motionView.camera,cameraReadAttempts,cameraBusySkips);
         }
         if(radarTest){
             frame.players.resize(8);frame.camera.rotation.y=45.;

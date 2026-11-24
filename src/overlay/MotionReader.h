@@ -10,7 +10,7 @@ namespace Wardogs {
 class MotionReader {
     Reader::ReadFn read_;
     Reader::PrefetchFn prefetch_;
-    std::function<double()> completedAt_;
+    std::function<double()> sampledAt_;
     std::uint64_t base_,world_{};
     // Priority pose rotation state: each pawn's last posed position and how
     // many captures ago it was posed. Aging guarantees no one starves; the
@@ -127,11 +127,13 @@ class MotionReader {
 public:
     // Upper bound on pose bytes (headers, component transforms and cached bone
     // transforms) queued in one capture. Above it the lowest-priority players
-    // keep position, health and life but get no pose this capture.
-    static constexpr std::size_t PoseByteCap=256*1024;
+    // keep position, health and life but get no pose this capture. 1 MB: a
+    // local-space (0xA08) pose with ancestors is ~5-6 KB, so 256 KB capped a
+    // routine roster at ~45 posed players; 1 MB fits ~150-180 of them.
+    static constexpr std::size_t PoseByteCap=1024*1024;
     // Captures where PoseByteCap dropped poses; the worker logs and resets it.
     int poseBudgetHits{};
-    MotionReader(std::uint64_t base,Reader::ReadFn read,Reader::PrefetchFn prefetch,std::function<double()> completedAt={}):read_(std::move(read)),prefetch_(std::move(prefetch)),completedAt_(std::move(completedAt)),base_(base){}
+    MotionReader(std::uint64_t base,Reader::ReadFn read,Reader::PrefetchFn prefetch,std::function<double()> sampledAt={}):read_(std::move(read)),prefetch_(std::move(prefetch)),sampledAt_(std::move(sampledAt)),base_(base){}
     Frame Capture(const Frame& seed,const DrawPolicy& policy) {
         if(!seed.valid||!seed.local.motion||!Pointer(seed.controller)||!Pointer(seed.cameraManager)||seed.cameraOffset<0) return {};
         if(world_!=seed.world){lastLife_.clear();poseMarks_.clear();poseCache_.clear();lastSeen_.clear();hasLastLocal_=false;world_=seed.world;}
@@ -234,7 +236,7 @@ public:
             if(Pointer(seed.world)) ranges.push_back({seed.world+Offsets::WorldTimeSeconds,sizeof(float)});
         }
         prefetch_(ranges);ranges.clear();
-        if(completedAt_)frame.captureTime=completedAt_();
+        if(sampledAt_)frame.captureTime=sampledAt_();
 
         // ---- Validate everything against the same batch. ----
         auto failed=[](const char* reason,bool reset=false) {Frame invalid;invalid.resetVisual=reset;invalid.status=reason;return invalid;};
