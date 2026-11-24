@@ -226,6 +226,7 @@ int main(){
         OptimizationTests::AnchorsTests::AnchorsChecks();
         OptimizationTests::BoneTests::BoneChecks();
         OptimizationTests::PredictionTests::PredictionChecks();
+        OptimizationTests::PredictionTests::PredictIntoChecks();
         ReuseChecks();ReuseBenchmark();
         for(int mode=0;mode<4;++mode)for(int trial=0;trial<3;++trial){
             std::cout<<"\nmode="<<mode<<" trial="<<trial;

@@ -1,5 +1,6 @@
 #pragma once
 #include "core/Reader.h"
+#include "overlay/Prediction.h"
 #include <deque>
 #include <memory>
 #include <iterator>
@@ -10,6 +11,10 @@
 // extrapolate <=150 ms (displacement-capped) from the last two posed samples
 // while waiting for the next pose under the reader's budget rotation.
 namespace Wardogs {
+// players: roster players predicted; capped: span > MaxSpan or speed at
+// MaxSpeed; boundaries: walk stopped at a teleport/identity boundary with
+// fewer than 2 usable samples; newestAgeMs: now - newest sample.
+struct PredictStats { int players{}, capped{}, boundaries{}; double newestAgeMs{}; };
 class PlaybackClock {
     double target_{},last_{};std::uint64_t world_{},pawn_{};
 public:
@@ -243,6 +248,82 @@ public:
             // lacked; keep hasBones consistent with boneValid (review 2026-11-20).
             player.hasBones=player.boneValid[0]&&player.boneValid[1]&&player.boneValid[2]&&player.boneValid[5];
         }
+    }
+    // Prediction mode: extrapolate every player (and the local player) to
+    // 'target' from its own recent captures and move the skeleton rigidly with
+    // the predicted root. Expiry and unread-player repair match
+    // SampleInto(out,now,0,true). Camera stays the latest sample's (the caller
+    // predicts it separately). target <= the newest sample gives the newest
+    // positions; nothing extrapolates backwards. Allocation-free beyond 'out'.
+    PredictStats PredictInto(Frame& out,double now,double target) const {
+        PredictStats stats;
+        const double expiry=std::clamp(Interval()*4,.35,.75);
+        if(samples_.empty()||now-samples_.back()->time>expiry){out=Frame{};return stats;}
+        stats.newestAgeMs=(now-samples_.back()->time)*1000.;
+        out=samples_.back()->frame;
+        const auto& latest=*samples_.back();
+        for(const auto& missing:latest.frame.unreadPlayers) {
+            for(auto i=samples_.rbegin();i!=samples_.rend();++i) {
+                if(now-(*i)->time>expiry)break;
+                auto found=(*i)->index.find(missing.pawn);
+                if(found!=(*i)->index.end()) {
+                    const auto& old=(*i)->frame.players[found->second];
+                    if(Same(old,missing)&&SameSource(old.motion,missing.motion))out.players.push_back(old);
+                    break;
+                }
+                if(std::none_of((*i)->frame.unreadPlayers.begin(),(*i)->frame.unreadPlayers.end(),[&](const Player& p){return p.pawn==missing.pawn&&p.state==missing.state&&p.mesh==missing.mesh;}))break;
+            }
+        }
+        // Walk newest->oldest through this player's own captures, bridging
+        // explicit read misses only. Removals, identity/life/source changes
+        // and jumps > JumpDistance end the walk. Returns true at a boundary.
+        auto predict=[&](Player& player,auto&& lookup)->bool {
+            std::array<Prediction::TimedPosition,4> fit{};size_t count=0;
+            const Player* posed=nullptr;bool boundary=false;Vector previous{};
+            for(auto it=samples_.rbegin();it!=samples_.rend();++it) {
+                const Sample& sample=**it;
+                bool missed=false;
+                const Player* found=lookup(sample,missed);
+                if(!found){if(missed)continue;boundary=true;break;}
+                if(!SameSource(found->motion,player.motion)){boundary=true;break;}
+                if(count&&(found->position-previous).Length()>Prediction::JumpDistance){boundary=true;break;}
+                if(count&&fit[0].time-sample.time>.75)break;
+                previous=found->position;
+                if(count<fit.size())fit[count++]={sample.time,found->position};
+                if(!posed&&found->hasBones)posed=found;
+                if(count==fit.size()&&posed)break;
+            }
+            if(!count)return boundary;
+            const Prediction::TimedPosition& newestOwn=fit[0];
+            const Vector velocity=Prediction::FitVelocity({fit.data(),count});
+            if(&player!=&out.local&&(target-newestOwn.time>Prediction::MaxSpan||velocity.Length()>=Prediction::MaxSpeed-1e-6))++stats.capped;
+            const Vector root=Prediction::Extrapolate(newestOwn.position,newestOwn.time,velocity,target);
+            if(posed) {
+                for(size_t bone=0;bone<22;++bone) {
+                    player.boneValid[bone]=posed->boneValid[bone];
+                    player.bones[bone]=posed->boneValid[bone]?root+(posed->bones[bone]-posed->position):Vector{};
+                }
+            } else {
+                const Vector shift=root-player.position;
+                for(size_t bone=0;bone<22;++bone)if(player.boneValid[bone])player.bones[bone]=player.bones[bone]+shift;
+            }
+            player.position=root;
+            player.hasBones=player.boneValid[0]&&player.boneValid[1]&&player.boneValid[2]&&player.boneValid[5];
+            return boundary&&count<2;
+        };
+        predict(out.local,[&](const Sample& sample,bool&)->const Player* {
+            return Same(sample.frame.local,out.local)?&sample.frame.local:nullptr;
+        });
+        for(auto& player:out.players) {
+            const bool boundary=predict(player,[&](const Sample& sample,bool& missed)->const Player* {
+                if(auto found=sample.Find(player))return found;
+                missed=std::any_of(sample.frame.unreadPlayers.begin(),sample.frame.unreadPlayers.end(),[&](const Player& m){return Same(m,player)&&SameSource(m.motion,player.motion);});
+                return nullptr;
+            });
+            if(boundary)++stats.boundaries;
+            ++stats.players;
+        }
+        return stats;
     }
     Frame SampleAt(double now,double delay,bool adaptive=false,double playbackTime=-1) const {
         Frame out;SampleInto(out,now,delay,adaptive,playbackTime);return out;
