@@ -64,6 +64,48 @@ inline void PredictionChecks() {
         Check(Close(p.rotation.y,90+15,1e-6),"angular speed not capped");
         Check(c.capped==1,"cap not counted");
     }
+    {   // pitch bounded near the look-up limit
+        CameraPredictor c;
+        for(int i=0;i<4;++i){Camera k;k.fov=90;k.rotation={80.+3.*i,0,0};c.Add(1.0+i*.01,k);}
+        Camera p=c.Predict(1.03+.1);
+        Check(p.rotation.x<=90&&p.rotation.x>=89,"predicted pitch not bounded to 90");
+    }
+    {   // rotation-only jump resets
+        CameraPredictor c;
+        Camera a;a.fov=90;Camera b=a;b.rotation.y=10;Camera cut=a;cut.rotation.y=70;
+        c.Add(1.0,a);c.Add(1.01,b);c.Add(1.02,cut);
+        Check(c.resets==1,"rotation-only jump did not reset");
+        Camera p=c.Predict(1.05);
+        Check(p.rotation.y==70&&p.location.x==0,"post-jump camera was extrapolated");
+    }
+    {   // exactly one sample returns it unchanged
+        CameraPredictor c;
+        Camera a;a.fov=77;a.location={1,2,3};a.rotation={4,5,6};
+        c.Add(1.0,a);
+        Camera p=c.Predict(1.1);
+        Check(p.location.x==1&&p.location.y==2&&p.location.z==3&&p.rotation.x==4&&p.rotation.y==5&&p.rotation.z==6&&p.fov==77,"single sample changed");
+        Check(c.capped==0,"single sample counted as capped");
+    }
+    {   // capped counts speed-cap and span-cap paths, not plain predictions
+        CameraPredictor c;
+        for(int i=0;i<4;++i){Camera k;k.fov=90;k.location={200.*i,0,0};c.Add(1.0+i*.01,k);}
+        c.Predict(1.03+.01);
+        Check(c.capped==1,"speed cap not counted");
+        CameraPredictor d;
+        for(int i=0;i<4;++i){Camera k;k.fov=90;k.location={10.*i,0,0};d.Add(1.0+i*.01,k);}
+        d.Predict(1.03+.01);
+        Check(d.capped==0,"uncapped prediction counted");
+        d.Predict(1.03+.3);
+        Check(d.capped==1,"span cap not counted");
+    }
+    {   // duplicate / non-increasing timestamps are ignored
+        CameraPredictor c;
+        Camera a;a.fov=90;Camera b=a;b.location={50,0,0};Camera dup=a;dup.location={90,0,0};
+        c.Add(1.0,a);c.Add(1.01,b);
+        c.Add(1.01,dup);c.Add(1.0105,dup);c.Add(.9,dup);
+        Camera p=c.Predict(1.02);
+        Check(Close(p.location.x,100,1e-6),"bad-timestamp sample altered the fit");
+    }
     std::cout<<"PASS: velocity fit, capped extrapolation, camera predictor (wrap, cut reset, angular cap)\n";
 }
 

@@ -59,6 +59,7 @@ public:
     mutable int capped{};
 
     void Add(double time,const Camera& c){
+        if(count>0&&!(time-samples[0].time>=.001))return;
         if(count>0){
             const Sample& prev=samples[0];
             bool jump=(c.location-prev.camera.location).Length()>JumpDistance
@@ -100,7 +101,7 @@ public:
         Camera out=latestRaw;
         out.location=Extrapolate(samples[0].camera.location,latestTime,velocity,target);
         Vector r=Extrapolate(samples[0].camera.rotation,latestTime,limited,target);
-        out.rotation={std::remainder(r.x,360.),std::remainder(r.y,360.),std::remainder(r.z,360.)};
+        out.rotation={std::clamp(std::remainder(r.x,360.),-90.,90.),std::remainder(r.y,360.),std::remainder(r.z,360.)};
         return out;
     }
 
