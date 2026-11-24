@@ -127,7 +127,9 @@ inline void BufferChecks(){
         }
         optimized.failAddress=original.failAddress;optimized.failPhase=original.failPhase;
         const bool bones=i%8!=0;
-        const auto before=old.Capture(input,bones,1000),after=current.Capture(input,bones,1000);
+        DrawPolicy compatibility;compatibility.teamCheck=false;compatibility.healthBars=true;compatibility.showDowned=true;
+        compatibility.squadPanel=false;compatibility.squadOnEsp=true;compatibility.bones=bones;compatibility.boneDistance=1000;
+        const auto before=old.Capture(input,bones,1000),after=current.Capture(input,compatibility);
         CompareFrames(before,after);
         if(i%9==0){
             Check(after.valid&&!after.players.empty(),"mock failed to produce healthy capture");
@@ -141,6 +143,96 @@ inline void BufferChecks(){
         }
     }
     std::cout<<"PASS: 180 reused-buffer captures match baseline, including partial failures, roster changes, disabled bones and world resets\n";
+}
+inline void PolicyChecks(){
+    DrawPolicy all;all.bones=true;all.boneDistance=100;all.teamCheck=true;all.squadOnEsp=true;all.showDowned=false;all.healthBars=true;all.squadPanel=false;
+    Frame frame;frame.local.factionId=1;frame.local.position={0,0,0};
+    auto make=[&](std::uint32_t faction,double meters){Player p;p.factionId=faction;p.state=0x1000+faction;p.position={meters*100,0,0};return p;};
+    const Player enemy=make(2,50);
+    Check(WantsPose(frame,enemy,all)&&WantsHealth(frame,enemy,all),"enemy in range must get pose and health");
+    const Player friendly=make(1,50);
+    Check(!WantsPose(frame,friendly,all)&&!WantsHealth(frame,friendly,all),"friendly with team check must get neither");
+    Player squad=friendly;frame.squadMemberStates={squad.state};
+    Check(IsSquadMember(frame,squad),"squad member not recognized");
+    Check(WantsPose(frame,squad,all)&&WantsHealth(frame,squad,all),"squad member with squadOnEsp must be drawn");
+    auto noSquadEsp=all;noSquadEsp.squadOnEsp=false;
+    Check(!WantsPose(frame,squad,noSquadEsp)&&!WantsHealth(frame,squad,noSquadEsp),"squad member without squadOnEsp must be skipped");
+    auto panel=noSquadEsp;panel.squadPanel=true;
+    Check(!WantsPose(frame,squad,panel)&&WantsHealth(frame,squad,panel),"squad panel must want health only");
+    auto noBars=all;noBars.healthBars=false;
+    Check(WantsPose(frame,enemy,noBars)&&!WantsHealth(frame,enemy,noBars),"health bars off must skip health");
+    auto noBones=all;noBones.bones=false;
+    Check(!WantsPose(frame,enemy,noBones)&&WantsHealth(frame,enemy,noBones),"bones off must skip pose only");
+    const Player far=make(2,150);
+    Check(!WantsPose(frame,far,all)&&!WantsHealth(frame,far,all),"enemy beyond boneDistance must get neither");
+    Player downed=make(2,50);downed.downed=true;
+    Check(!WantsPose(frame,downed,all),"downed enemy without showDowned must have no pose");
+    auto showDowned=all;showDowned.showDowned=true;
+    Check(WantsPose(frame,downed,showDowned),"downed enemy with showDowned must have pose");
+    Player dead=make(2,50);dead.dead=true;
+    Check(!WantsPose(frame,dead,showDowned)&&!WantsHealth(frame,dead,showDowned),"dead enemy must get neither");
+    auto toggled=all;toggled.teamCheck=false;
+    Check(PolicyNeedsRescan(all,toggled),"toggling teamCheck must rescan");
+    toggled=all;toggled.boneDistance=50;
+    Check(!PolicyNeedsRescan(all,toggled),"lowering boneDistance must not rescan");
+    toggled.boneDistance=200;
+    Check(PolicyNeedsRescan(all,toggled),"raising boneDistance must rescan");
+    toggled=all;toggled.bones=false;Check(PolicyNeedsRescan(all,toggled),"toggling bones must rescan");
+    toggled=all;toggled.showDowned=true;Check(PolicyNeedsRescan(all,toggled),"toggling showDowned must rescan");
+    toggled=all;toggled.squadOnEsp=false;Check(PolicyNeedsRescan(all,toggled),"toggling squadOnEsp must rescan");
+    toggled=all;toggled.healthBars=false;Check(!PolicyNeedsRescan(all,toggled),"healthBars must not rescan");
+
+    // Capture over fake memory: 10 enemies + 10 friendlies, team check on.
+    constexpr std::uint64_t base=0x10000000;
+    Memory memory;Frame seed;seed.valid=true;seed.world=0x20000000;
+    seed.controller=0x30000000;seed.cameraManager=0x40000000;seed.cameraOffset=0x1560;
+    auto add=[&](int i,std::uint32_t faction){
+        Player p;p.pawn=0x50000000+std::uint64_t(i)*0x10000;p.state=p.pawn+0x2000;p.mesh=p.pawn+0x4000;
+        p.factionId=faction;p.position={1500.+i*5.,0,0};p.lifeKind=0;
+        auto source=std::make_shared<MotionSource>();source->root=p.pawn+0x6000;source->type=0x60000000;
+        source->poseOffset=0x630;source->componentTransform=0x200;
+        for(int j=0;j<22;++j)source->selected[j]=j;
+        p.motion=source;
+        memory.Put(p.pawn+Offsets::ActorRootComponent,source->root);
+        memory.Put(p.pawn+Offsets::UObjectClass,source->type);
+        memory.Put(p.pawn+Offsets::MoverMesh,p.mesh);
+        memory.Put(p.state+Offsets::PlayerStatePawn,p.pawn);
+        memory.Put(p.pawn+Offsets::BleedoutState,std::uint8_t{0});
+        memory.Put(p.pawn+Offsets::PawnHealthCurrent,100.f);memory.Put(p.pawn+Offsets::PawnHealthMax,100.f);
+        memory.Put(source->root+Offsets::SceneRelativeLocation,p.position);
+        const Array array{p.pawn+0x8000,22,22};memory.Put(p.mesh+source->poseOffset,array);
+        Transform component;component.translation=p.position;memory.Put(p.mesh+source->componentTransform,component);
+        for(int j=0;j<22;++j){Transform bone;bone.translation={0,0,90.-j*5.};memory.Put(array.data+j*sizeof(Transform),bone);}
+        return p;
+    };
+    seed.local=add(0,1);
+    for(int i=1;i<=10;++i)seed.players.push_back(add(i,2));
+    for(int i=11;i<=20;++i)seed.players.push_back(add(i,1));
+    memory.Put(base+Offsets::GWorld,seed.world);
+    memory.Put(seed.controller+Offsets::CameraManager,seed.cameraManager);
+    for(auto offset:{Offsets::ControllerPawnCurrent,Offsets::ControllerPawn,Offsets::ControllerPawnAlt})memory.Put(seed.controller+offset,seed.local.pawn);
+    std::array<std::uint8_t,0x60> camera{};float fov=90;
+    std::memcpy(camera.data()+0x40,&fov,sizeof(fov));memory.Put(seed.cameraManager+seed.cameraOffset,camera);
+    MotionReader reader(base,[&](auto a,auto p,auto n){return memory.Read(a,p,n);},[&](const auto& ranges){memory.batches.push_back(ranges);});
+    const auto result=reader.Capture(seed,all);
+    Check(result.valid&&result.players.size()==20,"policy capture failed");
+    auto touches=[&](std::uint64_t offset,std::uint64_t size){
+        for(const auto& batch:memory.batches)for(const auto& r:batch)
+            if(r.address<offset+size&&offset<r.address+r.size)return true;
+        return false;
+    };
+    for(const auto& p:seed.players){
+        const bool enemyPlayer=p.factionId==2;
+        const bool pose=touches(p.mesh+0x630,8)||touches(p.mesh+0x200,8)||touches(p.pawn+0x8000,22*sizeof(Transform));
+        const bool health=touches(p.pawn+Offsets::PawnHealthCurrent,4)||touches(p.pawn+Offsets::PawnHealthMax,4);
+        Check(pose==enemyPlayer,"pose ranges must cover exactly the enemies");
+        Check(health==enemyPlayer,"health ranges must cover exactly the enemies");
+    }
+    for(const auto& p:result.players){
+        if(p.factionId==2)Check(p.hasBones&&p.health==100,"enemy lost pose or health");
+        else Check(!p.hasBones&&p.health==-1&&p.healthSource==0&&p.rawHealth==0&&p.rawMaxHealth==0,"friendly was given pose or health");
+    }
+    std::cout<<"PASS: draw policy gates poses and health, and the motion reader reads neither for undrawn friendlies\n";
 }
 inline void ProjectionBenchmark(){
     auto run=[](bool cached){

@@ -25,6 +25,8 @@
 #include "tools/Anchors.h"
 #include "core/ActorArray.h"
 #include "overlay/MotionReader.h"
+// Diagnostics capture everyone: no team filtering, 1000 m range.
+static Wardogs::DrawPolicy ToolPolicy(bool bones){Wardogs::DrawPolicy p;p.bones=bones;p.boneDistance=1000;p.teamCheck=false;p.showDowned=true;p.healthBars=true;return p;}
 // --verify-anchors / --dump-offsets: console-only DMA diagnostics, no overlay.
 // Verifies the global tables, and optionally reflects the live game to check
 // every member offset in Offsets.h. Optional second argument --objects=0x...
@@ -2019,7 +2021,7 @@ static int ProbeHealthMode(int argc,char** argv){
     Dma::FrameMemory memory;
     Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
         [&](const auto& ranges){memory.Prefetch(ranges);});
-    auto frame=reader.Capture(true,1000.0,true,false);
+    auto frame=reader.Capture(ToolPolicy(true),true,false);
     if(!frame.valid){Log("ERROR: capture failed (%s). Enter a match first.",frame.status.c_str());return 1;}
     auto readF=[&](std::uint64_t addr,float& v){return addr&&reader.ReadRaw(addr,&v,sizeof v)&&std::isfinite(v);};
     int inlineOk=0,compOk=0,src[3]={0,0,0};
@@ -2043,7 +2045,7 @@ static int ProbeHealthMode(int argc,char** argv){
     Dma::MotionMemory motionMemory;
     Wardogs::MotionReader motionReader(base,[&](auto a,auto d,auto n){return motionMemory.Read(a,d,n);},
         [&](const auto& ranges){motionMemory.Prefetch(ranges);});
-    auto mframe=motionReader.Capture(frame,false,1000.0);
+    auto mframe=motionReader.Capture(frame,ToolPolicy(false));
     if(!mframe.valid){Log("motion capture failed: %s",mframe.status.c_str());return 1;}
     const auto motionHealth=std::count_if(mframe.players.begin(),mframe.players.end(),[](const auto& p){return p.health>=0;});
     Log("motion path: health %zu/%zu | scatter batches %d descriptors %d bytes %zu misses %d",
@@ -2138,7 +2140,7 @@ static int WatchLifeMode(int argc,char** argv){
     const auto deadline=Clock::now()+std::chrono::seconds(seconds);double lastSummary=0;
     while(running&&Clock::now()<deadline){
         memory.Clear();
-        auto frame=reader.Capture(true,1000.0,true,false);
+        auto frame=reader.Capture(ToolPolicy(true),true,false);
         if(!frame.valid){std::this_thread::sleep_for(std::chrono::milliseconds(400));continue;}
         int downed=0,downedHpPos=0,downedByteOdd=0,hpPositive=0,hpMissing=0;
         for(const auto& p:frame.players){
@@ -2337,7 +2339,7 @@ static int WatchVisibleMode(int argc,char** argv){
         memory.Clear(); // fresh pages every pass (see the note above TargetKeys)
         if(now-lastRoster>=2){ // refresh tracked set from the roster
             lastRoster=now;
-            auto frame=reader.Capture(true,1000.0,true,false);
+            auto frame=reader.Capture(ToolPolicy(true),true,false);
             if(frame.valid){
                 camManager=frame.cameraManager;camOffset=frame.cameraOffset;localPawn=frame.local.pawn;
                 std::vector<const Wardogs::Player*> enemies;
@@ -2646,7 +2648,7 @@ static int WatchSoundMode(int argc,char** argv){
         memory.Clear(); // fresh pages every pass (see the note above TargetKeys)
         if(now-lastRoster>=2){
             lastRoster=now;
-            auto frame=reader.Capture(false,1000.0,true,false);
+            auto frame=reader.Capture(ToolPolicy(false),true,false);
             if(frame.valid){
                 std::vector<const Wardogs::Player*> others;
                 const std::string needle=LowerStr(focus);
@@ -2909,7 +2911,7 @@ static int FindClockMode(int argc,char** argv){
     };
     auto discover=[&]{
         objs.clear();memory.Clear();
-        auto frame=reader.Capture(false,1000.0,false,false);
+        auto frame=reader.Capture(ToolPolicy(false),false,false);
         const auto localPawn=frame.valid?frame.local.pawn:0;
         const auto localPos=frame.valid?frame.local.position:Wardogs::Vector{};
         std::vector<std::pair<double,std::uint64_t>> nearby;
@@ -3146,7 +3148,7 @@ static int CheckRenderMode(int argc,char** argv){
         memory.Clear();
         if(now-lastRoster>=2){
             lastRoster=now;
-            auto frame=reader.Capture(false,1000.0,true,false);
+            auto frame=reader.Capture(ToolPolicy(false),true,false);
             if(frame.valid){
                 camManager=frame.cameraManager;camOffset=frame.cameraOffset;
                 std::vector<const Wardogs::Player*> others;
@@ -3300,7 +3302,7 @@ static int ProbeLifeMode(int argc,char** argv){
     double lastStatus=0;
     while(running&&Clock::now()<deadline){
         memory.Clear();
-        auto frame=reader.Capture(false,1000.0,true,false);
+        auto frame=reader.Capture(ToolPolicy(false),true,false);
         if(!frame.valid){
             if(Seconds()-lastStatus>=5){Log("waiting: %s",frame.status.c_str());lastStatus=Seconds();}
             std::this_thread::sleep_for(std::chrono::milliseconds(500));continue;
@@ -3349,7 +3351,7 @@ static int ProbeWeaponMode(int argc,char** argv){
     Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
         [&](const auto& ranges){memory.Prefetch(ranges);});
     memory.Clear();
-    auto frame=reader.Capture(false,1000.0,true,true);
+    auto frame=reader.Capture(ToolPolicy(false),true,true);
     if(!frame.valid){Log("ERROR: %s (enter a match or the firing range).",frame.status.c_str());return 1;}
     Log("local + %zu roster player(s); legend: who pawn | inv held | tagId 'tag' | 'class' | 'label' kind status",frame.players.size());
     auto dump=[&](const Wardogs::Player& p,const char* who){
@@ -3918,7 +3920,7 @@ static int FindSquadMode(int argc,char** argv){
         [&](const auto& ranges){memory.Prefetch(ranges);});
     namespace O=Wardogs::Offsets;
     memory.Clear();
-    auto frame=reader.Capture(true,1000.0,true,false);
+    auto frame=reader.Capture(ToolPolicy(true),true,false);
     if(!frame.valid||frame.players.empty()){Log("ERROR: roster unreadable (enter a match).");return 1;}
     const std::string needle=LowerStr(mateName);
     std::uint64_t mateState=0;std::string mateFound;
@@ -3989,7 +3991,7 @@ static int FindDownedMode(int argc,char** argv){
     Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
         [&](const auto& ranges){memory.Prefetch(ranges);});
     memory.Clear();
-    auto frame=reader.Capture(true,1000.0,true,false);
+    auto frame=reader.Capture(ToolPolicy(true),true,false);
     if(!frame.valid){Log("ERROR: roster unreadable (enter a match).");return 1;}
     std::uint64_t targetPawn=0,targetState=0;std::string targetName;
     if(focus.empty()||LowerStr(focus)=="me"||LowerStr(focus)=="local"){
@@ -4022,7 +4024,7 @@ static int FindDownedMode(int argc,char** argv){
         if(f8&&!f8Held){
             Log("MARK: rarity snapshot at t=%.1f",now);
             memory.Clear();
-            auto snap=reader.Capture(true,1000.0,true,false);
+            auto snap=reader.Capture(ToolPolicy(true),true,false);
             if(!snap.valid){Log("  roster snapshot failed; try again");}
             else{
                 std::vector<std::vector<std::uint8_t>> others;
@@ -4087,7 +4089,7 @@ static int VerifyDownedMode(int argc,char** argv){
     Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
         [&](const auto& ranges){memory.Prefetch(ranges);});
     memory.Clear();
-    auto frame=reader.Capture(true,1000.0,true,false);
+    auto frame=reader.Capture(ToolPolicy(true),true,false);
     if(!frame.valid){Log("ERROR: roster unreadable (enter a match).");return 1;}
     Log("Sampling %zu pawns for %d s: vitality life tag (PlayerState+0x%llX) distribution...",
         frame.players.size(),seconds,static_cast<unsigned long long>(Wardogs::Offsets::PlayerStateLifeTag));
@@ -4096,7 +4098,7 @@ static int VerifyDownedMode(int argc,char** argv){
         const double now=Seconds();
         if(now-lastReport>=5){
             lastReport=now;memory.Clear();
-            frame=reader.Capture(true,1000.0,true,false);
+            frame=reader.Capture(ToolPolicy(true),true,false);
             if(!frame.valid)continue;
             int alive=0,critical=0,dead=0,unknown=0,noPawn=0;
             std::set<std::uint32_t> ids;
@@ -4123,7 +4125,7 @@ static int FindActorsMode(int argc,char** argv){
     Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
         [&](const auto& ranges){memory.Prefetch(ranges);});
     memory.Clear();
-    auto frame=reader.Capture(true,1000.0,true,false);
+    auto frame=reader.Capture(ToolPolicy(true),true,false);
     if(!frame.valid){Log("ERROR: roster unreadable (enter a match).");return 1;}
     std::vector<std::uint64_t> pawns;
     for(const auto& p:frame.players)if(p.pawn)pawns.push_back(p.pawn);
@@ -4169,7 +4171,7 @@ static int WatchProjectilesMode(int argc,char** argv){
         [&](const auto& ranges){memory.Prefetch(ranges);});
     namespace O=Wardogs::Offsets;
     memory.Clear();
-    auto frame=reader.Capture(true,1000.0,true,false);
+    auto frame=reader.Capture(ToolPolicy(true),true,false);
     if(!frame.valid){Log("ERROR: roster unreadable (enter a match).");return 1;}
     std::unordered_set<std::uint64_t> pawns;
     for(const auto& p:frame.players)if(p.pawn)pawns.insert(p.pawn);
@@ -4234,7 +4236,7 @@ static int WatchProjectilesMode(int argc,char** argv){
         f8Held=f8;
         if(now-lastRoster>=2){ // refresh local position + roster pawns
             lastRoster=now;memory.Clear();
-            frame=reader.Capture(true,1000.0,true,false);
+            frame=reader.Capture(ToolPolicy(true),true,false);
             if(frame.valid){localPos=frame.local.position;pawns.clear();
                 for(const auto& p:frame.players)if(p.pawn)pawns.insert(p.pawn);}
         }
@@ -4487,7 +4489,7 @@ static int DumpVehiclesMode(int argc,char** argv){
         [&](const auto& ranges){memory.Prefetch(ranges);});
     namespace O=Wardogs::Offsets;
     memory.Clear();
-    auto frame=reader.Capture(true,1000.0,true,false);
+    auto frame=reader.Capture(ToolPolicy(true),true,false);
     if(!frame.valid){Log("ERROR: roster unreadable (enter a match).");return 1;}
     std::unordered_set<std::uint64_t> pawns;
     for(const auto& p:frame.players)if(p.pawn)pawns.insert(p.pawn);

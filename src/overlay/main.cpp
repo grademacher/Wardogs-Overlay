@@ -53,6 +53,12 @@ struct Settings {
     }};
 };
 static Settings settings;
+using Wardogs::IsSquadMember;
+// What the readers may skip: poses and health only for players the ESP draws.
+static Wardogs::DrawPolicy MakePolicy(const Settings& s){
+    Wardogs::DrawPolicy p;p.bones=s.esp&&s.skeleton;p.boneDistance=s.range;p.teamCheck=s.team;p.squadOnEsp=s.squadEsp;
+    p.showDowned=s.downed;p.healthBars=s.esp&&s.health;p.squadPanel=s.squadPanel;return p;
+}
 static std::filesystem::path configPath;
 static std::mutex stateMutex;
 static std::atomic<bool> rescan{false},processReady{false};
@@ -114,7 +120,7 @@ static void Discover(std::uint64_t base,std::stop_token stop) {
         // The squad panel needs the roster (and names) even with ESP and radar
         // off — e.g. after the F6 quick-toggle hides ESP (review 2026-11-20).
         if(!opts.esp&&!opts.radar&&!opts.squadPanel){Pause(std::chrono::milliseconds(100));continue;}
-        auto frame=reader.Capture(opts.esp&&opts.skeleton,opts.range,(opts.esp&&opts.names)||opts.squadPanel,opts.esp&&opts.weapon);
+        auto frame=reader.Capture(MakePolicy(opts),(opts.esp&&opts.names)||opts.squadPanel,opts.esp&&opts.weapon);
         const auto end=Clock::now();const auto elapsed=std::chrono::duration<double,std::milli>(end-begin).count();
         const bool valid=frame.valid;
         if(valid&&opts.weapon&&Seconds()-lastWeaponReport>=15){
@@ -287,7 +293,7 @@ static void Worker() {
                 // current world, pawn identities, life tags and positions each capture.
                 // An overdue metadata scan must not discard fresh motion.
                 const bool rosterOverdue=seed&&seed->valid&&age>=Wardogs::DiscoveryBudgetMs(cost)/1000.;
-                if(seed&&seed->valid)frame=reader.Capture(*seed,opts.esp&&opts.skeleton,opts.range);
+                if(seed&&seed->valid)frame=reader.Capture(*seed,MakePolicy(opts));
                 const auto now=Seconds();const double sampleGap=now-last;
                 if(seed&&seed->valid&&motionStatus!=frame.status){motionStatus=frame.status;Log("Motion: %s",motionStatus.c_str());}
                 if((rosterOverdue||frame.resetVisual||frame.identityRejects||frame.lifeRejects)&&now-lastRescan>=2){rescan=true;lastRescan=now;}
@@ -653,14 +659,6 @@ static ImU32 PackedColor(ImVec4 color){
 // at 0.9 alpha, which reads as "no border" on the premultiplied DComp chain.
 // Blip borders always draw fully opaque regardless of the outline alpha.
 static ImU32 PackedOpaque(ImVec4 color){color.w=1.f;return PackedColor(color);}
-// Squad membership: shared Guid (pre-made squads, verified 2026-11-15) or
-// presence in the local squad component's member-state array (matchmade
-// squads, provisional signal logged via the 'squad N' metric).
-static bool IsSquadMember(const Wardogs::Frame& frame,const Wardogs::Player& p){
-    const std::array<std::uint32_t,4> zero{};
-    if(frame.local.squad!=zero&&p.squad==frame.local.squad)return true;
-    return std::find(frame.squadMemberStates.begin(),frame.squadMemberStates.end(),p.state)!=frame.squadMemberStates.end();
-}
 static ImVec4 Blend(ImVec4 a,ImVec4 b,float t){return {a.x+(b.x-a.x)*t,a.y+(b.y-a.y)*t,a.z+(b.z-a.z)*t,a.w+(b.w-a.w)*t};}
 static void ClearLabel(ImDrawList* draw,ImVec2 centerTop,const char* text,ImU32 foreground,ImU32 outline,float size,bool compact=false){
     auto font=ImGui::GetFont();const auto extent=font->CalcTextSizeA(size,FLT_MAX,0,text);
@@ -1136,7 +1134,7 @@ static bool Menu(const std::string& message,float hz){
     const auto position=ImGui::GetWindowPos(),size=ImGui::GetWindowSize();
     menuBounds={LONG(position.x),LONG(position.y),LONG(position.x+size.x),LONG(position.y+size.y)};
     ImGui::End();
-    if(changed){std::lock_guard lock(stateMutex);if(edit.skeleton!=settings.skeleton||edit.range>settings.range||edit.esp!=settings.esp||edit.radar!=settings.radar||edit.names!=settings.names||edit.weapon!=settings.weapon||edit.squadPanel!=settings.squadPanel)rescan=true;settings=edit;}
+    if(changed){std::lock_guard lock(stateMutex);if(Wardogs::PolicyNeedsRescan(MakePolicy(settings),MakePolicy(edit))||edit.esp!=settings.esp||edit.radar!=settings.radar||edit.names!=settings.names||edit.weapon!=settings.weapon||edit.squadPanel!=settings.squadPanel)rescan=true;settings=edit;}
     return changed;
 }
 static Wardogs::Frame TestFrame(double time){

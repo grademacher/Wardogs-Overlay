@@ -330,6 +330,36 @@ struct Frame {
     // unverified; pre-made squads also match by Guid (Player.squad).
     std::vector<std::uint64_t> squadMemberStates;
 };
+// What the ESP will actually draw. Readers use it to skip poses and health for
+// players that would be filtered out anyway.
+struct DrawPolicy {
+    bool bones=false;double boneDistance=0;bool teamCheck=true,squadOnEsp=true,showDowned=false,healthBars=false,squadPanel=false;
+};
+// Squad membership: shared Guid (pre-made squads, verified 2026-11-15) or
+// presence in the local squad component's member-state array (matchmade
+// squads, provisional signal logged via the 'squad N' metric).
+inline bool IsSquadMember(const Frame& frame,const Player& p){
+    const std::array<std::uint32_t,4> zero{};
+    if(frame.local.squad!=zero&&p.squad==frame.local.squad)return true;
+    return std::find(frame.squadMemberStates.begin(),frame.squadMemberStates.end(),p.state)!=frame.squadMemberStates.end();
+}
+inline bool PolicyDrawable(const Frame& frame,const Player& p,const DrawPolicy& policy) {
+    if(p.dead||(p.downed&&!policy.showDowned))return false;
+    if((p.position-frame.local.position).Length()/100>policy.boneDistance)return false;
+    return !policy.teamCheck||TeamRelation(frame.local,p)==Relation::Enemy||(policy.squadOnEsp&&IsSquadMember(frame,p));
+}
+inline bool WantsPose(const Frame& frame,const Player& p,const DrawPolicy& policy) {
+    return policy.bones&&PolicyDrawable(frame,p,policy);
+}
+inline bool WantsHealth(const Frame& frame,const Player& p,const DrawPolicy& policy) {
+    return (policy.healthBars&&PolicyDrawable(frame,p,policy))||(policy.squadPanel&&IsSquadMember(frame,p));
+}
+// True when the new policy can make a player newly wanted that earlier
+// captures skipped; shrinking the set needs no rescan.
+inline bool PolicyNeedsRescan(const DrawPolicy& before,const DrawPolicy& after) {
+    return before.teamCheck!=after.teamCheck||before.squadOnEsp!=after.squadOnEsp||before.showDowned!=after.showDowned||
+        before.bones!=after.bones||after.boneDistance>before.boneDistance;
+}
 inline bool Pointer(std::uint64_t p) { return p>=0x10000&&p<0x0000800000000000ULL; }
 inline void AppendUtf8(std::string& out,std::uint32_t c) {
     if (c<0x80) out.push_back(static_cast<char>(c));
@@ -437,7 +467,8 @@ public:
             if(Read(root+offset,t)&&t.Valid()) {out=t.translation;if(source) source->rootTransform=offset;return true;}
         return Read(root+Offsets::SceneRelativeLocation,out)&&out.Valid();
     }
-    Frame Capture(bool bones,double boneDistance,bool playerNames=false,bool weapons=false) {
+    Frame Capture(const DrawPolicy& policy,bool playerNames=false,bool weapons=false) {
+        const bool bones=policy.bones;const double boneDistance=policy.boneDistance;
         captureStarted_=std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
         Frame frame;
         std::uint64_t world{};
@@ -600,7 +631,7 @@ public:
                     CarryFaction(player,old);
                 }
             }
-            if(bones&&player.mesh&&(player.position-frame.local.position).Length()/100<=boneDistance)
+            if(player.mesh&&WantsPose(frame,player,policy))
                 player.hasBones=Skeleton(player,motion.get());
             if(bones&&!player.hasBones)if(auto it=previousPlayers_.find(state);it!=previousPlayers_.end()){
                 const auto& old=it->second.player;

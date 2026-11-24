@@ -19,6 +19,7 @@ class MotionReader {
     // across captures; reset validity and pose metadata before every reuse.
     struct Pose {Array array{};Transform component{};std::vector<int> indices;};
     std::vector<Reader::Range> ranges_;
+    std::vector<char> wantHealth_;
     std::vector<Pose> poses_;
     std::vector<Transform> transforms_;
     std::vector<std::uint8_t> transformValid_;
@@ -78,7 +79,7 @@ class MotionReader {
     }
 public:
     MotionReader(std::uint64_t base,Reader::ReadFn read,Reader::PrefetchFn prefetch):read_(std::move(read)),prefetch_(std::move(prefetch)),base_(base){}
-    Frame Capture(const Frame& seed,bool bones,double boneDistance) {
+    Frame Capture(const Frame& seed,const DrawPolicy& policy) {
         if(!seed.valid||!seed.local.motion||!Pointer(seed.controller)||!Pointer(seed.cameraManager)||seed.cameraOffset<0) return {};
         if(world_!=seed.world){lastLife_.clear();poseMarks_.clear();world_=seed.world;}
         std::unordered_set<std::uint64_t> roster;
@@ -135,10 +136,12 @@ public:
         });
 
         PositionRange(ranges,*seed.local.motion);
-        for(auto& p:frame.players) {
+        wantHealth_.assign(frame.players.size(),0);
+        for(std::size_t i=0;i<frame.players.size();++i) {
+            auto& p=frame.players[i];
             PositionRange(ranges,*p.motion);
             p.hasBones=false;p.boneValid={};p.bones={};
-            if(bones&&p.motion->poseOffset>=0&&p.motion->componentTransform>=0) {
+            if(WantsPose(frame,p,policy)&&p.motion->poseOffset>=0&&p.motion->componentTransform>=0) {
                 ranges.push_back({p.mesh+p.motion->poseOffset,sizeof(Array)});
                 ranges.push_back({p.mesh+p.motion->componentTransform,sizeof(Transform)});
             }
@@ -146,16 +149,21 @@ public:
             // scan. Cache it in the seed; only its health pair is dynamic.
             // Inline pawn health floats (live-verified 2026-11-15). The
             // vitality component pair stays an on-demand fallback: no prefetch.
-            ranges.push_back({p.pawn+Offsets::PawnHealthCurrent,sizeof(float)});
-            ranges.push_back({p.pawn+Offsets::PawnHealthMax,sizeof(float)});
+            if(WantsHealth(frame,p,policy)) {
+                wantHealth_[i]=1;
+                ranges.push_back({p.pawn+Offsets::PawnHealthCurrent,sizeof(float)});
+                ranges.push_back({p.pawn+Offsets::PawnHealthMax,sizeof(float)});
+            }
         }
         prefetch_(ranges);ranges.clear();
-        for(auto& p:frame.players) {
+        for(std::size_t i=0;i<frame.players.size();++i) {
+            auto& p=frame.players[i];
             struct Health {float current,max;} health{};
             auto valid=[](Health h){return std::isfinite(h.current)&&std::isfinite(h.max)&&h.max>0&&h.max<1e6&&h.current>=0&&h.current<=h.max*2;};
-            bool hasHealth=Read(p.pawn+Offsets::PawnHealthCurrent,health.current)&&Read(p.pawn+Offsets::PawnHealthMax,health.max)&&valid(health);
+            const bool wanted=wantHealth_[i]!=0;
+            bool hasHealth=wanted&&Read(p.pawn+Offsets::PawnHealthCurrent,health.current)&&Read(p.pawn+Offsets::PawnHealthMax,health.max)&&valid(health);
             p.healthSource=hasHealth?2:0;
-            if(!hasHealth&&Offsets::CurrentHealthVerified&&p.vitality) {
+            if(wanted&&!hasHealth&&Offsets::CurrentHealthVerified&&p.vitality) {
                 const bool currentOk=Read(p.vitality+Offsets::VitalityCurrent,health.current);
                 const bool maxOk=Read(p.vitality+Offsets::VitalityMax,health.max);
                 hasHealth=currentOk&&maxOk&&valid(health);
@@ -190,7 +198,7 @@ public:
         auto& candidates=poseCandidates_;candidates.clear();
         for(std::size_t i=0;i<frame.players.size();++i) {
             const auto& p=frame.players[i];const auto& source=*p.motion;
-            if(!bones||source.poseOffset<0||(p.position-frame.local.position).Length()/100>boneDistance)continue;
+            if(source.poseOffset<0||!WantsPose(frame,p,policy))continue;
             if(p.dead)continue;
             const auto mark=poseMarks_.find(p.pawn);
             const double age=mark==poseMarks_.end()?1000.:double(mark->second.age);
