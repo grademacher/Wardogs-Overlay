@@ -101,7 +101,7 @@ public:
         Camera out=latestRaw;
         out.location=Extrapolate(samples[0].camera.location,latestTime,velocity,target);
         Vector r=Extrapolate(samples[0].camera.rotation,latestTime,limited,target);
-        out.rotation={std::clamp(std::remainder(r.x,360.),-90.,90.),std::remainder(r.y,360.),std::remainder(r.z,360.)};
+        out.rotation={std::clamp(r.x,-90.,90.),std::remainder(r.y,360.),std::remainder(r.z,360.)};
         return out;
     }
 

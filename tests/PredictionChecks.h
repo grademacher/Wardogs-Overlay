@@ -70,6 +70,14 @@ inline void PredictionChecks() {
         Camera p=c.Predict(1.03+.1);
         Check(p.rotation.x<=90&&p.rotation.x>=89,"predicted pitch not bounded to 90");
     }
+    {   // large pitch extrapolation saturates instead of flipping hemisphere
+        for(double sign:{1.,-1.}){
+            CameraPredictor c;
+            for(int i=0;i<4;++i){Camera k;k.fov=90;k.rotation={sign*(35.+15.*i),0,0};c.Add(1.0+i*.01,k);}
+            Camera p=c.Predict(1.03+.15);
+            Check(p.rotation.x==sign*90,"pitch did not saturate at 90");
+        }
+    }
     {   // rotation-only jump resets
         CameraPredictor c;
         Camera a;a.fov=90;Camera b=a;b.rotation.y=10;Camera cut=a;cut.rotation.y=70;
