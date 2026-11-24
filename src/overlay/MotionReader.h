@@ -199,7 +199,6 @@ public:
         for(std::size_t i=0;i<frame.players.size();++i) {
             const auto& p=frame.players[i];const auto& source=*p.motion;
             if(source.poseOffset<0||!WantsPose(frame,p,policy))continue;
-            if(p.dead)continue;
             const auto mark=poseMarks_.find(p.pawn);
             const double age=mark==poseMarks_.end()?1000.:double(mark->second.age);
             const double moved=mark==poseMarks_.end()?0.:std::min((p.position-mark->second.position).Length(),5000.);

@@ -281,6 +281,48 @@ inline void DiscoveryChecks() {
     const auto recovered=reader.Capture(TestPolicy(true),true,true);
     Check(recovered.valid&&recovered.players.size()==3,"capture did not recover after world restore");
 
+    // Draw-policy diet in discovery: team check on, downed hidden. Friendly one,
+    // downed two and dead three are never drawn, so they get no skeleton and,
+    // once a previous scan classified them, no pose prefetch either.
+    {
+        DrawPolicy diet;diet.bones=true;diet.boneDistance=1000;diet.teamCheck=true;diet.showDowned=false;diet.healthBars=true;
+        DrawPolicy withDowned=diet;withDowned.showDowned=true;
+        std::vector<std::vector<Reader::Range>> batches;
+        Reader r(base,[&](auto a,auto d,auto n){return mem.Read(a,d,n);},[&](const auto& ranges){batches.push_back(ranges);});
+        auto touches=[&](const FakePlayer& f){
+            for(const auto& batch:batches)for(const auto& range:batch)
+                if((range.address<f.mesh+0xA40&&f.mesh<range.address+range.size)||(range.address<f.pose+0x10000&&f.pose<range.address+range.size))return true;
+            return false;
+        };
+        const auto first=r.Capture(withDowned,false,false);
+        Check(first.valid&&find(first,two.pawn)&&find(first,two.pawn)->hasBones,"downed enemy with showDowned must be posed");
+        Check(!find(first,one.pawn)->hasBones&&!find(first,three.pawn)->hasBones,"undrawn friendly or dead player was posed in discovery");
+        Check(touches(one)&&touches(three),"no previous scan: pose prefetch must stay unfiltered");
+        batches.clear();
+        const auto second=r.Capture(diet,false,false);
+        Check(second.valid&&second.players.size()==3,"policy discovery capture failed");
+        Check(std::none_of(second.players.begin(),second.players.end(),[](const Player& p){return p.hasBones;}),"undrawn players were posed in discovery");
+        Check(!touches(one)&&!touches(two)&&!touches(three),"discovery prefetched poses for undrawn players");
+    }
+    // Pose offsets survive a dead interval: posed, dead, alive again.
+    {
+        Reader r(base,[&](auto a,auto d,auto n){return mem.Read(a,d,n);});
+        PutLifeTag(mem,three,TagAlive);
+        const auto alive=r.Capture(TestPolicy(true),false,false);
+        const auto* a3=find(alive,three.pawn);
+        Check(a3&&a3->hasBones&&a3->motion&&a3->motion->poseOffset>=0&&a3->motion->componentTransform>=0,"revival scenario: initial pose missing");
+        PutLifeTag(mem,three,TagDead);
+        const auto dead=r.Capture(TestPolicy(true),false,false);
+        const auto* d3=find(dead,three.pawn);
+        Check(d3&&d3->dead&&!d3->hasBones,"dead player must not be posed");
+        Check(d3->motion->poseOffset==a3->motion->poseOffset&&d3->motion->componentTransform==a3->motion->componentTransform,"pose offsets lost while dead");
+        PutLifeTag(mem,three,TagAlive);
+        const auto back=r.Capture(TestPolicy(true),false,false);
+        const auto* b3=find(back,three.pawn);
+        Check(b3&&b3->hasBones&&b3->motion->poseOffset==a3->motion->poseOffset,"revived player not re-posed with carried offsets");
+        PutLifeTag(mem,three,TagDead);
+    }
+
     std::cout<<"PASS: discovery capture over mock memory (roster, names, life tags, weapons, squads, bones, retention, faction carry, failure paths, world change)\n";
 }
 }

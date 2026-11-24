@@ -523,6 +523,16 @@ public:
         frame.slots=static_cast<int>(states.size());
         if(prefetch_) {
             std::vector<Range> ranges;
+            // Same filter as the ESP for pose prefetch, judged on the last scan's
+            // faction/life/squad. No usable previous entry: prefetch anyway (a
+            // stale miss only costs an on-demand read).
+            auto wantsPose=[&](std::uint64_t state,std::uint64_t actor,const Vector* position){
+                const auto it=previousPlayers_.find(state);
+                if(it==previousPlayers_.end()||it->second.player.pawn!=actor||captureStarted_-it->second.time>5) return true;
+                Player cached=it->second.player;
+                if(position) cached.position=*position;
+                return WantsPose(frame,cached,policy);
+            };
             for(auto state:states) if(Pointer(state)) ranges.push_back({state,0x600});
             prefetch_(ranges);ranges.clear();
             for(auto state:states) if(Pointer(state)) {
@@ -538,7 +548,7 @@ public:
                 if(auto root=Ptr(actor+Offsets::ActorRootComponent)) ranges.push_back({root,0x280});
                 if constexpr (Offsets::CurrentHealthVerified) if(auto vitality=Ptr(actor+Offsets::VitalityComponent)) ranges.push_back({vitality,0x180});
                 if(auto faction=Ptr(state+Offsets::PlayerStateFactionComponent)) ranges.push_back({faction,0x140});
-                if(bones) if(auto mesh=Ptr(actor+Offsets::MoverMesh)) ranges.push_back({mesh,0xA40});
+                if(bones&&wantsPose(state,actor,nullptr)) if(auto mesh=Ptr(actor+Offsets::MoverMesh)) ranges.push_back({mesh,0xA40});
             }
             prefetch_(ranges);
             ranges.clear();
@@ -554,7 +564,7 @@ public:
                 auto actor=Ptr(state+Offsets::PlayerStatePawn);
                 auto mesh=actor?Ptr(actor+Offsets::MoverMesh):0;
                 Vector position;
-                if(!mesh||!Position(actor,position)||(position-frame.local.position).Length()/100>boneDistance) continue;
+                if(!mesh||!Position(actor,position)||(position-frame.local.position).Length()/100>boneDistance||!wantsPose(state,actor,&position)) continue;
                 for(auto offset:{0xA18,0x630,0x620,0xA08}) {
                     Array pose;
                     if(Read(mesh+offset,pose)&&Pointer(pose.data)&&pose.count>=10&&pose.count<=1024&&pose.capacity>=pose.count) {
