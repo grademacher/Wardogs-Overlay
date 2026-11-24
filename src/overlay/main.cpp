@@ -1,6 +1,6 @@
 #include <Windows.h>
 #include <d3d11.h>
-#include <dxgi1_2.h>
+#include <dxgi1_3.h>
 #include <dcomp.h>
 #include <dwmapi.h>
 #include <cstdarg>
@@ -549,6 +549,8 @@ static void GrenadeWorker(std::uint64_t base,std::stop_token stop){
 static ComPtr<ID3D11Device> device;
 static ComPtr<ID3D11DeviceContext> context;
 static ComPtr<IDXGISwapChain1> swap;
+static HANDLE frameLatencyWait=nullptr; // waitable swap chain handle; nullptr if unavailable
+static UINT swapFlags=0;                // flags the chain was created with (ResizeBuffers must match)
 static ComPtr<ID3D11RenderTargetView> target;
 static ComPtr<IDCompositionDevice> dcompDevice;
 static ComPtr<IDCompositionTarget> dcompTarget;
@@ -592,6 +594,7 @@ static bool CreateGraphics(HWND window,UINT width,UINT height){
     DXGI_SWAP_CHAIN_DESC1 desc{};desc.Width=width;desc.Height=height;desc.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
     desc.SampleDesc.Count=1;desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;desc.BufferCount=2;
     desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;desc.AlphaMode=DXGI_ALPHA_MODE_PREMULTIPLIED;
+    desc.Flags=DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     HRESULT hr=E_FAIL;ComPtr<IDXGIDevice> dxgi;
     for(auto driver:{D3D_DRIVER_TYPE_HARDWARE,D3D_DRIVER_TYPE_WARP}){
         ComPtr<ID3D11Device> d;ComPtr<ID3D11DeviceContext> c;
@@ -614,6 +617,14 @@ static bool CreateGraphics(HWND window,UINT width,UINT height){
         FAILED(hr=dcompDevice->Commit())){
         GraphicsError(hr,"DirectComposition visual setup");return false;
     }
+    swapFlags=desc.Flags;
+    {
+        ComPtr<IDXGISwapChain2> chain2;
+        if(FAILED(hr=swap.As(&chain2)))Log("Frame pacing: fallback (IDXGISwapChain2 unavailable, 0x%08lX)",static_cast<unsigned long>(hr));
+        else if(FAILED(hr=chain2->SetMaximumFrameLatency(1)))Log("Frame pacing: fallback (SetMaximumFrameLatency failed, 0x%08lX)",static_cast<unsigned long>(hr));
+        else if(!(frameLatencyWait=chain2->GetFrameLatencyWaitableObject()))Log("Frame pacing: fallback (no waitable object)");
+        else Log("Frame pacing: waitable swap chain, max latency 1");
+    }
     Log("DirectComposition flip overlay ready (%u x %u).",width,height);return true;
 }
 static bool CreateTarget(){ComPtr<ID3D11Texture2D> texture;return SUCCEEDED(swap->GetBuffer(0,IID_PPV_ARGS(&texture)))&&SUCCEEDED(device->CreateRenderTargetView(texture.Get(),nullptr,&target));}
@@ -623,7 +634,7 @@ static LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM w,LPARAM l){
     if(message==WM_MOUSEACTIVATE)return MA_NOACTIVATE;
     if(ImGui::GetCurrentContext()&&menu&&ImGui_ImplWin32_WndProcHandler(window,message,w,l))return 1;
     if(message==WM_SIZE&&swap&&w!=SIZE_MINIMIZED){context->OMSetRenderTargets(0,nullptr,nullptr);target.Reset();
-        if(GraphicsError(swap->ResizeBuffers(0,LOWORD(l),HIWORD(l),DXGI_FORMAT_UNKNOWN,0),"Resize")||!CreateTarget())running=false;return 0;}
+        if(GraphicsError(swap->ResizeBuffers(0,LOWORD(l),HIWORD(l),DXGI_FORMAT_UNKNOWN,frameLatencyWait?swapFlags:0),"Resize")||!CreateTarget())running=false;return 0;}
     if(message==WM_ERASEBKGND)return 1;
     if(message==WM_DESTROY){running=false;PostQuitMessage(0);return 0;}
     return DefWindowProcW(window,message,w,l);
@@ -699,8 +710,8 @@ static bool DrawMap(const Wardogs::Frame& frame,const Settings& opts,float width
 // dips can be attributed to CPU (draw/radar/menu) vs composition (present).
 // Render thread only; overhead is a few clock reads and vector pushes per frame.
 struct FrameProfiler {
-    enum Stage { DrawStage, RadarStage, MenuStage, RenderStage, PresentStage, CameraStage, StageCount };
-    static constexpr const char* names[StageCount]={"draw","radar","menu","render","present","camera"};
+    enum Stage { DrawStage, RadarStage, MenuStage, RenderStage, PresentStage, CameraStage, WaitStage, StageCount };
+    static constexpr const char* names[StageCount]={"draw","radar","menu","render","present","camera","wait"};
     std::array<std::vector<float>,StageCount> samples{};
     double windowStart=0;
     void Add(Stage stage,Clock::time_point begin){
@@ -720,6 +731,9 @@ struct FrameProfiler {
             line+=part;
         }
         Log("Frame ms avg/p95 over %.0f s (%zu frames): %s",now-windowStart,samples[DrawStage].size(),line.c_str());
+        DWM_TIMING_INFO timing{};timing.cbSize=sizeof(timing);
+        if(SUCCEEDED(DwmGetCompositionTimingInfo(nullptr,&timing))&&timing.rateRefresh.uiDenominator)
+            Log("refresh %.3f Hz",double(timing.rateRefresh.uiNumerator)/timing.rateRefresh.uiDenominator);
         for(auto& v:samples)v.clear();
         windowStart=now;
     }
@@ -1252,7 +1266,9 @@ int main(int argc,char** argv){
     Wardogs::Frame frame; // reused across rendered frames so SampleInto retains vector capacity
     FrameProfiler profiler;
     while(running){
-        auto start=Clock::now();MSG msg;while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageW(&msg);if(msg.message==WM_QUIT)running=false;}
+        auto start=Clock::now();
+        if(frameLatencyWait){WaitForSingleObjectEx(frameLatencyWait,100,TRUE);profiler.Add(FrameProfiler::WaitStage,start);}
+        MSG msg;while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageW(&msg);if(msg.message==WM_QUIT)running=false;}
         static bool deleteHeld=false,endHeld=false,f6Held=false;
         if(!test){
             const bool del=(GetAsyncKeyState(VK_DELETE)&0x8000)!=0,end=(GetAsyncKeyState(VK_END)&0x8000)!=0;
@@ -1270,6 +1286,10 @@ int main(int argc,char** argv){
         }
         if(blackTest&&frames==20)settings.blackBackground=false;
         if(blackTest&&frames==40)settings.blackBackground=true;
+        if(test&&frames==30){
+            SendMessageW(window,WM_SIZE,SIZE_RESTORED,MAKELPARAM(width,height));
+            if(!target){captureOk=false;Log("FAIL: resize with waitable swap chain");}
+        }
         if(overlayTest&&frames==20)MenuVisible(window,false);
         if(overlayTest&&frames==40)MenuVisible(window,true);
         if(!test)UpdateTaskSwitch(window);
@@ -1354,7 +1374,7 @@ int main(int argc,char** argv){
             }
         }
         if(test&&++frames>=60)running=false;
-        std::this_thread::sleep_until(start+std::chrono::duration<double>(1./120));
+        if(!frameLatencyWait)std::this_thread::sleep_until(start+std::chrono::duration<double>(1./120));
     }
     running=false;if(worker.joinable())worker.join();if(!test)SettingsFile(true);
     ImGui_ImplDX11_Shutdown();ImGui_ImplWin32_Shutdown();ImGui::DestroyContext();target.Reset();dcompVisual.Reset();dcompTarget.Reset();dcompDevice.Reset();swap.Reset();context.Reset();device.Reset();DestroyWindow(window);UnregisterClassW(wc.lpszClassName,wc.hInstance);timeEndPeriod(1);CoUninitialize();
