@@ -67,6 +67,24 @@ class VisualMotion {
     static bool SameSource(const std::shared_ptr<const MotionSource>& a,const std::shared_ptr<const MotionSource>& b) {
         return (!a&&!b)||(a&&b&&a->root==b->root&&a->type==b->type);
     }
+    // Adaptive expiry shared by Latest, SampleInto and PredictInto.
+    double AdaptiveExpiry() const {return std::clamp(interval_*4,.35,.75);}
+    // Repair explicit per-actor read failures from ORIGINAL samples only.
+    // A successful frame omitting an actor is a removal, not a read failure.
+    void RepairUnread(Frame& out,const Sample& latest,double now,double window) const {
+        for(const auto& missing:latest.frame.unreadPlayers) {
+            for(auto i=samples_.rbegin();i!=samples_.rend();++i) {
+                if(now-(*i)->time>window)break;
+                auto found=(*i)->index.find(missing.pawn);
+                if(found!=(*i)->index.end()) {
+                    const auto& old=(*i)->frame.players[found->second];
+                    if(Same(old,missing)&&SameSource(old.motion,missing.motion))out.players.push_back(old);
+                    break;
+                }
+                if(std::none_of((*i)->frame.unreadPlayers.begin(),(*i)->frame.unreadPlayers.end(),[&](const Player& p){return p.pawn==missing.pawn&&p.state==missing.state&&p.mesh==missing.mesh;}))break;
+            }
+        }
+    }
 public:
     void Clear() {samples_.clear();interval_=0;}
     void Push(Frame frame,double time) {
@@ -87,7 +105,7 @@ public:
     const Frame* Latest(double now) const {
         if(!std::isfinite(now)||samples_.empty())return nullptr;
         const double age=now-samples_.back()->time;
-        if(age<0||age>std::clamp(Interval()*4,.35,.75))return nullptr;
+        if(age<0||age>AdaptiveExpiry())return nullptr;
         return &samples_.back()->frame;
     }
     double Delay(double minimum,bool adaptive) const {
@@ -104,24 +122,10 @@ public:
     void SampleInto(Frame& out,double now,double delay,bool adaptive=false,double playbackTime=-1) const {
         // Increased expiry: when DMA stalls for a short moment we still want
         // to show the last known positions rather than blanking ESP entirely.
-        const double expiry=adaptive?std::clamp(Interval()*4,.35,.75):.20;
+        const double expiry=adaptive?AdaptiveExpiry():.20;
         if(samples_.empty()||now-samples_.back()->time>expiry){out=Frame{};return;}
         out=samples_.back()->frame;
-        const auto& latest=*samples_.back();
-        // Repair explicit per-actor read failures from ORIGINAL samples only.
-        // A successful frame omitting an actor is a removal, not a read failure.
-        for(const auto& missing:latest.frame.unreadPlayers) {
-            for(auto i=samples_.rbegin();i!=samples_.rend();++i) {
-                if(now-(*i)->time>(adaptive?expiry:.25))break;
-                auto found=(*i)->index.find(missing.pawn);
-                if(found!=(*i)->index.end()) {
-                    const auto& old=(*i)->frame.players[found->second];
-                    if(Same(old,missing)&&SameSource(old.motion,missing.motion))out.players.push_back(old);
-                    break;
-                }
-                if(std::none_of((*i)->frame.unreadPlayers.begin(),(*i)->frame.unreadPlayers.end(),[&](const Player& p){return p.pawn==missing.pawn&&p.state==missing.state&&p.mesh==missing.mesh;}))break;
-            }
-        }
+        RepairUnread(out,*samples_.back(),now,adaptive?expiry:.25);
 
         // Repair transient bone misses on currently present, fresh actors.
         // Extended search window .08->.18: when DMA stalls briefly we can
@@ -257,29 +261,21 @@ public:
     // positions; nothing extrapolates backwards. Allocation-free beyond 'out'.
     PredictStats PredictInto(Frame& out,double now,double target) const {
         PredictStats stats;
-        const double expiry=std::clamp(Interval()*4,.35,.75);
+        const double expiry=AdaptiveExpiry();
         if(samples_.empty()||now-samples_.back()->time>expiry){out=Frame{};return stats;}
-        stats.newestAgeMs=(now-samples_.back()->time)*1000.;
         out=samples_.back()->frame;
-        const auto& latest=*samples_.back();
-        for(const auto& missing:latest.frame.unreadPlayers) {
-            for(auto i=samples_.rbegin();i!=samples_.rend();++i) {
-                if(now-(*i)->time>expiry)break;
-                auto found=(*i)->index.find(missing.pawn);
-                if(found!=(*i)->index.end()) {
-                    const auto& old=(*i)->frame.players[found->second];
-                    if(Same(old,missing)&&SameSource(old.motion,missing.motion))out.players.push_back(old);
-                    break;
-                }
-                if(std::none_of((*i)->frame.unreadPlayers.begin(),(*i)->frame.unreadPlayers.end(),[&](const Player& p){return p.pawn==missing.pawn&&p.state==missing.state&&p.mesh==missing.mesh;}))break;
-            }
-        }
+        RepairUnread(out,*samples_.back(),now,expiry);
+        // Non-finite times: the latest frame, repaired but unpredicted.
+        if(!std::isfinite(now)||!std::isfinite(target))return stats;
+        stats.newestAgeMs=(now-samples_.back()->time)*1000.;
         // Walk newest->oldest through this player's own captures, bridging
         // explicit read misses only. Removals, identity/life/source changes
         // and jumps > JumpDistance end the walk. Returns true at a boundary.
         auto predict=[&](Player& player,auto&& lookup)->bool {
             std::array<Prediction::TimedPosition,4> fit{};size_t count=0;
-            const Player* posed=nullptr;bool boundary=false;Vector previous{};
+            // posed: newest posed sample on the walk; backfill: the next older
+            // posed sample, which supplies bones the newest pose lacks.
+            const Player* posed=nullptr;const Player* backfill=nullptr;bool boundary=false;Vector previous{};
             for(auto it=samples_.rbegin();it!=samples_.rend();++it) {
                 const Sample& sample=**it;
                 bool missed=false;
@@ -290,8 +286,14 @@ public:
                 if(count&&fit[0].time-sample.time>.75)break;
                 previous=found->position;
                 if(count<fit.size())fit[count++]={sample.time,found->position};
-                if(!posed&&found->hasBones)posed=found;
-                if(count==fit.size()&&posed)break;
+                if(found->hasBones) {
+                    if(!posed) {
+                        posed=found;
+                        // A complete newest pose needs no backfill.
+                        if(std::all_of(posed->boneValid.begin(),posed->boneValid.end(),[](bool b){return b;}))backfill=posed;
+                    } else if(!backfill) backfill=found;
+                }
+                if(count==fit.size()&&backfill)break;
             }
             if(!count)return boundary;
             const Prediction::TimedPosition& newestOwn=fit[0];
@@ -300,8 +302,9 @@ public:
             const Vector root=Prediction::Extrapolate(newestOwn.position,newestOwn.time,velocity,target);
             if(posed) {
                 for(size_t bone=0;bone<22;++bone) {
-                    player.boneValid[bone]=posed->boneValid[bone];
-                    player.bones[bone]=posed->boneValid[bone]?root+(posed->bones[bone]-posed->position):Vector{};
+                    const Player* source=posed->boneValid[bone]?posed:(backfill&&backfill->boneValid[bone]?backfill:nullptr);
+                    player.boneValid[bone]=source!=nullptr;
+                    player.bones[bone]=source?root+(source->bones[bone]-source->position):Vector{};
                 }
             } else {
                 const Vector shift=root-player.position;

@@ -234,7 +234,86 @@ inline void PredictIntoChecks() {
         m.PredictInto(out,newest+.80,newest+.83);
         Check(!out.valid&&out.players.empty(),"expiry: stale history still drawn");
     }
-    std::cout<<"PASS: PredictInto constant velocity, rigid stale pose, teleport/identity boundaries, span cap, unread repair, expiry\n";
+    {   // life-state change (downed, then dead) stops the walk
+        for(int kind=0;kind<2;++kind){
+            VisualMotion m;
+            for(int i=0;i<5;++i)m.Push(MovingFrame(t0+i*step,true),t0+i*step);
+            Frame changed=MovingFrame(newest,true);
+            if(kind==0)changed.players[0].downed=true;else changed.players[0].dead=true;
+            const double latest=changed.players[0].position.x;
+            m.Push(std::move(changed),newest);
+            Frame out;
+            const auto stats=m.PredictInto(out,newest+.005,newest+.030);
+            Check(out.valid&&out.players.size()==1&&Close(out.players[0].position.x,latest,1e-9),"life change: extrapolated across it");
+            Check(stats.boundaries==1,"life change: boundary not counted");
+        }
+    }
+    {   // missing (not unread) in an older sample stops the walk: nothing older
+        // than the gap reaches the fit or the bones
+        VisualMotion m;
+        for(int i=0;i<=5;++i){
+            const double t=t0+i*step;Frame f=MovingFrame(t,i<3);
+            if(i<3){auto& p=f.players[0];const Vector off{-400,0,0};p.position=p.position+off;for(auto& b:p.bones)b=b+off;}
+            if(i==3)f.players.clear();
+            m.Push(std::move(f),t);
+        }
+        Frame out;
+        const auto stats=m.PredictInto(out,newest+.005,newest+.030);
+        Check(out.valid&&out.players.size()==1&&Close(out.players[0].position.x,2000.*(newest+.030),1e-6),"removal gap: fit crossed the gap");
+        Check(!out.players[0].hasBones,"removal gap: pose from before the gap used");
+        Check(stats.boundaries==0,"removal gap: two usable samples counted as boundary");
+    }
+    {   // motion source (root/type) change stops the walk
+        VisualMotion m;
+        auto a=std::make_shared<MotionSource>();a->root=1;a->type=2;
+        auto b=std::make_shared<MotionSource>();b->root=3;b->type=2;
+        for(int i=0;i<5;++i){Frame f=MovingFrame(t0+i*step,true);f.players[0].motion=a;m.Push(std::move(f),t0+i*step);}
+        Frame changed=MovingFrame(newest,true);changed.players[0].motion=b;
+        const double latest=changed.players[0].position.x;
+        m.Push(std::move(changed),newest);
+        Frame out;
+        const auto stats=m.PredictInto(out,newest+.005,newest+.030);
+        Check(out.valid&&out.players.size()==1&&Close(out.players[0].position.x,latest,1e-9),"source change: extrapolated across it");
+        Check(stats.boundaries==1,"source change: boundary not counted");
+    }
+    {   // a posed sample older than a teleport never supplies bones
+        VisualMotion m;
+        for(int i=0;i<5;++i)m.Push(MovingFrame(t0+i*step,true),t0+i*step);
+        Frame jump=MovingFrame(newest,false);
+        jump.players[0].position=jump.players[0].position+Vector{5000,0,0};
+        m.Push(std::move(jump),newest);
+        Frame out;
+        m.PredictInto(out,newest+.005,newest+.030);
+        Check(out.valid&&out.players.size()==1&&!out.players[0].hasBones,"teleport: pre-jump pose used for bones");
+        Check(std::none_of(out.players[0].boneValid.begin(),out.players[0].boneValid.end(),[](bool v){return v;}),"teleport: pre-jump bone validated");
+    }
+    {   // bone backfill: a bone invalid in the newest posed sample comes from the
+        // next older posed sample, using that sample's own root offset
+        VisualMotion m;
+        for(int i=0;i<5;++i)m.Push(MovingFrame(t0+i*step,i==2),t0+i*step);
+        Frame f=MovingFrame(newest,true);
+        f.players[0].boneValid[7]=false;f.players[0].bones[7]={-9999,0,0};
+        f.players[0].boneValid[12]=false;f.players[0].bones[12]={};
+        m.Push(std::move(f),newest);
+        Frame out;
+        m.PredictInto(out,newest+.005,newest+.030);
+        Check(out.valid&&out.players.size()==1,"backfill: no player");
+        Check(BonesAtOffsets(out.players[0]),"backfill: missing bones not filled from the older pose");
+    }
+    {   // non-finite now/target: latest frame, unpredicted
+        const double nan=std::numeric_limits<double>::quiet_NaN(),inf=std::numeric_limits<double>::infinity();
+        const std::pair<double,double> cases[]{{newest+.005,nan},{newest+.005,inf},{newest+.005,-inf},{nan,newest+.030},{-inf,newest+.030}};
+        for(const auto& [now,target]:cases){
+            VisualMotion m;
+            for(int i=0;i<=5;++i)m.Push(MovingFrame(t0+i*step,true),t0+i*step);
+            Frame out;
+            const auto stats=m.PredictInto(out,now,target);
+            Check(out.valid&&out.players.size()==1&&out.players[0].position.x==2000.*newest&&out.local.position.x==1000.*newest,"non-finite: frame was predicted");
+            Check(BonesAtOffsets(out.players[0],0),"non-finite: bones changed");
+            Check(stats.players==0&&std::isfinite(stats.newestAgeMs),"non-finite: stats wrong");
+        }
+    }
+    std::cout<<"PASS: PredictInto constant velocity, rigid stale pose, teleport/identity/life/source/removal boundaries, bone backfill, span cap, unread repair, expiry, non-finite times\n";
 }
 
 }
