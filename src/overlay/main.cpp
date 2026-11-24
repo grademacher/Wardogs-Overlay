@@ -747,7 +747,7 @@ struct FrameProfiler {
 // live camera read. 0 and above: predict players and camera to now+latency.
 struct MotionView {
     Wardogs::Prediction::CameraPredictor camera;
-    bool hasCamera=false;
+    bool hasCamera=false;double lastLive=0;
     std::pair<std::uint64_t,std::uint64_t> identity{};
     // Camera history from another world or local pawn must not steer prediction.
     void Follow(std::pair<std::uint64_t,std::uint64_t> current){
@@ -758,10 +758,13 @@ struct MotionView {
         if(latencyMs<0){motion.SampleInto(frame,now,-latencyMs/1000.,true,target);return {};}
         return motion.PredictInto(frame,now,target);
     }
-    // live: a real camera read taken at 'now', or nullptr when none this frame
-    // (rate-limited or failed); prediction then continues from existing history.
-    void Project(Wardogs::Frame& frame,double now,int latencyMs,const Wardogs::Camera* live){
-        if(live){camera.Add(now,*live);hasCamera=true;}
+    // live: a real camera read completed at liveTime, or nullptr when none this
+    // frame (rate-limited or failed); prediction then continues from existing
+    // history. Once no live read has arrived for MaxSpan, the history is dropped
+    // and the streamed snapshot camera is used until reads resume.
+    void Project(Wardogs::Frame& frame,double now,int latencyMs,const Wardogs::Camera* live,double liveTime=0){
+        if(live){camera.Add(liveTime,*live);hasCamera=true;lastLive=liveTime;}
+        if(hasCamera&&now-lastLive>Wardogs::Prediction::MaxSpan){camera.Reset();hasCamera=false;}
         if(!frame.valid)return;
         if(latencyMs<0){if(live)frame.camera=*live;}
         else if(hasCamera)frame.camera=camera.Predict(now+latencyMs/1000.); // fov from the latest live read
@@ -1118,7 +1121,7 @@ static bool Menu(const std::string& message,float hz){
     if(ImGui::BeginTabItem("Radar")){
         changed|=ImGui::Checkbox("Enable radar",&edit.radar);
         changed|=ImGui::Checkbox("Smooth radar movement",&edit.radarSmoothing);
-        ImGui::TextWrapped(edit.radarSmoothing?"Smooth movement adds some delay.":"Latest readings respond sooner but may look stepped.");
+        ImGui::TextWrapped(edit.radarSmoothing?"Smooth movement follows the latency compensation setting (no extra delay at 0 ms and above).":"Latest readings respond sooner but may look stepped.");
         changed|=ImGui::SliderInt("Radar range",&edit.radarRange,10,1000,"%d m",ImGuiSliderFlags_AlwaysClamp);
         changed|=ImGui::SliderInt("Radar size",&edit.radarSize,160,400,"%d px",ImGuiSliderFlags_AlwaysClamp);
         changed|=ImGui::SliderInt("Blip border size",&edit.radarBlipBorder,0,6,"%d px",ImGuiSliderFlags_AlwaysClamp);
@@ -1199,26 +1202,44 @@ static Wardogs::Frame TestFrame(double time){
 // a 120 Hz live camera feeds the predictor and players must track the
 // constant-velocity truth at the display time. Captures are stamped half a
 // render tick before arrival so no render target lands exactly on a capture.
+// In predict mode live reads stop for ticks 600..659: prediction continues for
+// up to MaxSpan, then the streamed snapshot camera must be used until reads resume.
 static bool MotionTest(int latencyMs){
-    Wardogs::VisualMotion motion;MotionView view;Wardogs::Frame f;double previous{};bool started=false;int advances=0;
+    Wardogs::VisualMotion motion;MotionView view;Wardogs::Frame f;double previous{},lastLive{};bool started=false;int advances=0,fallbacks=0;
     auto truth=[](double t){return (t-30)*100;};
     for(int tick=0;tick<960;++tick){
         const double now=30+tick/120.;
         if(tick%2==0){const double captured=now-1/240.;auto c=TestFrame(0);double y=truth(captured);c.camera.location.y=y;for(auto& p:c.players){p.position.y+=y;for(auto& b:p.bones)b.y+=y;}motion.Push(std::move(c),captured);}
         view.Follow(motion.Identity());
         view.Sample(motion,f,now,latencyMs);
+        const bool dropped=tick>=600&&tick<660;
         Wardogs::Camera live{};live.fov=90;live.location.y=truth(now);
-        view.Project(f,now,latencyMs,latencyMs<0?nullptr:&live);
+        const bool liveRead=latencyMs>=0&&!dropped;if(liveRead)lastLive=now;
+        view.Project(f,now,latencyMs,liveRead?&live:nullptr,now);
         if(tick<240)continue;if(!f.valid||f.players.size()!=100)return false;
-        const auto& p=f.players[0];double x{},y{};if(!Wardogs::Project(f.camera,p.position,1920,1080,x,y))return false;
-        if(std::abs(x-384)>(latencyMs<0?1e-5:1.))return false;
-        // Replay: the camera shares the playback time. Predict: the camera must sit
-        // on the truth at now+latency (so x is not trivially 384 from two stale
-        // views) and the first player must advance every frame.
-        if(latencyMs>=0&&std::abs(f.camera.location.y-truth(now+latencyMs/1000.))>1e-3)return false;
+        const auto& p=f.players[0];
+        // Camera truth checks only while the prediction span stays under MaxSpan
+        // (beyond it extrapolation is capped by design) and not on the first tick
+        // after reads resume (a single sample predicts no motion yet).
+        const double gap=now-lastLive;
+        const bool fallback=latencyMs>=0&&gap>Wardogs::Prediction::MaxSpan+.005;
+        const bool settled=latencyMs<0||(gap+latencyMs/1000.<Wardogs::Prediction::MaxSpan-.002&&tick!=660);
+        if(fallback){
+            const auto* snapshot=motion.Latest(now);
+            if(!snapshot||f.camera.location.y!=snapshot->camera.location.y)return false;
+            ++fallbacks;
+        } else if(settled){
+            double x{},y{};if(!Wardogs::Project(f.camera,p.position,1920,1080,x,y))return false;
+            if(std::abs(x-384)>(latencyMs<0?1e-5:1.))return false;
+            // Replay: the camera shares the playback time. Predict: the camera must
+            // sit on the truth at now+latency (so x is not trivially 384 from two
+            // stale views).
+            if(latencyMs>=0&&std::abs(f.camera.location.y-truth(now+latencyMs/1000.))>1e-3)return false;
+        }
+        // Replay: the camera advances every frame. Predict: the first player does.
         const double moved=latencyMs<0?f.camera.location.y:p.position.y;
         if(started){double delta=moved-previous;if(delta<=.01||delta>=2)return false;++advances;}previous=moved;started=true;
-    }return advances==719;
+    }return advances==719&&(latencyMs<0||fallbacks>=40);
 }
 static bool MotionTest(){return MotionTest(-25)&&MotionTest(20);}
 static bool CapturePng(const std::filesystem::path& path,bool opaque=false){
@@ -1243,8 +1264,9 @@ static bool CapturePng(const std::filesystem::path& path,bool opaque=false){
 // just the camera block right before drawing and project with the freshest
 // view; player interpolation is untouched. Any failure keeps the streamed
 // camera for this frame. Returns true only for a real, valid read (into
-// 'camera'); rate-limited skips and failures return false.
-static bool RefreshCamera(const Wardogs::Frame& frame,Wardogs::Camera& camera) {
+// 'camera', with 'readTime' = when the transfer completed; the device lock can
+// delay it a few ms); rate-limited skips and failures return false.
+static bool RefreshCamera(const Wardogs::Frame& frame,Wardogs::Camera& camera,double& readTime) {
     if(!frame.valid||!processReady.load()||!Wardogs::Pointer(frame.cameraManager)||frame.cameraOffset<0)return false;
     static double lastRefresh=0;const double now=Seconds();
     if(now-lastRefresh<0.005)return false; // never let the GUI loop outpace the device
@@ -1253,6 +1275,7 @@ static bool RefreshCamera(const Wardogs::Frame& frame,Wardogs::Camera& camera) {
         if(!Dma::vmm||!Dma::pid)return;
         ok=VMMDLL_MemReadEx(Dma::vmm,Dma::pid,frame.cameraManager+frame.cameraOffset,data.data(),DWORD(data.size()),&got,VMMDLL_FLAG_NOCACHE)&&got==DWORD(data.size());
     });
+    const double completed=Seconds();
     if(!ok)return false;
     lastRefresh=now;
     Wardogs::Camera read{};
@@ -1260,7 +1283,7 @@ static bool RefreshCamera(const Wardogs::Frame& frame,Wardogs::Camera& camera) {
     std::memcpy(&read.rotation,data.data()+0x28,24);
     std::memcpy(&read.fov,data.data()+0x40,4);
     if(!read.location.Valid()||!read.rotation.Valid(361)||std::abs(read.rotation.x)>90||!std::isfinite(read.fov)||read.fov<=1||read.fov>=160)return false;
-    camera=read;return true;
+    camera=read;readTime=completed;return true;
 }
 int main(int argc,char** argv){
     // Linker dependent-load flags protect startup imports before main runs.
@@ -1373,8 +1396,8 @@ int main(int argc,char** argv){
                 if(latencyMs>=0&&frame.valid)freshness.Add(stats);
             }
             const auto cameraStart=Clock::now();
-            Wardogs::Camera live{};const bool fresh=RefreshCamera(frame,live);
-            motionView.Project(frame,renderNow,latencyMs,fresh?&live:nullptr);
+            Wardogs::Camera live{};double liveTime{};const bool fresh=RefreshCamera(frame,live,liveTime);
+            motionView.Project(frame,renderNow,latencyMs,fresh?&live:nullptr,liveTime);
             profiler.Add(FrameProfiler::CameraStage,cameraStart);
             freshness.Report(renderNow,latencyMs,motionView.camera);
         }
