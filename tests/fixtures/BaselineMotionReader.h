@@ -1,3 +1,4 @@
+// Re-frozen 2026-11-24 before the freshness overhaul (includes 2026-11-20 review fixes).
 #pragma once
 #include "../../src/core/Reader.h"
 
@@ -8,7 +9,20 @@ class BaselineMotionReader {
     Reader::ReadFn read_;
     Reader::PrefetchFn prefetch_;
     std::uint64_t base_,world_{};
-    std::size_t poseCursor_{};
+    // Priority pose rotation state: each pawn's last posed position and how
+    // many captures ago it was posed. Aging guarantees no one starves; the
+    // movement term serves visibly moving players more often.
+    struct PoseMark {Vector position{};std::uint32_t age{};};
+    std::unordered_map<std::uint64_t,PoseMark> poseMarks_;
+    struct PoseCandidate {std::size_t index;double priority;};
+    std::vector<PoseCandidate> poseCandidates_;
+    // Owned by this reader's worker, never published in a Frame. Keep capacity
+    // across captures; reset validity and pose metadata before every reuse.
+    struct Pose {Array array{};Transform component{};std::vector<int> indices;};
+    std::vector<Reader::Range> ranges_;
+    std::vector<Pose> poses_;
+    std::vector<Transform> transforms_;
+    std::vector<std::uint8_t> transformValid_;
     struct LifeSnapshot {
         std::uint64_t state{},mesh{},root{},type{};
         std::uint32_t id{};int kind=-1;bool dead{},downed{};double observedAt{};
@@ -67,13 +81,15 @@ public:
     BaselineMotionReader(std::uint64_t base,Reader::ReadFn read,Reader::PrefetchFn prefetch):read_(std::move(read)),prefetch_(std::move(prefetch)),base_(base){}
     Frame Capture(const Frame& seed,bool bones,double boneDistance) {
         if(!seed.valid||!seed.local.motion||!Pointer(seed.controller)||!Pointer(seed.cameraManager)||seed.cameraOffset<0) return {};
-        if(world_!=seed.world){lastLife_.clear();poseCursor_=0;world_=seed.world;}
+        if(world_!=seed.world){lastLife_.clear();poseMarks_.clear();world_=seed.world;}
         std::unordered_set<std::uint64_t> roster;
         for(const auto& p:seed.players)roster.insert(p.pawn);
         std::erase_if(lastLife_,[&](const auto& pair){return !roster.contains(pair.first);});
+        std::erase_if(poseMarks_,[&](const auto& pair){return !roster.contains(pair.first);});
         Frame frame=seed;
         frame.unreadPlayers.clear();frame.identityRejects=frame.lifeRejects=0;
-        std::vector<Reader::Range> ranges{{base_+Offsets::GWorld,8},{seed.controller+Offsets::CameraManager,8},
+        auto& ranges=ranges_;
+        ranges={{base_+Offsets::GWorld,8},{seed.controller+Offsets::CameraManager,8},
             {seed.controller+Offsets::ControllerPawnCurrent,8},{seed.controller+Offsets::ControllerPawn,8},{seed.controller+Offsets::ControllerPawnAlt,8}};
         IdentityRanges(ranges,seed.local);
         for(const auto& p:seed.players) if(p.motion) IdentityRanges(ranges,p);
@@ -129,46 +145,68 @@ public:
             }
             // Vitality component is structural metadata discovered by the slow
             // scan. Cache it in the seed; only its health pair is dynamic.
-            if(Offsets::CurrentHealthVerified&&Pointer(p.vitality)) {
-                ranges.push_back({p.vitality+Offsets::VitalityCurrent,sizeof(float)});
-                ranges.push_back({p.vitality+Offsets::VitalityMax,sizeof(float)});
-            }
+            // Inline pawn health floats (live-verified 2026-11-15). The
+            // vitality component pair stays an on-demand fallback: no prefetch.
+            ranges.push_back({p.pawn+Offsets::PawnHealthCurrent,sizeof(float)});
+            ranges.push_back({p.pawn+Offsets::PawnHealthMax,sizeof(float)});
         }
         prefetch_(ranges);ranges.clear();
         for(auto& p:frame.players) {
             struct Health {float current,max;} health{};
             auto valid=[](Health h){return std::isfinite(h.current)&&std::isfinite(h.max)&&h.max>0&&h.max<1e6&&h.current>=0&&h.current<=h.max*2;};
-            bool hasHealth=false;
-            if(Offsets::CurrentHealthVerified&&p.vitality) {
+            bool hasHealth=Read(p.pawn+Offsets::PawnHealthCurrent,health.current)&&Read(p.pawn+Offsets::PawnHealthMax,health.max)&&valid(health);
+            p.healthSource=hasHealth?2:0;
+            if(!hasHealth&&Offsets::CurrentHealthVerified&&p.vitality) {
                 const bool currentOk=Read(p.vitality+Offsets::VitalityCurrent,health.current);
                 const bool maxOk=Read(p.vitality+Offsets::VitalityMax,health.max);
                 hasHealth=currentOk&&maxOk&&valid(health);
+                if(hasHealth)p.healthSource=1;
             }
-            p.healthSource=hasHealth?1:0;
             p.health=-1;p.rawHealth=p.rawMaxHealth=0;
             if(hasHealth){p.rawHealth=health.current;p.rawMaxHealth=health.max;}
             if(hasHealth)
                 p.health=static_cast<int>(std::clamp(health.current/health.max*100.f,0.f,100.f));
             std::uint8_t bleedout{};
-            const bool hasBleedout=Read(p.pawn+Offsets::BleedoutState,bleedout);
+            const bool hasBleedout=Offsets::BleedoutByteVerified&&Read(p.pawn+Offsets::BleedoutState,bleedout);
             ResolveLife(p,hasHealth,health.current,hasBleedout?bleedout:-1);
             lastLife_[p.pawn]={p.state,p.mesh,p.motion->root,p.motion->type,p.lifeId,p.lifeKind,p.dead,p.downed,p.lifeObservedAt};
         }
         if(!Position(*seed.local.motion,frame.local.position))return failed("Local position read failed");
         std::erase_if(frame.players,[&](Player& p){if(Position(*p.motion,p.position))return false;frame.unreadPlayers.push_back(p);return true;});
-        struct Pose {Array array{};Transform component{};std::vector<int> indices;};
-        std::vector<Pose> poses(frame.players.size());
-        // Bound expensive pose work without dropping anyone's position or life update.
-        // Rotate through the entire roster so a crowded view cannot starve a player.
-        constexpr std::size_t poseBudget=32;
-        std::size_t serviced=0,visited=0;
-        const auto start=frame.players.empty()?0:poseCursor_%frame.players.size();
-        for(;visited<frame.players.size()&&serviced<poseBudget;++visited) {
-            const auto i=(start+visited)%frame.players.size();
-            auto& p=frame.players[i];auto& pose=poses[i];const auto& source=*p.motion;
+        auto& poses=poses_;
+        if(poses.size()<frame.players.size())poses.resize(frame.players.size());
+        for(size_t i=0;i<frame.players.size();++i){
+            poses[i].array={};poses[i].component={};poses[i].indices.clear();
+        }
+        // Bound expensive pose work without dropping anyone's position or life
+        // update. Priority rotation: staleness (captures since a player's last
+        // pose) grows without bound so a crowded view cannot starve anyone,
+        // while distance moved since that pose breaks ties toward the players
+        // whose skeleton lag is most visible. Never-posed players sort first.
+        // Budget raised 32->56 (2026-11-17): pose reads are selective (mapped
+        // bones + ancestors only), so the rotation gap — not DMA volume — was
+        // the skeleton-lag driver. Watch the Reader scatter log if descriptors
+        // or bytes balloon on crowded servers.
+        constexpr std::size_t poseBudget=56;
+        auto& candidates=poseCandidates_;candidates.clear();
+        for(std::size_t i=0;i<frame.players.size();++i) {
+            const auto& p=frame.players[i];const auto& source=*p.motion;
             if(!bones||source.poseOffset<0||(p.position-frame.local.position).Length()/100>boneDistance)continue;
             if(p.dead)continue;
-            ++serviced;
+            const auto mark=poseMarks_.find(p.pawn);
+            const double age=mark==poseMarks_.end()?1000.:double(mark->second.age);
+            const double moved=mark==poseMarks_.end()?0.:std::min((p.position-mark->second.position).Length(),5000.);
+            candidates.push_back({i,age*100.+moved});
+        }
+        if(candidates.size()>poseBudget) {
+            std::partial_sort(candidates.begin(),candidates.begin()+static_cast<std::ptrdiff_t>(poseBudget),candidates.end(),[](const auto& a,const auto& b){return a.priority>b.priority;});
+            candidates.resize(poseBudget);
+        }
+        // Queue scatter ranges in roster order, as the round-robin did.
+        std::sort(candidates.begin(),candidates.end(),[](const auto& a,const auto& b){return a.index<b.index;});
+        for(const auto& candidate:candidates) {
+            const auto i=candidate.index;
+            auto& p=frame.players[i];auto& pose=poses[i];const auto& source=*p.motion;
             // Relaxed limits: count up to 2048, removed redundant capacity>4096 check.
             // Raised translation tolerance 500->800 to tolerate fast movement.
             if(!Read(p.mesh+source.poseOffset,pose.array)||!Pointer(pose.array.data)||pose.array.count<10||pose.array.count>2048||pose.array.capacity<pose.array.count)continue;
@@ -190,21 +228,46 @@ public:
             for(int index:pose.indices) ranges.push_back({pose.array.data+std::uint64_t(index)*sizeof(Transform),sizeof(Transform)});
             ranges.push_back({p.mesh+source.poseOffset,sizeof(Array)});
         }
-        poseCursor_=frame.players.empty()?0:(start+visited)%frame.players.size();
+        // Age every mark; a player's mark resets to 0 below only once a pose
+        // actually produced bones (review 2026-11-20: resetting at queue time
+        // sent a player whose pose read then failed to the back of the
+        // rotation with no fresh skeleton).
+        for(auto& entry:poseMarks_) ++entry.second.age;
         // Camera is captured in the last phase alongside the poses.
         ranges.push_back({seed.cameraManager+seed.cameraOffset,0x60});
+        // Visibility check: per-player mesh LastRenderTime plus the world-time
+        // anchor. Inert (no reads) until --watch-visible verifies both offsets
+        // and MeshLastRenderVerified flips to true.
+        if(Offsets::MeshLastRenderVerified) {
+            for(const auto& p:frame.players) if(p.mesh) ranges.push_back({p.mesh+Offsets::MeshLastRenderTime,sizeof(float)});
+            if(Pointer(seed.world)) ranges.push_back({seed.world+Offsets::WorldTimeSeconds,sizeof(float)});
+        }
         prefetch_(ranges);
         std::array<std::uint8_t,0x60> camera{};
         if(!Read(seed.cameraManager+seed.cameraOffset,camera))return failed("Camera data read failed");
         std::memcpy(&frame.camera.location,camera.data()+0x10,24);std::memcpy(&frame.camera.rotation,camera.data()+0x28,24);std::memcpy(&frame.camera.fov,camera.data()+0x40,4);
         if(!frame.camera.location.Valid()||!frame.camera.rotation.Valid(361)||std::abs(frame.camera.rotation.x)>90||!std::isfinite(frame.camera.fov)||frame.camera.fov<=1||frame.camera.fov>=160)return failed("Camera data invalid");
+        if(Offsets::MeshLastRenderVerified) {
+            float worldTime{};
+            const bool hasTime=Read(seed.world+Offsets::WorldTimeSeconds,worldTime)&&std::isfinite(worldTime)&&worldTime>0;
+            for(auto& p:frame.players) {
+                float lastRender{};
+                if(!hasTime||!p.mesh||!Read(p.mesh+Offsets::MeshLastRenderTime,lastRender)||!std::isfinite(lastRender)){p.visible=-1;continue;}
+                const double age=double(worldTime)-double(lastRender);
+                // A mesh rendered within ~100 ms is on someone's screen now.
+                if(age<-5.||age>3600.){p.visible=-1;continue;} // clock mismatch, not occlusion
+                p.visible=age<=.10?1:0;
+            }
+        }
         for(size_t i=0;i<frame.players.size();++i) {
             auto& p=frame.players[i];const auto& pose=poses[i];const auto& source=*p.motion;
             if(pose.indices.empty())continue;
             Array currentArray{};
             if(!Read(p.mesh+source.poseOffset,currentArray)||currentArray.data!=pose.array.data||currentArray.count!=pose.array.count)continue;
             const auto needed=static_cast<std::size_t>(pose.indices.back()+1);
-            std::vector<Transform> transforms(needed);std::vector<bool> valid(needed);
+            auto& transforms=transforms_;auto& valid=transformValid_;
+            transforms.resize(needed);valid.resize(needed);
+            std::fill(valid.begin(),valid.end(),std::uint8_t{0});
             for(int index:pose.indices) valid[index]=Read(pose.array.data+std::uint64_t(index)*sizeof(Transform),transforms[index])&&transforms[index].Valid();
             for(size_t slot=0;slot<22;++slot) {
                 int index=source.selected[slot];if(index<0||index>=int(needed)||!valid[index])continue;
@@ -221,6 +284,7 @@ public:
             }
             const double spine=(p.bones[0]-p.bones[5]).Length();
             p.hasBones=p.boneValid[0]&&p.boneValid[1]&&p.boneValid[2]&&p.boneValid[5]&&spine>=15&&spine<=200;
+            if(p.hasBones)poseMarks_[p.pawn]={p.position,0};
         }
         frame.status="Wardogs motion stream";return frame;
     }
