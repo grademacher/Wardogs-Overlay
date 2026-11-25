@@ -17,7 +17,9 @@ namespace Wardogs {
 // snap or identity boundary with fewer than 2 usable samples; newestAgeMs:
 // now - newest sample; walked: history samples visited by all walks (local
 // player included).
-struct PredictStats { int players{}, capped{}, boundaries{}; double newestAgeMs{}; int walked{}; };
+// fromLocal/eye: whether players were placed relative to our own character,
+// and the median camera-minus-character offset used.
+struct PredictStats { int players{}, capped{}, boundaries{}; double newestAgeMs{}; int walked{}; bool fromLocal{}; Vector eye; };
 // Live-test trace of one player's prediction internals (2026-11-24 helicopter
 // rubber-banding hunt). Filled only for the pawn PredictInto is asked to trace.
 struct PlayerTrace {
@@ -84,6 +86,8 @@ class VisualMotion {
     // A player's newest position held longer than this (and 1.5x its own
     // update interval) is treated as stopped.
     static constexpr double HoldStill=.030;
+    // Newest captures whose camera-to-character offset is median-filtered.
+    static constexpr std::size_t EyeSamples=7;
     // One point's recent history for prediction, built walking newest->oldest.
     // Other players' positions update at the game's network rate (~20-25 Hz,
     // live 2026-11-24), slower than our captures, so most captures repeat the
@@ -384,8 +388,57 @@ public:
         // rigid offsets are never older than it. Returns true at a boundary.
         const double newestTime=samples_.back()->time;
         const double poseWindow=std::clamp(Interval()*1.5,.18,.35);
-        const Vector viewCamera=camera?*camera:samples_.back()->frame.camera.location;
-        if(camera)out.camera.location=*camera;
+        // Without a predicted live camera, extrapolate the captures' own camera
+        // readings to the target (and draw from that camera).
+        Vector viewCamera=samples_.back()->frame.camera.location;
+        if(camera)viewCamera=*camera;
+        else {
+            std::array<Prediction::TimedPosition,4> cams{};std::size_t k=0;
+            for(auto it=samples_.rbegin();it!=samples_.rend()&&k<cams.size();++it)cams[k++]={(*it)->time,(*it)->frame.camera.location};
+            const Vector v=Prediction::Detail::Slope({cams.data(),k});
+            if(v.Length()<=Prediction::MaxSpeed)viewCamera=Prediction::Extrapolate(viewCamera,newestTime,v,target);
+        }
+        out.camera.location=viewCamera;
+        // Reference point for player offsets. Within one game frame the game
+        // updates the camera at a different step from the actors: in a live
+        // helicopter trace (2026-11-24) the camera in a clean capture was a
+        // whole frame ahead of or behind the passengers on ~25% of captures
+        // (offset jumps of exactly one frame of travel along the flight path).
+        // Our own character moves in the same step as other actors, so offsets
+        // are taken from it, and the camera's offset from it (eye height and
+        // head position) is the middle value of the newest captures, which a
+        // one-frame camera glitch cannot move. Falls back to the camera when
+        // fewer than 3 captures carry a valid local position.
+        // A glitched capture's camera sits a frame BEHIND the actors along the
+        // direction of travel (the game updates the camera after them), so the
+        // true offset is the forward-most cluster along our own velocity, not
+        // the majority; when we are not moving the clusters coincide.
+        Vector eye{};bool fromLocal=false;
+        {
+            std::array<Vector,EyeSamples> offsets{};std::array<Prediction::TimedPosition,EyeSamples> locals{};std::size_t k=0;
+            for(auto it=samples_.rbegin();it!=samples_.rend()&&k<offsets.size();++it){
+                const auto& f=(*it)->frame;
+                if(f.local.position.Valid()&&f.camera.location.Valid()){offsets[k]=f.camera.location-f.local.position;locals[k++]={(*it)->time,f.local.position};}
+            }
+            if(k>=3){
+                const Vector velocity=Prediction::Detail::Slope({locals.data(),std::min<std::size_t>(k,4)});
+                const double speed=velocity.Length();
+                const Vector forward=speed>1?velocity*(1./speed):Vector{};
+                double top=-1e300,bottom=1e300;
+                for(std::size_t i=0;i<k;++i){const double s=offsets[i].Dot(forward);top=std::max(top,s);bottom=std::min(bottom,s);}
+                // Split only when the spread is a real camera step (>5 cm).
+                const double cut=top-bottom>5.?(top+bottom)/2.:-1e300;
+                std::array<double,EyeSamples> xs{},ys{},zs{};std::size_t n=0;
+                for(std::size_t i=0;i<k;++i)if(offsets[i].Dot(forward)>=cut){xs[n]=offsets[i].x;ys[n]=offsets[i].y;zs[n]=offsets[i].z;++n;}
+                auto middle=[&](std::array<double,EyeSamples>& v){std::nth_element(v.begin(),v.begin()+n/2,v.begin()+n);return v[n/2];};
+                eye={middle(xs),middle(ys),middle(zs)};
+                fromLocal=true;
+            }
+        }
+        stats.fromLocal=fromLocal;stats.eye=eye;
+        // Players are drawn at drawOrigin + predicted offset from the reference.
+        const Vector drawOrigin=fromLocal?viewCamera-eye:viewCamera;
+        auto referenceOf=[&](const Sample& sample){return fromLocal?sample.frame.local.position:sample.frame.camera.location;};
         auto predict=[&](Player& player,auto&& lookup)->bool {
             MergedFit root,pelvis;bool pelvisBroken=false;
             // posed: newest posed sample on the walk; backfill: the next older
@@ -404,7 +457,7 @@ public:
                 if(!found){if(missed)continue;boundary=true;break;}
                 if(!SameSource(found->motion,player.motion)){boundary=true;break;}
                 if(root.count&&root.fit[0].time-sample.time>.75)break;
-                const Vector seenFrom=sample.frame.camera.location;
+                const Vector seenFrom=referenceOf(sample);
                 if(!root.Add(sample.time,found->position,found->position-seenFrom)){boundary=true;break;}
                 // The skeleton's own history: posed samples' pelvis within the
                 // fit window. A pelvis boundary ends only the pelvis history.
@@ -422,7 +475,7 @@ public:
             pelvis.Finish();
             if(!root.count)return boundary;
             bool untrusted=false,rootRelative=false;
-            const Vector predictedRoot=root.PredictAt(target,viewCamera,untrusted,rootRelative);
+            const Vector predictedRoot=root.PredictAt(target,drawOrigin,untrusted,rootRelative);
             // Capped counts moving players only: a stationary player's newest
             // position is naturally older than MaxSpan.
             if(&player!=&out.local&&((rootRelative&&target-root.fit[0].time>Prediction::MaxSpan)||untrusted))++stats.capped;
@@ -434,7 +487,7 @@ public:
                 // pose keeps moving rigidly with the predicted root instead.
                 const bool anchored=posed->boneValid[5]&&pelvis.count>=2&&SamePosition(pelvis.fit[0].position,posed->bones[5]);
                 Vector anchor{};
-                if(anchored){bool u=false,r=false;anchor=pelvis.PredictAt(target,viewCamera,u,r);}
+                if(anchored){bool u=false,r=false;anchor=pelvis.PredictAt(target,drawOrigin,u,r);}
                 for(size_t bone=0;bone<22;++bone) {
                     const Player* source=posed->boneValid[bone]?posed:(backfill&&backfill->boneValid[bone]?backfill:nullptr);
                     player.boneValid[bone]=source!=nullptr;

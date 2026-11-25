@@ -289,6 +289,7 @@ inline Player MovingPlayer(double time,bool posed,double speed=2000.){
 inline Frame MovingFrame(double time,bool posed){
     Frame f;f.valid=true;f.world=1;f.local.pawn=1;f.camera.fov=90;f.captureTime=time;
     f.local.position={1000.*time,0,0};
+    f.camera.location=f.local.position+Vector{0,0,170}; // the camera rides on our own character
     f.players.push_back(MovingPlayer(time,posed));
     return f;
 }
@@ -368,7 +369,7 @@ inline void PredictIntoChecks() {
             const double truthTime=t0+i*step;
             const double stamped=truthTime+(int(random()%801)-400)/100000.;
             Frame f=MovingFrame(truthTime,true);
-            f.camera.location={speed*truthTime,0,0};
+            f.camera.location={speed*truthTime,0,0};f.local.position=f.camera.location-Vector{0,0,170};
             auto& p=f.players[0];p.position=f.camera.location+seat;
             for(size_t b=0;b<22;++b)p.bones[b]=p.position+BoneOffset(b);
             m.Push(std::move(f),std::max(stamped,t0+i*step-.004)+1e-6*i);
@@ -380,6 +381,45 @@ inline void PredictIntoChecks() {
             worst=std::max(worst,(offset-(seat+BoneOffset(5))).Length());
         }
         Check(worst<1.,"co-moving pilot drifted off its seat relative to the drawn camera");
+    }
+    {   // camera updated at a different step of the game frame (live 2026-11-24
+        // trace): our character and the pilot are consistent, but on ~30% of
+        // captures the camera reading is one game frame behind them. The drawn
+        // pilot must still keep its true offset from the drawn camera.
+        VisualMotion m;std::mt19937 random(77);double worst=0;const double speed=5000.;
+        const Vector eye{0,0,170},seat{68,30,-45};
+        for(int i=0;i<=40;++i){
+            const double t=t0+i*step;
+            Frame f=MovingFrame(t,true);
+            const Vector camera{speed*t,0,0};
+            f.local.position=camera-eye;
+            f.camera.location=random()%10<3?camera-Vector{speed*step,0,0}:camera; // a frame behind
+            auto& p=f.players[0];p.position=camera+seat;
+            for(size_t b=0;b<22;++b)p.bones[b]=p.position+BoneOffset(b);
+            m.Push(std::move(f),t);
+            if(i<8)continue;
+            const double target=t+.012;const Vector drawn{speed*target,0,0};
+            Frame out;m.PredictInto(out,t+.002,target,&drawn);
+            worst=std::max(worst,(out.players[0].bones[5]-out.camera.location-(seat+BoneOffset(5))).Length());
+        }
+        Check(worst<1.,"camera frame lag moved the pilot off its seat");
+        // Same with the lag on most captures (the majority is not the truth).
+        VisualMotion mostly;worst=0;
+        for(int i=0;i<=40;++i){
+            const double t=t0+i*step;
+            Frame f=MovingFrame(t,true);
+            const Vector camera{speed*t,0,0};
+            f.local.position=camera-eye;
+            f.camera.location=i%3!=0?camera-Vector{speed*step,0,0}:camera; // two of every three
+            auto& p=f.players[0];p.position=camera+seat;
+            for(size_t b=0;b<22;++b)p.bones[b]=p.position+BoneOffset(b);
+            mostly.Push(std::move(f),t);
+            if(i<8)continue;
+            const double target=t+.012;const Vector drawn{speed*target,0,0};
+            Frame out;mostly.PredictInto(out,t+.002,target,&drawn);
+            worst=std::max(worst,(out.players[0].bones[5]-out.camera.location-(seat+BoneOffset(5))).Length());
+        }
+        Check(worst<1.,"majority camera lag moved the pilot off its seat");
     }
     {   // a player who stops is not pushed along its old velocity
         VisualMotion m;

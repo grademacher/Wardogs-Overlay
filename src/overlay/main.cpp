@@ -814,7 +814,7 @@ struct MotionView {
     }
     // Live-test trace (2026-11-24): the nearest drawn skeleton within 10 m,
     // chosen from the previous frame, has its prediction internals recorded.
-    std::uint64_t tracePawn=0;mutable Wardogs::PlayerTrace trace;
+    std::uint64_t tracePawn=0;mutable Wardogs::PlayerTrace trace;Wardogs::PredictStats lastStats;
     // Order per frame: Feed the camera readings, then Sample. In prediction
     // mode the camera is predicted first and players are placed relative to
     // it (each player's offset from the camera is what is predicted; live
@@ -829,10 +829,10 @@ struct MotionView {
             if(frame.valid&&live)frame.camera=*live;
             return {};
         }
-        if(!hasCamera)return motion.PredictInto(frame,now,target,nullptr,tracePawn,&trace);
+        if(!hasCamera){lastStats=motion.PredictInto(frame,now,target,nullptr,tracePawn,&trace);return lastStats;}
         const auto predicted=camera.Predict(target); // fov from the latest reading
         lastSpanMs=camera.LastSpan()*1000.;
-        const auto stats=motion.PredictInto(frame,now,target,&predicted.location,tracePawn,&trace);
+        const auto stats=lastStats=motion.PredictInto(frame,now,target,&predicted.location,tracePawn,&trace);
         if(frame.valid)frame.camera=predicted;
         return stats;
     }
@@ -890,31 +890,35 @@ struct PredictionTrace {
                 "cap_t,cap_cam_x,cap_cam_y,cap_cam_z,cap_pelvis_x,cap_pelvis_y,cap_pelvis_z,"
                 "posed,anchored,boundary,pelvis_broken,untrusted,root_n,pelvis_n,root_t,root_seen,pelvis_t,pelvis_seen,"
                 "raw_pelvis_x,raw_pelvis_y,raw_pelvis_z,pelvis_vx,pelvis_vy,pelvis_vz,pelvis_slope_x,pelvis_slope_y,pelvis_slope_z,"
-                "pred_pelvis_x,pred_pelvis_y,pred_pelvis_z,raw_rel_x,raw_rel_y,raw_rel_z,pred_rel_x,pred_rel_y,pred_rel_z\n");
+                "pred_pelvis_x,pred_pelvis_y,pred_pelvis_z,raw_rel_x,raw_rel_y,raw_rel_z,pred_rel_x,pred_rel_y,pred_rel_z,"
+                "cap_local_x,cap_local_y,cap_local_z,raw_rel_local_x,raw_rel_local_y,raw_rel_local_z,from_local,eye_x,eye_y,eye_z\n");
             Log("Trace: writing %ls",path.c_str());
         }
         double capTime=0;const auto* newest=motion.Newest(capTime);
-        Wardogs::Vector capCam,capPelvis;bool capOk=false;
+        Wardogs::Vector capCam,capPelvis,capLocal;bool capOk=false;
         if(newest){
-            capCam=newest->camera.location;
+            capCam=newest->camera.location;capLocal=newest->local.position;
             for(const auto& p:newest->players)if(p.pawn==view.tracePawn&&p.hasBones&&p.boneValid[5]){capPelvis=p.bones[5];capOk=true;break;}
         }
         const auto& cam=view.camera;
         const auto rawRel=capOk?capPelvis-capCam:Wardogs::Vector{};
+        const auto rawRelLocal=capOk?capPelvis-capLocal:Wardogs::Vector{};
         const auto predRel=t.predictedPelvis-frame.camera.location;
         std::fprintf(file,"%.6f,%d,%d,%.6f,%.6f,"
             "%.2f,%.2f,%.2f,%.4f,%.4f,%.6f,%.6f,%.2f,%d,%.1f,%.1f,%.1f,%.2f,"
             "%.6f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,"
             "%d,%d,%d,%d,%d,%d,%d,%.6f,%.6f,%.6f,%.6f,"
             "%.2f,%.2f,%.2f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,"
-            "%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f\n",
+            "%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,"
+            "%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%d,%.2f,%.2f,%.2f\n",
             now,latencyMs,live?1:0,liveTime,liveGameTime,
             frame.camera.location.x,frame.camera.location.y,frame.camera.location.z,frame.camera.rotation.x,frame.camera.rotation.y,
             cam.LatestTime(),cam.LastRead(),cam.LastSpan()*1000.,cam.LastStill()?1:0,cam.LastVelocity().x,cam.LastVelocity().y,cam.LastVelocity().z,cam.LastAngular().y,
             capTime,capCam.x,capCam.y,capCam.z,capPelvis.x,capPelvis.y,capPelvis.z,
             t.posed,t.anchored,t.boundary,t.pelvisBroken,t.untrusted,t.rootUpdates,t.pelvisUpdates,t.rootTime,t.rootSeen,t.pelvisTime,t.pelvisSeen,
             t.rawPelvis.x,t.rawPelvis.y,t.rawPelvis.z,t.pelvisVelocity.x,t.pelvisVelocity.y,t.pelvisVelocity.z,t.pelvisSlope.x,t.pelvisSlope.y,t.pelvisSlope.z,
-            t.predictedPelvis.x,t.predictedPelvis.y,t.predictedPelvis.z,rawRel.x,rawRel.y,rawRel.z,predRel.x,predRel.y,predRel.z);
+            t.predictedPelvis.x,t.predictedPelvis.y,t.predictedPelvis.z,rawRel.x,rawRel.y,rawRel.z,predRel.x,predRel.y,predRel.z,
+            capLocal.x,capLocal.y,capLocal.z,rawRelLocal.x,rawRelLocal.y,rawRelLocal.z,view.lastStats.fromLocal?1:0,view.lastStats.eye.x,view.lastStats.eye.y,view.lastStats.eye.z);
         if(++rows%500==0)std::fflush(file);
         if(rows==MaxRows){std::fflush(file);Log("Trace: %ld rows written, stopped.",rows);}
     }
@@ -1375,7 +1379,7 @@ static bool MotionTest(int latencyMs){
     auto truth=[](double t){return (t-30)*100;};
     for(int tick=0;tick<960;++tick){
         const double now=30+tick/120.;
-        if(tick%2==0){const double captured=now-1/240.;auto c=TestFrame(0);double y=truth(captured);c.camera.location.y=y;for(auto& p:c.players){p.position.y+=y;for(auto& b:p.bones)b.y+=y;}motion.Push(std::move(c),captured);}
+        if(tick%2==0){const double captured=now-1/240.;auto c=TestFrame(0);double y=truth(captured);c.camera.location.y=y;c.local.position={0,y,-170}; /* our character rides with the camera */for(auto& p:c.players){p.position.y+=y;for(auto& b:p.bones)b.y+=y;}motion.Push(std::move(c),captured);}
         view.Follow(motion.Identity());
         const bool dropped=tick>=600&&tick<660;
         Wardogs::Camera live{};live.fov=90;live.location.y=truth(now);
@@ -1392,7 +1396,8 @@ static bool MotionTest(int latencyMs){
         const bool settled=latencyMs<0||(gap+latencyMs/1000.<Wardogs::Prediction::MaxSpan-.002&&tick!=660);
         if(fallback){
             const auto* snapshot=motion.Latest(now);
-            if(!snapshot||f.camera.location.y!=snapshot->camera.location.y)return false;
+            // No live camera: the captures' own camera readings are extrapolated.
+            if(!snapshot||std::abs(f.camera.location.y-truth(now+latencyMs/1000.))>1e-3)return false;
             ++fallbacks;
         } else if(settled){
             double x{},y{};if(!Wardogs::Project(f.camera,p.position,1920,1080,x,y))return false;
