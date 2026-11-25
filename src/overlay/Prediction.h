@@ -53,6 +53,39 @@ inline Vector Extrapolate(Vector latest,double latestTime,Vector velocity,double
     return latest+velocity*std::clamp(target-latestTime,0.,MaxSpan);
 }
 
+// Maps the game's world clock onto our steady clock (Seconds()). Each
+// observation pairs a game time G with a local time L by which that value had
+// certainly been read: L - G = (frame start -> read) + (read -> L) is never
+// below the true offset, so the minimum over the last Window seconds is the
+// tightest estimate. A difference far from it (pause, new world, clock reset)
+// restarts the estimate.
+class GameClock {
+public:
+    static constexpr double Window=2.0,Jump=.5;
+    static constexpr std::size_t MinObservations=5;
+    void Observe(double game,double local){
+        if(!std::isfinite(game)||!std::isfinite(local)||game<=0)return;
+        const double diff=local-game;
+        if(count_&&std::abs(diff-offset_)>Jump)Reset();
+        history_[next_]={local,diff};next_=(next_+1)%history_.size();
+        count_=std::min(count_+1,history_.size());
+        offset_=diff;
+        for(std::size_t i=0;i<count_;++i){
+            const auto& h=history_[i];
+            if(local-h.local<=Window)offset_=std::min(offset_,h.diff);
+        }
+    }
+    bool Valid() const {return count_>=MinObservations;}
+    double Offset() const {return offset_;}
+    double ToLocal(double game) const {return game+offset_;}
+    void Reset(){count_=next_=0;offset_=0;}
+private:
+    struct Observation {double local{},diff{};};
+    std::array<Observation,256> history_{};
+    std::size_t count_{},next_{};
+    double offset_{};
+};
+
 class CameraPredictor {
 public:
     int resets{};

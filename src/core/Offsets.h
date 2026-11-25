@@ -74,6 +74,10 @@ namespace Wardogs::Offsets {
     inline constexpr bool MeshLastRenderVerified = false;
     inline constexpr std::uint64_t MeshLastRenderTime = 0; // UPrimitiveComponent render-time float on the mesh we already read (Player.mesh); TBD via --watch-visible
     inline constexpr std::uint64_t WorldTimeSeconds = 0; // UWorld.TimeSeconds or GameState equivalent; TBD (candidate value at a VISIBLE mark = world time at that moment)
+    // Game world clock (double, seconds, rises 1.0/s; --find-clock 2026-11-20).
+    // Read with every motion capture and live camera read so positions and
+    // camera frames are timed by the game frame that produced them.
+    inline constexpr std::uint64_t WorldClock = 0x180;
     inline constexpr std::uint64_t RawRefBoneInfo = 0x2E0;
     inline constexpr std::uint64_t NamePoolBlocks = 0x20; // SDK 516586: Basic.hpp / GObjects-Dump.txt, build 516586
 }

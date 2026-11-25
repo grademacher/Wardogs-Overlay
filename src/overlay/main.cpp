@@ -273,6 +273,8 @@ static void Worker() {
             Dma::MotionMemory memory;
             Wardogs::MotionReader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},[&](const auto& r){memory.Prefetch(r);},[&]{return memory.sampledAt;});
             Wardogs::StepStats steps,pelvisSteps(Wardogs::StepStats::Source::Pelvis);Wardogs::DesyncStats desync; // live-test diagnostics: how other players' root and mesh positions advance
+            Wardogs::Prediction::GameClock gameClock;double lastPushed=0;int duplicateFrames=0;
+            std::vector<float> readTimeErrors; // diagnostics: old read-time stamp minus game-frame time, ms
             Wardogs::VisualMotion motion;double last=Seconds(),lastReport=0,lastProcessCheck=last,lastRescan=0,lastGoodRead=last,lastStallReport=0,lastTlbRefresh=last;
             int processMisses=0;std::string motionStatus;double readHzEma=0,cycleMsEma=0,workMsEma=0;
             while(running){
@@ -314,11 +316,28 @@ static void Worker() {
                     return std::count(p.boneValid.begin(),p.boneValid.end(),true)>=18;}):0;
                 const auto enemyCount=report?std::count_if(frame.players.begin(),frame.players.end(),[&](const auto& p){return Wardogs::TeamRelation(frame.local,p)==Wardogs::Relation::Enemy;}):0;
                 const auto friendlyCount=report?std::count_if(frame.players.begin(),frame.players.end(),[&](const auto& p){return Wardogs::TeamRelation(frame.local,p)==Wardogs::Relation::Friendly;}):0;
-                // Stamp the sample with when its scatter read completed, not when
-                // processing finished, so interpolation sees true sample spacing.
-                const double sampledAt=frame.captureTime>0?frame.captureTime:now;
-                if(fresh){steps.Add(frame,sampledAt);pelvisSteps.Add(frame,sampledAt);desync.Add(frame,sampledAt);}
-                motion.Push(std::move(frame),sampledAt);
+                // Stamp the sample with the game frame it belongs to: the world
+                // clock read in the same capture, mapped onto our clock. Read-time
+                // stamps were off by up to a game frame, alternating from capture
+                // to capture (game ~100 FPS vs ~57 Hz captures), which showed as
+                // rubber-banding at vehicle speed (live 2026-11-24, video).
+                // Fallback until the mapping is established: the scatter midpoint.
+                double sampledAt=frame.captureTime>0?frame.captureTime:now;
+                if(fresh&&frame.gameTime>0){
+                    gameClock.Observe(frame.gameTime,memory.finishedAt>0?memory.finishedAt:now);
+                    if(gameClock.Valid()){
+                        const double game=gameClock.ToLocal(frame.gameTime);
+                        readTimeErrors.push_back(float((sampledAt-game)*1000.));
+                        sampledAt=game;
+                    }
+                }
+                // The same game frame captured twice (or the switch from read-time
+                // to game-time stamps) is not a new sample.
+                const bool duplicate=fresh&&sampledAt<=lastPushed;
+                if(duplicate)++duplicateFrames;
+                if(fresh&&!duplicate){steps.Add(frame,sampledAt);pelvisSteps.Add(frame,sampledAt);desync.Add(frame,sampledAt);lastPushed=sampledAt;}
+                if(!duplicate)motion.Push(std::move(frame),sampledAt);
+                motion.SetClockOffset(gameClock.Valid()?gameClock.Offset():std::numeric_limits<double>::quiet_NaN());
                 // Publish a smoothed successful-capture rate: one failed frame
                 // must not zero the display, and cycle time includes cooldown.
                 if(fresh){const double inst=std::min(120.,1/std::max(.001,now-last));readHzEma=readHzEma>0?readHzEma*.8+inst*.2:inst;}
@@ -331,6 +350,16 @@ static void Worker() {
                     if(const auto line=steps.Report();!line.empty())Log("Player steps (root): %s",line.c_str());
                     if(const auto line=pelvisSteps.Report();!line.empty())Log("Player steps (pelvis): %s",line.c_str());
                     if(const auto line=desync.Report();!line.empty())Log("Root/pose updates: %s",line.c_str());
+                    // How far the old read-time stamps were from the game frame
+                    // times now used: a wide p10..p90 spread is the timing noise
+                    // removed (positions moved v x spread back and forth).
+                    if(!readTimeErrors.empty()){
+                        std::sort(readTimeErrors.begin(),readTimeErrors.end());
+                        auto at=[&](double q){return readTimeErrors[std::min(readTimeErrors.size()-1,std::size_t(q*readTimeErrors.size()))];};
+                        Log("Game clock: offset %.4f s | read-time stamp minus game frame p10 %.1f p50 %.1f p90 %.1f ms (spread %.1f ms) | duplicate frames %d",
+                            gameClock.Offset(),at(.1),at(.5),at(.9),at(.9)-at(.1),duplicateFrames);
+                        readTimeErrors.clear();duplicateFrames=0;
+                    } else Log("Game clock: not established (world clock %s)",gameClock.Valid()?"valid":"unread or settling");
                     // Squad visibility metric: Guid matches and member-array
                     // hits are counted separately so a matchmade squad that
                     // only satisfies one signal is identifiable from the log.
@@ -807,9 +836,9 @@ struct FreshnessTelemetry {
     std::vector<float> cameraSpans; // ms the camera was extrapolated, per predicted frame
     void Add(const Wardogs::PredictStats& s){++frames;ageSum+=s.newestAgeMs;playerSum+=s.players;capped+=s.capped;boundaries+=s.boundaries;}
     void AddCameraSpan(double ms){if(ms>=0)cameraSpans.push_back(float(ms));}
-    int liveFed=0,captureFed=0;
-    void Report(double now,int latencyMs,const Wardogs::Prediction::CameraPredictor& camera,int attempts,int busy,int liveSamples,int captureSamples){
-        if(!windowStart){windowStart=now;cameraResets=camera.resets;cameraCapped=camera.capped;cameraAttempts=attempts;cameraBusy=busy;liveFed=liveSamples;captureFed=captureSamples;return;}
+    int liveFed=0,captureFed=0,clockStampedSeen=0,clockMismatchSeen=0;
+    void Report(double now,int latencyMs,const Wardogs::Prediction::CameraPredictor& camera,int attempts,int busy,int liveSamples,int captureSamples,int clockStamped,int clockMismatch){
+        if(!windowStart){windowStart=now;cameraResets=camera.resets;cameraCapped=camera.capped;cameraAttempts=attempts;cameraBusy=busy;liveFed=liveSamples;captureFed=captureSamples;clockStampedSeen=clockStamped;clockMismatchSeen=clockMismatch;return;}
         if(now-windowStart<15)return;
         const double age=frames?ageSum/frames:0;const int players=frames?int(std::lround(double(playerSum)/frames)):0;
         Log("Freshness: comp %d ms | newest capture age %.1f ms | players %d | capped %d | boundaries %d | camera resets %d capped %d | camera reads %d skipped busy %d",
@@ -820,12 +849,13 @@ struct FreshnessTelemetry {
             std::sort(cameraSpans.begin(),cameraSpans.end());
             const double mean=std::accumulate(cameraSpans.begin(),cameraSpans.end(),0.)/cameraSpans.size();
             const auto over=std::count_if(cameraSpans.begin(),cameraSpans.end(),[](float v){return v>8.f;});
-            Log("Camera prediction: extrapolated avg %.1f ms p95 %.1f ms max %.1f ms | frames over 8 ms %.1f%% | game frame ~%.1f ms (~%.0f FPS) | samples live %d capture %d",
+            Log("Camera prediction: extrapolated avg %.1f ms p95 %.1f ms max %.1f ms | frames over 8 ms %.1f%% | game frame ~%.1f ms (~%.0f FPS) | samples live %d capture %d | live reads game-timed %d frame changed mid-read %d",
                 mean,cameraSpans[std::min(cameraSpans.size()-1,std::size_t(cameraSpans.size()*.95))],cameraSpans.back(),
-                100.*over/cameraSpans.size(),camera.FramePeriod()*1000.,1./camera.FramePeriod(),liveSamples-liveFed,captureSamples-captureFed);
+                100.*over/cameraSpans.size(),camera.FramePeriod()*1000.,1./camera.FramePeriod(),liveSamples-liveFed,captureSamples-captureFed,
+                clockStamped-clockStampedSeen,clockMismatch-clockMismatchSeen);
             cameraSpans.clear();
         }
-        ageSum=0;playerSum=0;frames=capped=boundaries=0;cameraResets=camera.resets;cameraCapped=camera.capped;cameraAttempts=attempts;cameraBusy=busy;liveFed=liveSamples;captureFed=captureSamples;windowStart=now;
+        ageSum=0;playerSum=0;frames=capped=boundaries=0;cameraResets=camera.resets;cameraCapped=camera.capped;cameraAttempts=attempts;cameraBusy=busy;liveFed=liveSamples;captureFed=captureSamples;clockStampedSeen=clockStamped;clockMismatchSeen=clockMismatch;windowStart=now;
     }
 };
 static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,float height){
@@ -1314,17 +1344,28 @@ static bool CapturePng(const std::filesystem::path& path,bool opaque=false){
 // the frame past vsync, while a skipped read is harmless (the camera predictor
 // continues and falls back to the streamed camera after MaxSpan).
 // Device attempts and busy-device skips are counted for the Freshness log.
-static int cameraReadAttempts=0,cameraBusySkips=0;
-static bool RefreshCamera(const Wardogs::Frame& frame,Wardogs::Camera& camera,double& readTime) {
+// gameTime: the game world clock read just before and just after the camera;
+// when both agree the camera belongs to that game frame (0 otherwise: a new
+// frame landed mid-read, or the clock is unreadable). Counted for the log.
+static int cameraReadAttempts=0,cameraBusySkips=0,cameraClockStamped=0,cameraClockMismatch=0;
+static bool RefreshCamera(const Wardogs::Frame& frame,Wardogs::Camera& camera,double& readTime,double& gameTime) {
+    gameTime=0;
     if(!frame.valid||!processReady.load()||!Wardogs::Pointer(frame.cameraManager)||frame.cameraOffset<0)return false;
     static double lastRefresh=0;const double now=Seconds();
     if(now-lastRefresh<0.005)return false; // never let the GUI loop outpace the device
     std::array<std::uint8_t,0x60> data{};DWORD got{};bool ok=false;
+    double clockBefore=0,clockAfter=0;
     ++cameraReadAttempts;
     if(!Dma::TryTransfer([&]{
         if(!Dma::vmm||!Dma::pid)return;
+        auto clock=[&](double& value){
+            DWORD n{};if(!Wardogs::Pointer(frame.world)||!VMMDLL_MemReadEx(Dma::vmm,Dma::pid,frame.world+Wardogs::Offsets::WorldClock,reinterpret_cast<PBYTE>(&value),sizeof(value),&n,VMMDLL_FLAG_NOCACHE)||n!=sizeof(value))value=0;};
+        clock(clockBefore);
         ok=VMMDLL_MemReadEx(Dma::vmm,Dma::pid,frame.cameraManager+frame.cameraOffset,data.data(),DWORD(data.size()),&got,VMMDLL_FLAG_NOCACHE)&&got==DWORD(data.size());
+        if(ok)clock(clockAfter);
     })){++cameraBusySkips;return false;}
+    if(ok&&std::isfinite(clockBefore)&&clockBefore>0&&clockBefore==clockAfter){gameTime=clockBefore;++cameraClockStamped;}
+    else if(ok)++cameraClockMismatch;
     const double completed=Seconds();
     if(!ok)return false;
     lastRefresh=now;
@@ -1446,11 +1487,18 @@ int main(int argc,char** argv){
                 if(latencyMs>=0&&frame.valid)freshness.Add(stats);
             }
             const auto cameraStart=Clock::now();
-            Wardogs::Camera live{};double liveTime{};const bool fresh=RefreshCamera(frame,live,liveTime);
+            Wardogs::Camera live{};double liveTime{},liveGameTime{};bool fresh=RefreshCamera(frame,live,liveTime,liveGameTime);
+            // Same time base as the players: the camera's game frame mapped with
+            // the motion thread's clock offset. While that mapping is live, a
+            // read whose frame could not be pinned down is left out rather than
+            // mixed in with a different kind of timestamp.
+            if(const double offset=snapshots->ClockOffset();fresh&&std::isfinite(offset)){
+                if(liveGameTime>0)liveTime=liveGameTime+offset;else fresh=false;
+            }
             motionView.Project(frame,renderNow,latencyMs,fresh?&live:nullptr,liveTime,snapshots.get());
             freshness.AddCameraSpan(motionView.lastSpanMs);
             profiler.Add(FrameProfiler::CameraStage,cameraStart);
-            freshness.Report(renderNow,latencyMs,motionView.camera,cameraReadAttempts,cameraBusySkips,motionView.liveSamples,motionView.captureSamples);
+            freshness.Report(renderNow,latencyMs,motionView.camera,cameraReadAttempts,cameraBusySkips,motionView.liveSamples,motionView.captureSamples,cameraClockStamped,cameraClockMismatch);
         }
         if(radarTest){
             frame.players.resize(8);frame.camera.rotation.y=45.;

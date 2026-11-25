@@ -4,6 +4,7 @@
 #include <deque>
 #include <memory>
 #include <iterator>
+#include <limits>
 
 // Render-only smoothing. Positions interpolate between real capture samples
 // only — no prediction, no resurrecting missing actors, and no feeding
@@ -48,6 +49,7 @@ class VisualMotion {
     // outside the publication mutex without racing the reader.
     std::deque<std::shared_ptr<const Sample>> samples_;
     double interval_{};
+    double clockOffset_=std::numeric_limits<double>::quiet_NaN();
     void UpdateInterval() {
         // Timing changes only when history changes, not on every rendered frame
         // or every attempt to repair a player's bones. Preserve the old window
@@ -154,6 +156,11 @@ public:
         UpdateInterval();
     }
     double Interval() const {return interval_;}
+    // Game clock -> steady clock offset used to stamp the samples (NaN while
+    // not established). The render thread stamps live camera reads with it so
+    // camera and players share one time base.
+    void SetClockOffset(double offset) {clockOffset_=offset;}
+    double ClockOffset() const {return clockOffset_;}
     // Newest capture and its sample time (nullptr when empty). The camera
     // block read in every capture also feeds the render-side camera predictor.
     const Frame* Newest(double& time) const {

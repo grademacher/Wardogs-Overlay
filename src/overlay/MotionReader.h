@@ -228,6 +228,8 @@ public:
         // actually produced bones (review 2026-11-20).
         for(auto& entry:poseMarks_) ++entry.second.age;
         ranges.push_back({seed.cameraManager+seed.cameraOffset,0x60});
+        // Game clock: stamps this capture with the game frame it belongs to.
+        if(Pointer(seed.world))ranges.push_back({seed.world+Offsets::WorldClock,sizeof(double)});
         // Visibility check: per-player mesh LastRenderTime plus the world-time
         // anchor. Inert (no reads) until --watch-visible verifies both offsets
         // and MeshLastRenderVerified flips to true.
@@ -237,6 +239,8 @@ public:
         }
         prefetch_(ranges);ranges.clear();
         if(sampledAt_)frame.captureTime=sampledAt_();
+        frame.gameTime=0;
+        if(double clock{};Pointer(seed.world)&&Read(seed.world+Offsets::WorldClock,clock)&&std::isfinite(clock)&&clock>0&&clock<1e7)frame.gameTime=clock;
 
         // ---- Validate everything against the same batch. ----
         auto failed=[](const char* reason,bool reset=false) {Frame invalid;invalid.resetVisual=reset;invalid.status=reason;return invalid;};

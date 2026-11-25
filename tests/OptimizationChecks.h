@@ -248,6 +248,17 @@ inline void SinglePhaseChecks(){
         Check(posed(rebuilt)==12,"header change must re-pose on the next capture");
         Check(rebuilt.players[4].bones[0].z==95.&&rebuilt.players[3].bones[0].z==90.,"bones must come from the new pose array");
     }
+    // Game clock: read in the same single batch and carried on the frame;
+    // 0 when unreadable or implausible.
+    {
+        MotionRig rig(12,base);
+        Check(rig.Capture(rig.seed,policy).gameTime==0,"unreadable game clock must give gameTime 0");
+        rig.memory.Put(rig.seed.world+Offsets::WorldClock,123.25);
+        const auto timed=rig.Capture(rig.seed,policy);
+        Check(rig.Queued(rig.seed.world+Offsets::WorldClock)&&timed.valid&&timed.gameTime==123.25,"game clock not read in the capture batch");
+        rig.memory.Put(rig.seed.world+Offsets::WorldClock,std::numeric_limits<double>::quiet_NaN());
+        Check(rig.Capture(rig.seed,policy).gameTime==0,"implausible game clock accepted");
+    }
     // Identity change: a rejected pawn loses its pose cache, so it is unposed
     // again for one capture after the old identity comes back.
     {

@@ -146,9 +146,12 @@ template<class Fn> bool TryTransfer(Fn&& fn) {
         // so the midpoint has no batch-size-dependent bias (the end would lag
         // by ~transferMs/2). 0 until a batch executes.
         double sampledAt{};
+        // Steady-clock seconds when that ExecuteRead returned: every value in
+        // the batch was read by then (the game-clock mapping needs an upper bound).
+        double finishedAt{};
 		std::size_t bytes{};
 		~MotionMemory() { if (handle) VMMDLL_Scatter_CloseHandle(handle); }
-		void Clear() { blocks.clear(); batches = failures = requests = descriptors = transferFailures = 0; bytes = 0; waitMs=transferMs=sampledAt=0; }
+		void Clear() { blocks.clear(); batches = failures = requests = descriptors = transferFailures = 0; bytes = 0; waitMs=transferMs=sampledAt=finishedAt=0; }
 
 		void Prefetch(std::vector<Wardogs::Reader::Range> ranges) {
 			if (!handle) { ++failures; ++transferFailures; return; }
@@ -187,6 +190,7 @@ template<class Fn> bool TryTransfer(Fn&& fn) {
                     if(!VMMDLL_Scatter_ExecuteRead(handle)){++failures;++transferFailures;}
                     const auto end=std::chrono::steady_clock::now();
                     sampledAt=std::chrono::duration<double>((begin+(end-begin)/2).time_since_epoch()).count();
+                    finishedAt=std::chrono::duration<double>(end.time_since_epoch()).count();
                     transferMs+=std::chrono::duration<double,std::milli>(end-begin).count();
                 });
             }

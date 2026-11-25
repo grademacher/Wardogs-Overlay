@@ -66,7 +66,37 @@ inline void StepStatsChecks() {
     }
     std::cout<<"PASS: step statistics (smooth, stepped, still, idle corrections, pelvis, root/pose desync)\n";
 }
+inline void GameClockChecks() {
+    {   // reads land 0-10 ms after each 10 ms game frame: the offset converges
+        // to the true one (local = game + 100 s) within a millisecond
+        Prediction::GameClock c;std::mt19937 random(9);
+        for(int i=0;i<200;++i){
+            const double game=50.0+i*.0175-std::fmod(i*.0175,.010);
+            c.Observe(game,game+100.+(random()%1000)/100000.);
+        }
+        Check(c.Valid()&&std::abs(c.Offset()-100.)<.001,"game clock offset not converged");
+        Check(std::abs(c.ToLocal(60.)-160.)<.001,"game clock mapping wrong");
+    }
+    {   // a jump (new world / pause) restarts the estimate
+        Prediction::GameClock c;
+        for(int i=0;i<10;++i)c.Observe(10.+i*.01,110.+i*.01+.002);
+        c.Observe(500.,120.);
+        Check(!c.Valid()&&std::abs(c.Offset()-(120.-500.))<1e-9,"game clock did not reset on a jump");
+    }
+    {   // old minima age out of the window
+        Prediction::GameClock c;
+        c.Observe(10.,110.);                       // offset 100 (lucky early read)
+        for(int i=1;i<=300;++i)c.Observe(10.+i*.01,110.+i*.01+.003);
+        Check(std::abs(c.Offset()-100.003)<1e-9,"stale minimum outlived the window");
+    }
+    {   // invalid input is ignored
+        Prediction::GameClock c;c.Observe(std::numeric_limits<double>::quiet_NaN(),1.);c.Observe(0.,1.);
+        Check(!c.Valid(),"invalid game time accepted");
+    }
+    std::cout<<"PASS: game clock mapping (convergence, jump reset, window, invalid input)\n";
+}
 inline void PredictionChecks() {
+    GameClockChecks();
     StepStatsChecks();
     using namespace Wardogs::Prediction;
     {   // FitConstantVelocity
