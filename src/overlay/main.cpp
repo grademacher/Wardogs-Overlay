@@ -363,6 +363,7 @@ static void Worker() {
                 if(fresh&&!skip){steps.Add(frame,sampledAt);pelvisSteps.Add(frame,sampledAt);desync.Add(frame,sampledAt);lastPushed=sampledAt;}
                 if(!skip)motion.Push(std::move(frame),sampledAt);
                 motion.SetClockOffset(gameClock.Valid()?gameClock.Offset():std::numeric_limits<double>::quiet_NaN());
+                motion.SetFrameGrid(pacer.Ready()?pacer.LastStart():0.,pacer.Ready()?pacer.Period():0.);
                 // Publish a smoothed successful-capture rate: one failed frame
                 // must not zero the display, and cycle time includes cooldown.
                 if(fresh){const double inst=std::min(120.,1/std::max(.001,now-last));readHzEma=readHzEma>0?readHzEma*.8+inst*.2:inst;}
@@ -831,20 +832,17 @@ struct MotionView {
     // Live-test trace (2026-11-24): the nearest drawn skeleton within 10 m,
     // chosen from the previous frame, has its prediction internals recorded.
     std::uint64_t tracePawn=0;mutable Wardogs::PlayerTrace trace;Wardogs::PredictStats lastStats;
-    // Order per frame: Feed the camera readings, then Sample. In prediction
-    // mode the camera is predicted first and players are placed relative to
-    // it (each player's offset from the camera is what is predicted; live
-    // 2026-11-24 trace: predicting player and camera separately let two noisy
-    // speed estimates disagree by 30 cm-1.5 m in a helicopter). Below 0 the
-    // frame replays between captures and is projected with the live read.
-    Wardogs::PredictStats Sample(const Wardogs::VisualMotion& motion,Wardogs::Frame& frame,double now,int latencyMs,const Wardogs::Camera* live=nullptr) {
-        const double target=now+latencyMs/1000.;
+    // Order per frame: Feed the camera readings, then Sample. The camera is
+    // predicted first and players are placed relative to it (live 2026-11-24
+    // trace: predicting player and camera separately let two noisy speed
+    // estimates disagree by 30 cm-1.5 m in a helicopter). One path for every
+    // compensation value: the target is the start of the game frame in effect
+    // at now+compensation (the game image steps once per frame; predicting a
+    // continuous time glided between those steps and showed as snapping when
+    // panning, live 2026-11-24), up to MaxBack in the past.
+    Wardogs::PredictStats Sample(const Wardogs::VisualMotion& motion,Wardogs::Frame& frame,double now,int latencyMs) {
+        const double target=motion.FrameStartAtOrBefore(now+latencyMs/1000.);
         trace={};lastSpanMs=-1;
-        if(latencyMs<0){
-            motion.SampleInto(frame,now,-latencyMs/1000.,true,target);
-            if(frame.valid&&live)frame.camera=*live;
-            return {};
-        }
         if(!hasCamera){lastStats=motion.PredictInto(frame,now,target,nullptr,tracePawn,&trace);return lastStats;}
         const auto predicted=camera.Predict(target); // fov from the latest reading
         lastSpanMs=camera.LastSpan()*1000.;
@@ -897,7 +895,7 @@ struct PredictionTrace {
     void Write(const std::filesystem::path& path,double now,int latencyMs,const Wardogs::Frame& frame,const MotionView& view,
                const Wardogs::VisualMotion& motion,bool live,double liveTime,double liveGameTime){
         const auto& t=view.trace;
-        if(!t.found||rows>=MaxRows||latencyMs<0)return;
+        if(!t.found||rows>=MaxRows)return;
         if(!file){
             file=_wfopen(path.c_str(),L"w");
             if(!file)return;
@@ -1273,7 +1271,7 @@ static bool Menu(const std::string& message,float hz){
     changed|=ImGui::SliderInt("Motion update rate",&edit.motionHz,10,120,"%d Hz",ImGuiSliderFlags_AlwaysClamp);
     if(ImGui::IsItemHovered())ImGui::SetTooltip("Player position read rate. Higher = smoother motion, more DMA load. Default 60.");
     changed|=ImGui::SliderInt("Latency compensation",&edit.latencyMs,-40,80,"%d ms",ImGuiSliderFlags_AlwaysClamp);
-    if(ImGui::IsItemHovered())ImGui::SetTooltip("Draws players and camera this far ahead to match the fused game picture. Below 0 replays between real readings (no guessing). Tune while flicking the camera.");
+    if(ImGui::IsItemHovered())ImGui::SetTooltip("Draws players and camera this far ahead to match the fused game picture. Each frame is matched to the game frame on screen at that time; below 0 looks back (up to 50 ms). Tune while flicking the camera.");
     changed|=ImGui::Checkbox("Current weapon",&edit.weapon);
     changed|=ImGui::Checkbox("M map markers (experimental)",&edit.map);
     if(edit.map){
@@ -1385,11 +1383,11 @@ static Wardogs::Frame TestFrame(double time){
 }
 // Drives the latency slider path with 60 Hz synthetic captures of 100 players
 // and a camera moving together at 100 units/s along y (projected x stays 384).
-// Below 0 replays between captures (no live camera, as before); at 0 and above
-// a 120 Hz live camera feeds the predictor and players must track the
-// constant-velocity truth at the display time. Captures are stamped half a
+// Every compensation value takes the one prediction path: a 120 Hz live camera
+// feeds the predictor and players must track the constant-velocity truth at
+// now+compensation (negative values look back, up to MaxBack). Captures are stamped half a
 // render tick before arrival so no render target lands exactly on a capture.
-// In predict mode live reads stop for ticks 600..659: prediction continues for
+// Live reads stop for ticks 600..659: prediction continues for
 // up to MaxSpan, then the streamed snapshot camera must be used until reads resume.
 static bool MotionTest(int latencyMs){
     Wardogs::VisualMotion motion;MotionView view;Wardogs::Frame f;double previous{},lastLive{};bool started=false,previousStepping=false;int advances=0,fallbacks=0;
@@ -1400,17 +1398,17 @@ static bool MotionTest(int latencyMs){
         view.Follow(motion.Identity());
         const bool dropped=tick>=600&&tick<660;
         Wardogs::Camera live{};live.fov=90;live.location.y=truth(now);
-        const bool liveRead=latencyMs>=0&&!dropped;if(liveRead)lastLive=now;
+        const bool liveRead=!dropped;if(liveRead)lastLive=now;
         view.Feed(now,liveRead?&live:nullptr,now);
-        view.Sample(motion,f,now,latencyMs,liveRead?&live:nullptr);
+        view.Sample(motion,f,now,latencyMs);
         if(tick<240)continue;if(!f.valid||f.players.size()!=100)return false;
         const auto& p=f.players[0];
         // Camera truth checks only while the prediction span stays under MaxSpan
         // (beyond it extrapolation is capped by design) and not on the first tick
         // after reads resume (a single sample predicts no motion yet).
         const double gap=now-lastLive;
-        const bool fallback=latencyMs>=0&&gap>Wardogs::Prediction::MaxSpan+.005;
-        const bool settled=latencyMs<0||(gap+latencyMs/1000.<Wardogs::Prediction::MaxSpan-.002&&tick!=660);
+        const bool fallback=gap>Wardogs::Prediction::MaxSpan+.005;
+        const bool settled=gap+latencyMs/1000.<Wardogs::Prediction::MaxSpan-.002&&tick!=660;
         if(fallback){
             const auto* snapshot=motion.Latest(now);
             // No live camera: the captures' own camera readings are extrapolated.
@@ -1418,21 +1416,19 @@ static bool MotionTest(int latencyMs){
             ++fallbacks;
         } else if(settled){
             double x{},y{};if(!Wardogs::Project(f.camera,p.position,1920,1080,x,y))return false;
-            if(std::abs(x-384)>(latencyMs<0?1e-5:1.))return false;
-            // Replay: the camera shares the playback time. Predict: the camera must
-            // sit on the truth at now+latency (so x is not trivially 384 from two
-            // stale views).
-            if(latencyMs>=0&&std::abs(f.camera.location.y-truth(now+latencyMs/1000.))>1e-3)return false;
+            if(std::abs(x-384)>1.)return false;
+            // The camera must sit on the truth at now+latency (so x is not
+            // trivially 384 from two stale views).
+            if(std::abs(f.camera.location.y-truth(now+latencyMs/1000.))>1e-3)return false;
         }
-        // Replay: the camera advances every frame. Predict: the first player does,
-        // except while live camera reads are missing: players are placed around
+        // The first player advances every frame, except while live camera reads are missing: players are placed around
         // the camera the frame is drawn from, so once that camera's extrapolation
         // hits MaxSpan (unsettled) or falls back to the newest capture's camera,
         // they step with it. The screen stays right: frame and players share it.
-        const double moved=latencyMs<0?f.camera.location.y:p.position.y;
+        const double moved=p.position.y;
         const bool stepping=!settled||fallback||previousStepping;previousStepping=!settled||fallback;
         if(started&&!stepping){double delta=moved-previous;if(delta<=.01||delta>=2)return false;++advances;}previous=moved;started=true;
-    }return advances>=(latencyMs<0?719:650)&&(latencyMs<0||fallbacks>=40);
+    }return advances>=650&&fallbacks>=40;
 }
 static bool MotionTest(){return MotionTest(-25)&&MotionTest(20);}
 static bool CapturePng(const std::filesystem::path& path,bool opaque=false){
@@ -1616,8 +1612,8 @@ int main(int argc,char** argv){
             motionView.Feed(renderNow,fresh?&live:nullptr,liveTime,snapshots.get());
             profiler.Add(FrameProfiler::CameraStage,cameraStart);
             if(renderSettings.esp||(renderSettings.radar&&renderSettings.radarSmoothing)||renderSettings.squadPanel){
-                const auto stats=motionView.Sample(*snapshots,frame,renderNow,latencyMs,fresh?&live:nullptr);
-                if(latencyMs>=0&&frame.valid)freshness.Add(stats);
+                const auto stats=motionView.Sample(*snapshots,frame,renderNow,latencyMs);
+                if(frame.valid)freshness.Add(stats);
             }
             freshness.AddCameraSpan(motionView.lastSpanMs);
             if(frame.valid){
@@ -1695,7 +1691,7 @@ int main(int argc,char** argv){
     running=false;if(worker.joinable())worker.join();if(!test)SettingsFile(true);
     ImGui_ImplDX11_Shutdown();ImGui_ImplWin32_Shutdown();ImGui::DestroyContext();target.Reset();dcompVisual.Reset();dcompTarget.Reset();dcompDevice.Reset();if(frameLatencyWait){CloseHandle(frameLatencyWait);frameLatencyWait=nullptr;}swap.Reset();context.Reset();device.Reset();DestroyWindow(window);UnregisterClassW(wc.lpszClassName,wc.hInstance);timeEndPeriod(1);CoUninitialize();
     if(backdrop){DestroyWindow(backdrop);UnregisterClassW(L"LiteTestBackdrop",wc.hInstance);DeleteObject(backdropBrush);}
-    if(test)std::puts(captureOk?"PASS: 100-player motion, 719 continuous steps; UI/D3D capture; no DMA or settings files opened.":"UI capture failed");
+    if(test)std::puts(captureOk?"PASS: 100-player motion at -25 and +20 ms compensation; UI/D3D capture; no DMA or settings files opened.":"UI capture failed");
     Log("Shutdown complete.");
     return captureOk?0:1;
 }

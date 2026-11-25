@@ -10,6 +10,9 @@
 namespace Wardogs::Prediction {
 
 inline constexpr double MaxSpan=.150;
+// How far before the newest sample a target may lie (a negative latency
+// compensation, or a target snapped back to the game frame on screen).
+inline constexpr double MaxBack=.050;
 inline constexpr double MaxSpeed=15000.;
 inline constexpr double MaxAngularSpeed=1500.;
 inline constexpr double FitWindow=.350;
@@ -50,7 +53,7 @@ inline Vector FitVelocity(std::span<const TimedPosition> newestFirst){
 }
 
 inline Vector Extrapolate(Vector latest,double latestTime,Vector velocity,double target){
-    return latest+velocity*std::clamp(target-latestTime,0.,MaxSpan);
+    return latest+velocity*std::clamp(target-latestTime,-MaxBack,MaxSpan);
 }
 
 // A capture read with the game clock just before and just after it:
@@ -91,6 +94,7 @@ public:
     }
     bool Ready() const {return count_>=8&&period_>.002;}
     double Period() const {return period_;}
+    double LastStart() const {return last_;}
     // The first predicted frame start at or after notBefore, plus margin.
     double NextStart(double notBefore,double margin) const {
         if(!Ready())return notBefore;
@@ -101,6 +105,16 @@ private:
     std::array<double,32> gaps_{};std::size_t next_{},count_{};
     double last_{},period_{};
 };
+
+// The start of the game frame in effect at time t, on a grid of frames of
+// 'period' through 'frameStart'. The game image steps once per frame, so the
+// overlay predicts for that frame's start rather than a continuous t (gliding
+// between frames while the game image steps showed as snapping when panning,
+// live 2026-11-24). Returns t unchanged without a grid.
+inline double FrameStartAtOrBefore(double t,double frameStart,double period){
+    if(!(period>.002)||!(frameStart>0)||!std::isfinite(t))return t;
+    return frameStart+std::floor((t-frameStart)/period+1e-9)*period;
+}
 
 // Maps the game's world clock onto our steady clock (Seconds()). Each
 // observation pairs a game time G with a local time L by which that value had

@@ -105,6 +105,12 @@ inline void GameClockChecks() {
         Check(std::abs(next-(last+2*period+.0005))<1e-6,"next frame start wrong");
         Check(std::abs(p.NextStart(last+.0001,.0005)-(last+.0005))<1e-6,"a start just after the newest frame must be kept");
         Prediction::FramePacer empty;Check(!empty.Ready()&&empty.NextStart(5.,.001)==5.,"unready pacer must not move the start");
+        Check(std::abs(p.LastStart()-last)<1e-9,"last frame start wrong");
+        // Frame-matched targets: snap down to the frame in effect, also behind the newest.
+        Check(std::abs(Prediction::FrameStartAtOrBefore(last+.0155,last,period)-(last+period))<1e-9,"target must snap to the frame in effect");
+        Check(std::abs(Prediction::FrameStartAtOrBefore(last+period,last,period)-(last+period))<1e-9,"an exact frame start must be kept");
+        Check(std::abs(Prediction::FrameStartAtOrBefore(last-.003,last,period)-(last-period))<1e-9,"a past target must snap to its own frame");
+        Check(Prediction::FrameStartAtOrBefore(7.,0,period)==7.&&Prediction::FrameStartAtOrBefore(7.,last,0)==7.,"no grid must leave the target alone");
     }
     std::cout<<"PASS: game clock mapping (convergence, jump reset, window, invalid input, capture classification, frame pacing)\n";
 }
@@ -127,7 +133,8 @@ inline void PredictionChecks() {
     {   // ExtrapolateCapped
         Vector p=Extrapolate({0,0,0},1.0,{1000,0,0},1.3);
         Check(Close(p.x,150.),"extrapolation not capped at MaxSpan");
-        Check(Close(Extrapolate({0,0,0},1.0,{1000,0,0},.9).x,0),"extrapolated backwards");
+        Check(Close(Extrapolate({0,0,0},1.0,{1000,0,0},.98).x,-20.),"short backwards extrapolation wrong");
+        Check(Close(Extrapolate({0,0,0},1.0,{1000,0,0},.9).x,-50.),"backwards extrapolation not capped at MaxBack");
         Check(Close(Extrapolate({0,0,0},1.0,{1000,0,0},1.05).x,50.),"uncapped extrapolation wrong");
     }
     {   // SpeedClamp
@@ -481,12 +488,13 @@ inline void PredictIntoChecks() {
         Check(SamePoint(out.players[0].position,held),"stopped player kept extrapolating");
         Check(BonesAtOffsets(out.players[0]),"stopped player lost bone offsets");
     }
-    {   // target <= newest gives the newest positions (no backwards extrapolation)
+    {   // a target in the past (negative compensation, or the game frame on
+        // screen) gives the positions at that time, up to MaxBack before newest
         VisualMotion m;
         for(int i=0;i<=5;++i)m.Push(MovingFrame(t0+i*step,true),t0+i*step);
         Frame out;
         m.PredictInto(out,newest+.005,newest-.020);
-        Check(out.valid&&out.players.size()==1&&Close(out.players[0].position.x,2000.*newest,1e-6),"past target extrapolated backwards");
+        Check(out.valid&&out.players.size()==1&&Close(out.players[0].position.x,2000.*(newest-.020),1e-6),"past target not predicted back");
         Check(BonesAtOffsets(out.players[0]),"past target: bones lost their offsets");
     }
     {   // PredictRigidStalePose: only a sample 60 ms older than the newest is posed

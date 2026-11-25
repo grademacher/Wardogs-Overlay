@@ -60,6 +60,7 @@ class VisualMotion {
     std::deque<std::shared_ptr<const Sample>> samples_;
     double interval_{};
     double clockOffset_=std::numeric_limits<double>::quiet_NaN();
+    double frameStart_{},framePeriod_{};
     void UpdateInterval() {
         // Timing changes only when history changes, not on every rendered frame
         // or every attempt to repair a player's bones. Preserve the old window
@@ -261,6 +262,10 @@ public:
     // camera and players share one time base.
     void SetClockOffset(double offset) {clockOffset_=offset;}
     double ClockOffset() const {return clockOffset_;}
+    // Game frame grid (newest observed frame start on our clock, frame length;
+    // 0 while unknown) for predicting to the game frame on screen.
+    void SetFrameGrid(double lastStart,double period) {frameStart_=lastStart;framePeriod_=period;}
+    double FrameStartAtOrBefore(double t) const {return Prediction::FrameStartAtOrBefore(t,frameStart_,framePeriod_);}
     // Newest capture and its sample time (nullptr when empty). The camera
     // block read in every capture also feeds the render-side camera predictor.
     const Frame* Newest(double& time) const {
