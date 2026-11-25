@@ -94,4 +94,43 @@ private:
     std::vector<float> ratios_;
     int steps_{},repeats_{};
 };
+// For posed players: on captures where the root or the pelvis changed, did
+// both change together, or only one? Mostly "only one" means the root and the
+// mesh pose update on different captures (the cause of skeleton jitter when
+// bones were placed relative to the root).
+class DesyncStats {
+public:
+    void Add(const Frame& frame,double time){
+        seen_.clear();
+        for(const auto& p:frame.players){
+            if(!p.hasBones||!p.boneValid[5])continue;
+            seen_.insert(p.pawn);
+            auto it=last_.find(p.pawn);
+            if(it!=last_.end()&&it->second.state==p.state&&it->second.mesh==p.mesh&&time-it->second.time>0&&time-it->second.time<=.1){
+                const bool root=!Same(p.position,it->second.root),pose=!Same(p.bones[5],it->second.pelvis);
+                if(root&&pose)++both_;else if(root)++rootOnly_;else if(pose)++poseOnly_;
+            }
+            last_[p.pawn]={p.position,p.bones[5],time,p.state,p.mesh};
+        }
+        std::erase_if(last_,[&](const auto& e){return !seen_.contains(e.first);});
+    }
+    std::string Report(){
+        const int total=both_+rootOnly_+poseOnly_;
+        if(!total)return {};
+        char line[160];
+        std::snprintf(line,sizeof(line),"changes %d | both %.1f%% | root only %.1f%% | pose only %.1f%%",
+            total,100.*both_/total,100.*rootOnly_/total,100.*poseOnly_/total);
+        both_=rootOnly_=poseOnly_=0;
+        return line;
+    }
+    int Both() const {return both_;}
+    int RootOnly() const {return rootOnly_;}
+    int PoseOnly() const {return poseOnly_;}
+private:
+    static bool Same(Vector a,Vector b){return a.x==b.x&&a.y==b.y&&a.z==b.z;}
+    struct Last { Vector root,pelvis;double time{};std::uint64_t state{},mesh{}; };
+    std::unordered_map<std::uint64_t,Last> last_;
+    std::unordered_set<std::uint64_t> seen_;
+    int both_{},rootOnly_{},poseOnly_{};
+};
 }

@@ -272,7 +272,7 @@ static void Worker() {
         {
             Dma::MotionMemory memory;
             Wardogs::MotionReader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},[&](const auto& r){memory.Prefetch(r);},[&]{return memory.sampledAt;});
-            Wardogs::StepStats steps,pelvisSteps(Wardogs::StepStats::Source::Pelvis); // live-test diagnostics: how other players' root and mesh positions advance
+            Wardogs::StepStats steps,pelvisSteps(Wardogs::StepStats::Source::Pelvis);Wardogs::DesyncStats desync; // live-test diagnostics: how other players' root and mesh positions advance
             Wardogs::VisualMotion motion;double last=Seconds(),lastReport=0,lastProcessCheck=last,lastRescan=0,lastGoodRead=last,lastStallReport=0,lastTlbRefresh=last;
             int processMisses=0;std::string motionStatus;double readHzEma=0,cycleMsEma=0,workMsEma=0;
             while(running){
@@ -317,7 +317,7 @@ static void Worker() {
                 // Stamp the sample with when its scatter read completed, not when
                 // processing finished, so interpolation sees true sample spacing.
                 const double sampledAt=frame.captureTime>0?frame.captureTime:now;
-                if(fresh){steps.Add(frame,sampledAt);pelvisSteps.Add(frame,sampledAt);}
+                if(fresh){steps.Add(frame,sampledAt);pelvisSteps.Add(frame,sampledAt);desync.Add(frame,sampledAt);}
                 motion.Push(std::move(frame),sampledAt);
                 // Publish a smoothed successful-capture rate: one failed frame
                 // must not zero the display, and cycle time includes cooldown.
@@ -330,6 +330,7 @@ static void Worker() {
                     reader.poseBudgetHits=0;
                     if(const auto line=steps.Report();!line.empty())Log("Player steps (root): %s",line.c_str());
                     if(const auto line=pelvisSteps.Report();!line.empty())Log("Player steps (pelvis): %s",line.c_str());
+                    if(const auto line=desync.Report();!line.empty())Log("Root/pose updates: %s",line.c_str());
                     // Squad visibility metric: Guid matches and member-array
                     // hits are counted separately so a matchmade squad that
                     // only satisfies one signal is identifiable from the log.
@@ -769,20 +770,24 @@ struct MotionView {
     // history. Once no live read has arrived for MaxSpan, the history is dropped
     // and the streamed snapshot camera is used until reads resume.
     // motion: the newest capture also carries a camera reading (every capture
-    // reads the camera block). It is often newer than the last live read,
-    // because that capture's transfer is exactly what made the live read skip
-    // (live 2026-11-24: ~35% of live reads skipped busy), so feed it too.
-    double fedCapture=0;
+    // reads the camera block), but its timestamp is the middle of a ~5 ms
+    // transfer, so it can be off by a few ms against our precisely timed live
+    // reads; mixing the two made the turn-rate fit zig-zag (a wiggle on distant
+    // skeletons during slow pans, live 2026-11-24). It is used only when the
+    // live read was skipped this frame and it is newer than anything the
+    // predictor already has (the case it exists for: ~30% of live reads skip
+    // while that very capture holds the device).
+    double fedCapture=0;int liveSamples=0,captureSamples=0;
     void Project(Wardogs::Frame& frame,double now,int latencyMs,const Wardogs::Camera* live,double liveTime=0,const Wardogs::VisualMotion* motion=nullptr){
-        const Wardogs::Camera* captured=nullptr;double capturedTime=0;
+        auto add=[&](const Wardogs::Camera& c,double t){camera.Add(t,c);hasCamera=true;lastLive=std::max(lastLive,t);};
+        if(live){add(*live,liveTime);++liveSamples;}
         if(motion){
             double t=0;const auto* newest=motion->Newest(t);
-            if(newest&&newest->valid&&t>fedCapture){captured=&newest->camera;capturedTime=t;fedCapture=t;}
+            if(newest&&newest->valid&&t>fedCapture){
+                fedCapture=t;
+                if(!live&&t>camera.LastRead()+.001){add(newest->camera,t);++captureSamples;}
+            }
         }
-        // The predictor ignores readings older than its newest, so add in time order.
-        auto add=[&](const Wardogs::Camera& c,double t){camera.Add(t,c);hasCamera=true;lastLive=std::max(lastLive,t);};
-        if(captured&&live&&liveTime<capturedTime){add(*live,liveTime);add(*captured,capturedTime);}
-        else {if(captured)add(*captured,capturedTime);if(live)add(*live,liveTime);}
         if(hasCamera&&now-lastLive>Wardogs::Prediction::MaxSpan){camera.Reset();hasCamera=false;}
         lastSpanMs=-1;
         if(!frame.valid)return;
@@ -802,8 +807,9 @@ struct FreshnessTelemetry {
     std::vector<float> cameraSpans; // ms the camera was extrapolated, per predicted frame
     void Add(const Wardogs::PredictStats& s){++frames;ageSum+=s.newestAgeMs;playerSum+=s.players;capped+=s.capped;boundaries+=s.boundaries;}
     void AddCameraSpan(double ms){if(ms>=0)cameraSpans.push_back(float(ms));}
-    void Report(double now,int latencyMs,const Wardogs::Prediction::CameraPredictor& camera,int attempts,int busy){
-        if(!windowStart){windowStart=now;cameraResets=camera.resets;cameraCapped=camera.capped;cameraAttempts=attempts;cameraBusy=busy;return;}
+    int liveFed=0,captureFed=0;
+    void Report(double now,int latencyMs,const Wardogs::Prediction::CameraPredictor& camera,int attempts,int busy,int liveSamples,int captureSamples){
+        if(!windowStart){windowStart=now;cameraResets=camera.resets;cameraCapped=camera.capped;cameraAttempts=attempts;cameraBusy=busy;liveFed=liveSamples;captureFed=captureSamples;return;}
         if(now-windowStart<15)return;
         const double age=frames?ageSum/frames:0;const int players=frames?int(std::lround(double(playerSum)/frames)):0;
         Log("Freshness: comp %d ms | newest capture age %.1f ms | players %d | capped %d | boundaries %d | camera resets %d capped %d | camera reads %d skipped busy %d",
@@ -814,12 +820,12 @@ struct FreshnessTelemetry {
             std::sort(cameraSpans.begin(),cameraSpans.end());
             const double mean=std::accumulate(cameraSpans.begin(),cameraSpans.end(),0.)/cameraSpans.size();
             const auto over=std::count_if(cameraSpans.begin(),cameraSpans.end(),[](float v){return v>8.f;});
-            Log("Camera prediction: extrapolated avg %.1f ms p95 %.1f ms max %.1f ms | frames over 8 ms %.1f%% | game frame ~%.1f ms (~%.0f FPS)",
+            Log("Camera prediction: extrapolated avg %.1f ms p95 %.1f ms max %.1f ms | frames over 8 ms %.1f%% | game frame ~%.1f ms (~%.0f FPS) | samples live %d capture %d",
                 mean,cameraSpans[std::min(cameraSpans.size()-1,std::size_t(cameraSpans.size()*.95))],cameraSpans.back(),
-                100.*over/cameraSpans.size(),camera.FramePeriod()*1000.,1./camera.FramePeriod());
+                100.*over/cameraSpans.size(),camera.FramePeriod()*1000.,1./camera.FramePeriod(),liveSamples-liveFed,captureSamples-captureFed);
             cameraSpans.clear();
         }
-        ageSum=0;playerSum=0;frames=capped=boundaries=0;cameraResets=camera.resets;cameraCapped=camera.capped;cameraAttempts=attempts;cameraBusy=busy;windowStart=now;
+        ageSum=0;playerSum=0;frames=capped=boundaries=0;cameraResets=camera.resets;cameraCapped=camera.capped;cameraAttempts=attempts;cameraBusy=busy;liveFed=liveSamples;captureFed=captureSamples;windowStart=now;
     }
 };
 static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,float height){
@@ -1444,7 +1450,7 @@ int main(int argc,char** argv){
             motionView.Project(frame,renderNow,latencyMs,fresh?&live:nullptr,liveTime,snapshots.get());
             freshness.AddCameraSpan(motionView.lastSpanMs);
             profiler.Add(FrameProfiler::CameraStage,cameraStart);
-            freshness.Report(renderNow,latencyMs,motionView.camera,cameraReadAttempts,cameraBusySkips);
+            freshness.Report(renderNow,latencyMs,motionView.camera,cameraReadAttempts,cameraBusySkips,motionView.liveSamples,motionView.captureSamples);
         }
         if(radarTest){
             frame.players.resize(8);frame.camera.rotation.y=45.;

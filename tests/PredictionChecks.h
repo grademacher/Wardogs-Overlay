@@ -48,7 +48,23 @@ inline void StepStatsChecks() {
         for(int i=0;i<40;++i)u.Add(frameAt(10.*i),1.0+i*.0175);
         Check(u.Steps()==0,"unposed player measured on pelvis");
     }
-    std::cout<<"PASS: step statistics (smooth, stepped, still, idle corrections, pelvis)\n";
+    {   // root and pose desync: root changes on even captures, pose on odd
+        DesyncStats d;
+        for(int i=0;i<20;++i){
+            Frame f=frameAt(10.*(i/2*2));auto& p=f.players[0];
+            p.hasBones=true;p.boneValid.fill(true);p.bones[5]={10.*((i+1)/2*2),0,90};
+            d.Add(f,1.0+i*.0175);
+        }
+        Check(d.Both()==0&&d.RootOnly()>0&&d.PoseOnly()>0,"desync not detected");
+        DesyncStats s;
+        for(int i=0;i<20;++i){
+            Frame f=frameAt(10.*i);auto& p=f.players[0];
+            p.hasBones=true;p.boneValid.fill(true);p.bones[5]={10.*i,0,90};
+            s.Add(f,1.0+i*.0175);
+        }
+        Check(s.Both()==19&&s.RootOnly()==0&&s.PoseOnly()==0,"synced updates miscounted");
+    }
+    std::cout<<"PASS: step statistics (smooth, stepped, still, idle corrections, pelvis, root/pose desync)\n";
 }
 inline void PredictionChecks() {
     StepStatsChecks();
@@ -287,6 +303,26 @@ inline void PredictIntoChecks() {
         }
         // Without repeat merging the anchor lags up to two captures (40 cm).
         Check(worst<2000.*.0205,"stepped updates: prediction saw-toothed");
+    }
+    {   // helicopter pilot (50 m/s) whose root and skeleton update on different
+        // captures: root on every third capture, the mesh pose one capture
+        // later. The skeleton must track the true pelvis, not rubber-band by a
+        // whole network step (1.5 m) ahead of and behind it.
+        VisualMotion m;double worst=0;const double speed=5000.;
+        for(int i=0;i<=40;++i){
+            const double t=t0+i*step;
+            const double rootAt=t0+(i/3)*3*step;
+            const double poseAt=i>=1?t0+((i-1)/3)*3*step+step:t0;
+            Frame f=MovingFrame(t,true);auto& p=f.players[0];
+            p.position={speed*rootAt,50,0};
+            for(size_t b=0;b<22;++b)p.bones[b]=Vector{speed*poseAt,50,0}+BoneOffset(b);
+            m.Push(std::move(f),t);
+            if(i<12)continue;
+            Frame out;m.PredictInto(out,t+.005,t+.010);
+            const Vector truth=Vector{speed*(t+.010),50,0}+BoneOffset(5);
+            worst=std::max(worst,(out.players[0].bones[5]-truth).Length());
+        }
+        Check(worst<speed*.0105,"desynced root and pose rubber-banded the skeleton");
     }
     {   // a player who stops is not pushed along its old velocity
         VisualMotion m;

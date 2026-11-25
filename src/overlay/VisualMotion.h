@@ -74,6 +74,53 @@ class VisualMotion {
     // A player's newest position held longer than this (and 1.5x its own
     // update interval) is treated as stopped.
     static constexpr double HoldStill=.030;
+    // One point's recent history for prediction, built walking newest->oldest.
+    // Other players' positions update at the game's network rate (~20-25 Hz,
+    // live 2026-11-24), slower than our captures, so most captures repeat the
+    // last update exactly: repeats merge into one entry timestamped when that
+    // position was first seen (fitting them would alternate stale anchors and
+    // double steps). The root and the skeleton (pelvis) each keep their own,
+    // because they update on different captures (live 2026-11-24).
+    struct MergedFit {
+        std::array<Prediction::TimedPosition,4> fit{};std::size_t count=0;double newestSeen=-1;
+        // False at a boundary: a jump, or a snap faster than MaxSpeed between
+        // consecutive updates (seat change, vault snap, server correction).
+        // Update speed is distance over the gap between the two updates'
+        // first sightings, known once an even older update (or the end of the
+        // walk) closes the older one. Dividing by the capture interval instead
+        // made a 50 m/s helicopter's normal network step look like a snap.
+        bool Add(double time,Vector position){
+            if(newestSeen<0)newestSeen=time;
+            if(count&&SamePosition(position,fit[count-1].position)){fit[count-1].time=time;return true;}
+            if(!Finish())return false;
+            if(count&&(position-fit[count-1].position).Length()>Prediction::JumpDistance)return false;
+            if(count<fit.size())fit[count++]={time,position};
+            return true;
+        }
+        // Validates the newest pair whose older update is closed; drops the
+        // older one and returns false when it was a snap.
+        bool Finish(){
+            if(count<2)return true;
+            const auto& newer=fit[count-2];const auto& older=fit[count-1];
+            const double gap=newer.time-older.time;
+            if(gap>0&&(newer.position-older.position).Length()<=Prediction::MaxSpeed*gap)return true;
+            --count;return false;
+        }
+        bool Full(double time) const {return count&&(count==fit.size()||fit[0].time-time>Prediction::FitWindow);}
+        // Velocity of the newest update; zero when the fit would need clamping
+        // to MaxSpeed (untrusted) or the point has been held clearly longer
+        // than its own update interval (stopped).
+        Vector Velocity(bool& untrusted) const {
+            Vector velocity=Prediction::Detail::Slope({fit.data(),count});
+            untrusted=!(velocity.Length()<=Prediction::MaxSpeed);
+            if(untrusted)return {};
+            if(count>=2){
+                const double interval=(fit[0].time-fit[count-1].time)/double(count-1);
+                if(newestSeen-fit[0].time>std::max(interval*1.5,HoldStill))return {};
+            }
+            return velocity;
+        }
+    };
     // Adaptive expiry shared by Latest, SampleInto and PredictInto.
     double AdaptiveExpiry() const {return std::clamp(interval_*4,.35,.75);}
     // Repair explicit per-actor read failures from ORIGINAL samples only.
@@ -290,40 +337,28 @@ public:
         const double newestTime=samples_.back()->time;
         const double poseWindow=std::clamp(Interval()*1.5,.18,.35);
         auto predict=[&](Player& player,auto&& lookup)->bool {
-            std::array<Prediction::TimedPosition,4> fit{};size_t count=0;
+            MergedFit root,pelvis;bool pelvisBroken=false;
             // posed: newest posed sample on the walk; backfill: the next older
             // posed sample, which supplies bones the newest pose lacks.
             const Player* posed=nullptr;const Player* backfill=nullptr;bool boundary=false;
-            // Other players' root positions update at the game's network rate
-            // (~20-25 Hz, live 2026-11-24), slower than our captures, so most
-            // captures repeat the last update exactly. Repeats merge into one
-            // fit entry timestamped when that position was first seen; fitting
-            // them would alternate stale anchors and double steps (jitter).
-            double newestSeen=-1;
             for(auto it=samples_.rbegin();it!=samples_.rend();++it) {
                 const Sample& sample=**it;
-                // Stop once the fit is full (or the walk is past FitWindow) and
-                // the pose search has nothing left to find.
+                // Stop once both fits are full (or past FitWindow) and the pose
+                // search has nothing left to find.
                 const bool poseOpen=newestTime-sample.time<=poseWindow;
-                if(count&&(count==fit.size()||fit[0].time-sample.time>Prediction::FitWindow)&&(backfill||!poseOpen))break;
+                const bool pelvisDone=pelvisBroken||pelvis.Full(sample.time)||(!pelvis.count&&!poseOpen);
+                if(root.Full(sample.time)&&pelvisDone&&(backfill||!poseOpen))break;
                 ++stats.walked;
                 bool missed=false;
                 const Player* found=lookup(sample,missed);
                 if(!found){if(missed)continue;boundary=true;break;}
                 if(!SameSource(found->motion,player.motion)){boundary=true;break;}
-                if(newestSeen<0)newestSeen=sample.time;
-                const bool repeat=count&&SamePosition(found->position,fit[count-1].position);
-                if(count&&!repeat) {
-                    // Jumps, and snaps faster than MaxSpeed between consecutive
-                    // updates (seat change, vault snap, server correction), are
-                    // boundaries rather than motion to extrapolate. The newer
-                    // update's time is when it was first seen.
-                    const double moved=(found->position-fit[count-1].position).Length();
-                    if(moved>Prediction::JumpDistance||moved>Prediction::MaxSpeed*(fit[count-1].time-sample.time)){boundary=true;break;}
-                }
-                if(count&&fit[0].time-sample.time>.75)break;
-                if(repeat)fit[count-1].time=sample.time;
-                else if(count<fit.size())fit[count++]={sample.time,found->position};
+                if(root.count&&root.fit[0].time-sample.time>.75)break;
+                if(!root.Add(sample.time,found->position)){boundary=true;break;}
+                // The skeleton's own history: posed samples' pelvis within the
+                // fit window. A pelvis boundary ends only the pelvis history.
+                if(!pelvisBroken&&found->hasBones&&found->boneValid[5]&&!(pelvis.count&&pelvis.fit[0].time-sample.time>Prediction::FitWindow))
+                    pelvisBroken=!pelvis.Add(sample.time,found->bones[5]);
                 if(found->hasBones&&poseOpen) {
                     if(!posed) {
                         posed=found;
@@ -332,34 +367,39 @@ public:
                     } else if(!backfill) backfill=found;
                 }
             }
-            if(!count)return boundary;
-            const Prediction::TimedPosition& newestOwn=fit[0];
-            // A fit that would need clamping to MaxSpeed is not trusted: hold
-            // the root still instead of pushing it along a snap.
-            Vector velocity=Prediction::Detail::Slope({fit.data(),count});
-            const bool untrusted=!(velocity.Length()<=Prediction::MaxSpeed);
-            if(untrusted)velocity={};
-            // Held clearly longer than this player's own update interval: it
-            // has stopped, so do not keep pushing it along its old velocity.
-            if(count>=2) {
-                const double interval=(fit[0].time-fit[count-1].time)/double(count-1);
-                if(newestSeen-fit[0].time>std::max(interval*1.5,HoldStill))velocity={};
-            }
-            if(&player!=&out.local&&(target-newestOwn.time>Prediction::MaxSpan||untrusted))++stats.capped;
-            const Vector root=Prediction::Extrapolate(newestOwn.position,newestOwn.time,velocity,target);
+            if(!root.Finish())boundary=true;
+            pelvis.Finish();
+            if(!root.count)return boundary;
+            bool untrusted=false;
+            const Vector velocity=root.Velocity(untrusted);
+            const auto& newestOwn=root.fit[0];
+            // Capped counts moving players only: a stationary player's newest
+            // position is naturally older than MaxSpan.
+            if(&player!=&out.local&&((target-newestOwn.time>Prediction::MaxSpan&&velocity.Length()>0)||untrusted))++stats.capped;
+            const Vector predictedRoot=Prediction::Extrapolate(newestOwn.position,newestOwn.time,velocity,target);
             if(posed) {
+                // The skeleton follows its own pelvis history, so a root update
+                // landing on a different capture cannot drag the bones back and
+                // forth (the rubber-banding seen on a helicopter pilot).
+                // Needs two pelvis updates for a velocity; a lone (e.g. stale)
+                // pose keeps moving rigidly with the predicted root instead.
+                const bool anchored=posed->boneValid[5]&&pelvis.count>=2&&SamePosition(pelvis.fit[0].position,posed->bones[5]);
+                Vector anchor{};
+                if(anchored){bool ignored=false;anchor=Prediction::Extrapolate(pelvis.fit[0].position,pelvis.fit[0].time,pelvis.Velocity(ignored),target);}
                 for(size_t bone=0;bone<22;++bone) {
                     const Player* source=posed->boneValid[bone]?posed:(backfill&&backfill->boneValid[bone]?backfill:nullptr);
                     player.boneValid[bone]=source!=nullptr;
-                    player.bones[bone]=source?root+(source->bones[bone]-source->position):Vector{};
+                    if(!source){player.bones[bone]={};continue;}
+                    player.bones[bone]=anchored&&source->boneValid[5]?anchor+(source->bones[bone]-source->bones[5])
+                                                                       :predictedRoot+(source->bones[bone]-source->position);
                 }
             } else {
-                const Vector shift=root-player.position;
+                const Vector shift=predictedRoot-player.position;
                 for(size_t bone=0;bone<22;++bone)if(player.boneValid[bone])player.bones[bone]=player.bones[bone]+shift;
             }
-            player.position=root;
+            player.position=predictedRoot;
             player.hasBones=player.boneValid[0]&&player.boneValid[1]&&player.boneValid[2]&&player.boneValid[5];
-            return boundary&&count<2;
+            return boundary&&root.count<2;
         };
         predict(out.local,[&](const Sample& sample,bool&)->const Player* {
             return Same(sample.frame.local,out.local)?&sample.frame.local:nullptr;

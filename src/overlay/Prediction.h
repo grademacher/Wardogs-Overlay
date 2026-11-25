@@ -143,6 +143,8 @@ public:
     // game frame interval.
     double LatestTime() const {return count?samples[0].time:0;}
     double FramePeriod() const {return framePeriod;}
+    // Time of the newest reading accepted (repeats included); 0 when empty.
+    double LastRead() const {return count?lastRead:0;}
     // Seconds the last Predict pushed the camera past its newest sample.
     double LastSpan() const {return lastSpan;}
     // 1.5x the learned game frame interval, bounded to 8..80 ms: a frame held
