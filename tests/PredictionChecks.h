@@ -96,7 +96,17 @@ inline void GameClockChecks() {
     Check(Prediction::ClassifyCapture(12.5,12.5)==Prediction::FrameTiming::Clean,"equal clocks must be clean");
     Check(Prediction::ClassifyCapture(12.5,12.51)==Prediction::FrameTiming::Spanned,"a clock change mid-read must be spanned");
     Check(Prediction::ClassifyCapture(0,12.5)==Prediction::FrameTiming::Unknown&&Prediction::ClassifyCapture(12.5,std::numeric_limits<double>::quiet_NaN())==Prediction::FrameTiming::Unknown,"failed clock reads must be unknown");
-    std::cout<<"PASS: game clock mapping (convergence, jump reset, window, invalid input, capture classification)\n";
+    {   // frame pacing: frames every 10.2 ms, observed 1-3 frames apart
+        Prediction::FramePacer p;const double period=.0102;int k=0;const int gaps[]={2,1,3,2,2,1,2,3};
+        for(int i=0;i<24;++i){k+=gaps[i%8];p.Observe(100.+k*period);}
+        Check(p.Ready()&&std::abs(p.Period()-period)<1e-6,"frame length not learned from multi-frame gaps");
+        const double last=100.+k*period;
+        const double next=p.NextStart(last+.0155,.0005);
+        Check(std::abs(next-(last+2*period+.0005))<1e-6,"next frame start wrong");
+        Check(std::abs(p.NextStart(last+.0001,.0005)-(last+.0005))<1e-6,"a start just after the newest frame must be kept");
+        Prediction::FramePacer empty;Check(!empty.Ready()&&empty.NextStart(5.,.001)==5.,"unready pacer must not move the start");
+    }
+    std::cout<<"PASS: game clock mapping (convergence, jump reset, window, invalid input, capture classification, frame pacing)\n";
 }
 inline void PredictionChecks() {
     GameClockChecks();
@@ -444,6 +454,22 @@ inline void PredictIntoChecks() {
             worst=std::max(worst,(out.players[0].bones[5]-out.camera.location-(seat+BoneOffset(5))).Length());
         }
         Check(worst<2.,"every-other-frame passenger rubber-banded");
+    }
+    {   // on-foot player in network steps (live 2026-11-24: the stale filter
+        // dropped 6-12 good updates per frame on foot): position updates every
+        // 45 ms, read every ~17 ms with jitter. Nothing may be called stale.
+        VisualMotion m;std::mt19937 random(5);int stale=0;double t=t0;
+        for(int i=0;i<=60;++i){
+            t+=.0175+(int(random()%5)-2)/1000.;
+            const double stepAt=t0+std::floor((t-t0)/.045)*.045;
+            Frame f=MovingFrame(t,true);
+            auto& p=f.players[0];p.position={400.*stepAt,50,0};
+            for(size_t b=0;b<22;++b)p.bones[b]=p.position+BoneOffset(b);
+            m.Push(std::move(f),t);
+            if(i<10)continue;
+            Frame out;stale+=m.PredictInto(out,t+.002,t+.012).stale;
+        }
+        Check(stale==0,"network-stepped updates were dropped as stale");
     }
     {   // a player who stops is not pushed along its old velocity
         VisualMotion m;

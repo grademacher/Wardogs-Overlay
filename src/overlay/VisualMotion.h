@@ -88,6 +88,13 @@ class VisualMotion {
     static constexpr double HoldStill=.030;
     // Newest captures whose camera-to-character offset is median-filtered.
     static constexpr std::size_t EyeSamples=7;
+    // Distinct updates kept per point (the velocity fit uses the newest 4 of
+    // the fresh ones; the stale filter judges all 6: with only 4 it misjudged
+    // a helicopter passenger on ~2% of frames, live 2026-11-24).
+    static constexpr std::size_t HistoryUpdates=6;
+    // A position held longer than this across captures arrived in a network
+    // step (on foot); every-other-frame staleness holds at most about a frame.
+    static constexpr double SteppedHold=.025;
     // One point's recent history for prediction, built walking newest->oldest.
     // Other players' positions update at the game's network rate (~20-25 Hz,
     // live 2026-11-24), slower than our captures, so most captures repeat the
@@ -96,7 +103,7 @@ class VisualMotion {
     // double steps). The root and the skeleton (pelvis) each keep their own,
     // because they update on different captures (live 2026-11-24).
     struct MergedFit {
-        std::array<Prediction::TimedPosition,4> fit{};std::size_t count=0;double newestSeen=-1;
+        std::array<Prediction::TimedPosition,HistoryUpdates> fit{};std::size_t count=0;double newestSeen=-1;
         // False at a boundary: a jump, or a snap faster than MaxSpeed between
         // consecutive updates (seat change, vault snap, server correction).
         // Update speed is distance over the gap between the two updates'
@@ -110,14 +117,25 @@ class VisualMotion {
         // speed estimates disagree by 30 cm-1.5 m at helicopter speed (trace,
         // live 2026-11-24). A repeat keeps the oldest sighting's offset, as it
         // keeps the oldest sighting's time.
-        std::array<Prediction::TimedPosition,4> rel{};
+        std::array<Prediction::TimedPosition,HistoryUpdates> rel{};
+        // Newest sighting of each update (walking newest->oldest, the first
+        // one met); with the first sighting in fit[].time this is how long the
+        // game held that position across our captures.
+        std::array<double,HistoryUpdates> lastSeen{};
         bool Add(double time,Vector position,Vector relative){
             if(newestSeen<0)newestSeen=time;
             if(count&&SamePosition(position,fit[count-1].position)){fit[count-1].time=time;rel[count-1]={time,relative};return true;}
             if(!Finish())return false;
             if(count&&(relative-rel[count-1].position).Length()>Prediction::JumpDistance)return false;
-            if(count<fit.size()){rel[count]={time,relative};fit[count++]={time,position};}
+            if(count<fit.size()){rel[count]={time,relative};lastSeen[count]=time;fit[count++]={time,position};}
             return true;
+        }
+        // Arrived in network steps: some update was held across captures for
+        // longer than a frame or two. The stale filter does not apply (the
+        // irregular first-sighting times of stepped updates mimic staleness).
+        bool Stepped() const {
+            for(std::size_t i=0;i<count;++i)if(lastSeen[i]-fit[i].time>SteppedHold)return true;
+            return false;
         }
         // Validates the newest pair whose older update is closed; drops the
         // older one and returns false when it was a snap. Judged on the
@@ -153,22 +171,22 @@ class VisualMotion {
             // lines, the front line holding at least two updates (a fitted line
             // through all of them is tilted by the stale ones). If some speed
             // puts every update on one line, nothing is stale.
-            std::array<Prediction::TimedPosition,4> kept=rel;std::size_t n=count;
-            if(count>=3){
+            std::array<Prediction::TimedPosition,HistoryUpdates> kept=rel;std::size_t n=count;
+            if(count>=3&&!Stepped()){
                 const Vector travel=Prediction::Detail::Slope({fit.data(),count});
                 const double speed=travel.Length();
                 if(speed>100.){
                     const Vector forward=travel*(1./speed);
                     constexpr double OnLine=2.,Behind=5.,MinLag=.003,MaxLag=.025;
-                    std::array<double,4> s{};for(std::size_t i=0;i<count;++i)s[i]=fit[i].position.Dot(forward);
-                    bool oneLine=false;int bestFresh=0;std::array<bool,4> fresh{};
+                    std::array<double,HistoryUpdates> s{};for(std::size_t i=0;i<count;++i)s[i]=fit[i].position.Dot(forward);
+                    bool oneLine=false;int bestFresh=0;std::array<bool,HistoryUpdates> fresh{};
                     for(std::size_t i=0;i<count&&!oneLine;++i)for(std::size_t j=i+1;j<count&&!oneLine;++j){
                         const double dt=fit[j].time-fit[i].time;if(std::abs(dt)<1e-6)continue;
                         const double rate=(s[j]-s[i])/dt;if(rate<=0)continue;
                         // Intercept of each update on a line of this speed.
-                        std::array<double,4> c{};double top=-1e300;
+                        std::array<double,HistoryUpdates> c{};double top=-1e300;
                         for(std::size_t q=0;q<count;++q){c[q]=s[q]-rate*fit[q].time;top=std::max(top,c[q]);}
-                        std::array<bool,4> on{};int up=0;double lowTop=-1e300,lowBottom=1e300;
+                        std::array<bool,HistoryUpdates> on{};int up=0;double lowTop=-1e300,lowBottom=1e300;
                         for(std::size_t q=0;q<count;++q){
                             if(c[q]>=top-OnLine){on[q]=true;++up;}
                             else {lowTop=std::max(lowTop,c[q]);lowBottom=std::min(lowBottom,c[q]);}

@@ -64,6 +64,8 @@ static Wardogs::DrawPolicy MakePolicy(const Settings& s){
 static std::filesystem::path configPath;
 static std::mutex stateMutex;
 static std::atomic<bool> rescan{false},processReady{false};
+// Captures start this long after a predicted game frame start (seconds).
+static constexpr double FrameStartMargin=.0007;
 static std::shared_ptr<const Wardogs::VisualMotion> history=std::make_shared<const Wardogs::VisualMotion>();
 static Wardogs::MapOverlay::View mapView;
 static std::string mapStatus="Disabled";
@@ -273,7 +275,7 @@ static void Worker() {
             Dma::MotionMemory memory;
             Wardogs::MotionReader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},[&](const auto& r){memory.Prefetch(r);},[&]{return memory.sampledAt;});
             Wardogs::StepStats steps,pelvisSteps(Wardogs::StepStats::Source::Pelvis);Wardogs::DesyncStats desync; // live-test diagnostics: how other players' root and mesh positions advance
-            Wardogs::Prediction::GameClock gameClock;double lastPushed=0;int duplicateFrames=0,cleanCaptures=0,spannedCaptures=0,unclockedCaptures=0;
+            Wardogs::Prediction::GameClock gameClock;Wardogs::Prediction::FramePacer pacer;double lastPushed=0;int duplicateFrames=0,cleanCaptures=0,spannedCaptures=0,unclockedCaptures=0;
             std::vector<float> readTimeErrors; // diagnostics: old read-time stamp minus game-frame time, ms
             Wardogs::VisualMotion motion;double last=Seconds(),lastReport=0,lastProcessCheck=last,lastRescan=0,lastGoodRead=last,lastStallReport=0,lastTlbRefresh=last;
             int processMisses=0;std::string motionStatus;double readHzEma=0,cycleMsEma=0,workMsEma=0;
@@ -348,6 +350,10 @@ static void Worker() {
                             sampledAt=mapped;
                         }
                     }
+                    // Frame starts for pacing the next capture (any frame the
+                    // clock showed, spanned captures included).
+                    const double seenFrame=timing==Wardogs::Prediction::FrameTiming::Spanned?memory.clockAfter:game;
+                    if(seenFrame>0&&gameClock.Valid())pacer.Observe(gameClock.ToLocal(seenFrame));
                 }
                 // The same game frame captured twice (or the switch from read-time
                 // to game-time stamps) is not a new sample.
@@ -418,7 +424,17 @@ static void Worker() {
                     Dma::Transfer(true,[&]{VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_TLB,1);});
                 }
                 const auto idle=std::chrono::duration<double,std::milli>(std::max(1000./std::clamp(opts.motionHz,10,120)-elapsed,cooldown));
-                const auto deadline=Clock::now()+idle;
+                auto deadline=Clock::now()+idle;
+                // Start the next capture just after a game frame begins so its
+                // scatter finishes inside that frame (unaligned, half of all
+                // captures spanned a frame change and were left out on a full
+                // server). Only ever waits later, by at most about a frame.
+                if(pacer.Ready()){
+                    const double earliest=Seconds()+std::chrono::duration<double>(idle).count();
+                    const double aligned=pacer.NextStart(earliest,FrameStartMargin);
+                    if(aligned>earliest&&aligned-earliest<1.5*pacer.Period())
+                        deadline+=std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(aligned-earliest));
+                }
                 while(running&&Clock::now()<deadline)std::this_thread::sleep_until(std::min(deadline,Clock::now()+std::chrono::duration<double,std::milli>(5)));
             }
         }

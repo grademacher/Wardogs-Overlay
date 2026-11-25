@@ -65,6 +65,43 @@ inline FrameTiming ClassifyCapture(double before,double after){
     return before==after?FrameTiming::Clean:FrameTiming::Spanned;
 }
 
+// Predicts when the game's next frame starts, so a capture can begin just
+// after it and finish inside that frame (live 2026-11-24: with ~83 players a
+// capture takes 7-8 ms against ~10 ms frames, and 45-55% of unaligned
+// captures spanned a frame change and were left out). Fed the start time (on
+// our clock) of each game frame a capture observed; the frame length is
+// learned from the gaps between them, which span one or more frames.
+class FramePacer {
+public:
+    void Observe(double frameStart){
+        if(!std::isfinite(frameStart))return;
+        if(last_>0){
+            const double gap=frameStart-last_;
+            if(gap>.002&&gap<.1){
+                gaps_[next_]=gap;next_=(next_+1)%gaps_.size();count_=std::min(count_+1,gaps_.size());
+                // Base length: the smallest recent gap is one frame; every gap
+                // is a whole number of frames, so average gap/frames.
+                double smallest=1e9;for(std::size_t i=0;i<count_;++i)smallest=std::min(smallest,gaps_[i]);
+                double sum=0;int frames=0;
+                for(std::size_t i=0;i<count_;++i){const int k=std::max(1,int(std::lround(gaps_[i]/smallest)));sum+=gaps_[i];frames+=k;}
+                period_=sum/frames;
+            }
+        }
+        if(frameStart>last_)last_=frameStart;
+    }
+    bool Ready() const {return count_>=8&&period_>.002;}
+    double Period() const {return period_;}
+    // The first predicted frame start at or after notBefore, plus margin.
+    double NextStart(double notBefore,double margin) const {
+        if(!Ready())return notBefore;
+        const double frames=std::ceil((notBefore-margin-last_)/period_);
+        return last_+std::max(0.,frames)*period_+margin;
+    }
+private:
+    std::array<double,32> gaps_{};std::size_t next_{},count_{};
+    double last_{},period_{};
+};
+
 // Maps the game's world clock onto our steady clock (Seconds()). Each
 // observation pairs a game time G with a local time L by which that value had
 // certainly been read: L - G = (frame start -> read) + (read -> L) is never
