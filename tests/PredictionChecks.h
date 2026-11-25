@@ -357,6 +357,30 @@ inline void PredictIntoChecks() {
         }
         Check(worst<speed*.0105,"desynced root and pose rubber-banded the skeleton");
     }
+    {   // co-moving pilot (live 2026-11-24 trace): pilot and camera fly together
+        // at 50 m/s, the pilot 87 cm from the camera. Capture timestamps carry
+        // +-4 ms noise and the camera the frame is drawn from carries its own
+        // prediction error. The drawn pilot must keep its true offset from
+        // that camera, because the offset (not two separate speeds) is predicted.
+        VisualMotion m;std::mt19937 random(31);double worst=0;const double speed=5000.;
+        const Vector seat{68,30,-45};
+        for(int i=0;i<=40;++i){
+            const double truthTime=t0+i*step;
+            const double stamped=truthTime+(int(random()%801)-400)/100000.;
+            Frame f=MovingFrame(truthTime,true);
+            f.camera.location={speed*truthTime,0,0};
+            auto& p=f.players[0];p.position=f.camera.location+seat;
+            for(size_t b=0;b<22;++b)p.bones[b]=p.position+BoneOffset(b);
+            m.Push(std::move(f),std::max(stamped,t0+i*step-.004)+1e-6*i);
+            if(i<8)continue;
+            const double target=truthTime+.012;
+            const Vector drawnCamera=Vector{speed*target+(int(random()%801)-400)/10.,0,0};
+            Frame out;m.PredictInto(out,truthTime+.002,target,&drawnCamera);
+            const Vector offset=out.players[0].bones[5]-out.camera.location;
+            worst=std::max(worst,(offset-(seat+BoneOffset(5))).Length());
+        }
+        Check(worst<1.,"co-moving pilot drifted off its seat relative to the drawn camera");
+    }
     {   // a player who stops is not pushed along its old velocity
         VisualMotion m;
         for(int i=0;i<=5;++i)m.Push(MovingFrame(t0+i*step,true),t0+i*step);

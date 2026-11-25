@@ -99,22 +99,51 @@ class VisualMotion {
         // first sightings, known once an even older update (or the end of the
         // walk) closes the older one. Dividing by the capture interval instead
         // made a 50 m/s helicopter's normal network step look like a snap.
-        bool Add(double time,Vector position){
+        // relative: the same point minus that capture's own camera location.
+        // Both come from one clean game frame, so their difference is exact;
+        // predicting it directly keeps co-moving players (a pilot beside you)
+        // locked, where predicting player and camera separately let two noisy
+        // speed estimates disagree by 30 cm-1.5 m at helicopter speed (trace,
+        // live 2026-11-24). A repeat keeps the oldest sighting's offset, as it
+        // keeps the oldest sighting's time.
+        std::array<Prediction::TimedPosition,4> rel{};
+        bool Add(double time,Vector position,Vector relative){
             if(newestSeen<0)newestSeen=time;
-            if(count&&SamePosition(position,fit[count-1].position)){fit[count-1].time=time;return true;}
+            if(count&&SamePosition(position,fit[count-1].position)){fit[count-1].time=time;rel[count-1]={time,relative};return true;}
             if(!Finish())return false;
-            if(count&&(position-fit[count-1].position).Length()>Prediction::JumpDistance)return false;
-            if(count<fit.size())fit[count++]={time,position};
+            if(count&&(relative-rel[count-1].position).Length()>Prediction::JumpDistance)return false;
+            if(count<fit.size()){rel[count]={time,relative};fit[count++]={time,position};}
             return true;
         }
         // Validates the newest pair whose older update is closed; drops the
-        // older one and returns false when it was a snap.
+        // older one and returns false when it was a snap. Judged on the
+        // camera-relative offset (what moves on screen): a seat change or a
+        // camera cut is a snap, a co-passenger flying with you at 50 m/s is not
+        // (judging world speed tripped on timestamp noise at vehicle speed).
         bool Finish(){
             if(count<2)return true;
-            const auto& newer=fit[count-2];const auto& older=fit[count-1];
+            const auto& newer=rel[count-2];const auto& older=rel[count-1];
             const double gap=newer.time-older.time;
             if(gap>0&&(newer.position-older.position).Length()<=Prediction::MaxSpeed*gap)return true;
             --count;return false;
+        }
+        // Held clearly longer than its own update interval: it has stopped.
+        bool Held() const {
+            if(count<2)return false;
+            const double interval=(fit[0].time-fit[count-1].time)/double(count-1);
+            return newestSeen-fit[0].time>std::max(interval*1.5,HoldStill);
+        }
+        // Where to draw this point at 'target', given where the camera will be
+        // ('camera': the camera location the frame is projected from). A moving
+        // point is predicted as camera + its offset from the camera; a stopped,
+        // single-update or untrusted one stays at its newest world position.
+        Vector PredictAt(double target,Vector camera,bool& untrusted,bool& relative) const {
+            untrusted=false;relative=false;
+            if(count<2||Held())return fit[0].position;
+            const Vector offset=Prediction::Detail::Slope({rel.data(),count});
+            if(!(offset.Length()<=Prediction::MaxSpeed)){untrusted=true;return fit[0].position;}
+            relative=true;
+            return camera+Prediction::Extrapolate(rel[0].position,rel[0].time,offset,target);
         }
         bool Full(double time) const {return count&&(count==fit.size()||fit[0].time-time>Prediction::FitWindow);}
         // Velocity of the newest update; zero when the fit would need clamping
@@ -334,7 +363,10 @@ public:
     // SampleInto(out,now,0,true). Camera stays the latest sample's (the caller
     // predicts it separately). target <= the newest sample gives the newest
     // positions; nothing extrapolates backwards. Allocation-free beyond 'out'.
-    PredictStats PredictInto(Frame& out,double now,double target,std::uint64_t tracePawn=0,PlayerTrace* trace=nullptr) const {
+    // camera: the camera location the frame will be projected from (the
+    // predicted live camera). Moving players are placed relative to it; when
+    // omitted, the newest capture's own camera is used and left in out.camera.
+    PredictStats PredictInto(Frame& out,double now,double target,const Vector* camera=nullptr,std::uint64_t tracePawn=0,PlayerTrace* trace=nullptr) const {
         if(trace)*trace={};
         PredictStats stats;
         const double expiry=AdaptiveExpiry();
@@ -352,6 +384,8 @@ public:
         // rigid offsets are never older than it. Returns true at a boundary.
         const double newestTime=samples_.back()->time;
         const double poseWindow=std::clamp(Interval()*1.5,.18,.35);
+        const Vector viewCamera=camera?*camera:samples_.back()->frame.camera.location;
+        if(camera)out.camera.location=*camera;
         auto predict=[&](Player& player,auto&& lookup)->bool {
             MergedFit root,pelvis;bool pelvisBroken=false;
             // posed: newest posed sample on the walk; backfill: the next older
@@ -370,11 +404,12 @@ public:
                 if(!found){if(missed)continue;boundary=true;break;}
                 if(!SameSource(found->motion,player.motion)){boundary=true;break;}
                 if(root.count&&root.fit[0].time-sample.time>.75)break;
-                if(!root.Add(sample.time,found->position)){boundary=true;break;}
+                const Vector seenFrom=sample.frame.camera.location;
+                if(!root.Add(sample.time,found->position,found->position-seenFrom)){boundary=true;break;}
                 // The skeleton's own history: posed samples' pelvis within the
                 // fit window. A pelvis boundary ends only the pelvis history.
                 if(!pelvisBroken&&found->hasBones&&found->boneValid[5]&&!(pelvis.count&&pelvis.fit[0].time-sample.time>Prediction::FitWindow))
-                    pelvisBroken=!pelvis.Add(sample.time,found->bones[5]);
+                    pelvisBroken=!pelvis.Add(sample.time,found->bones[5],found->bones[5]-seenFrom);
                 if(found->hasBones&&poseOpen) {
                     if(!posed) {
                         posed=found;
@@ -386,13 +421,11 @@ public:
             if(!root.Finish())boundary=true;
             pelvis.Finish();
             if(!root.count)return boundary;
-            bool untrusted=false;
-            const Vector velocity=root.Velocity(untrusted);
-            const auto& newestOwn=root.fit[0];
+            bool untrusted=false,rootRelative=false;
+            const Vector predictedRoot=root.PredictAt(target,viewCamera,untrusted,rootRelative);
             // Capped counts moving players only: a stationary player's newest
             // position is naturally older than MaxSpan.
-            if(&player!=&out.local&&((target-newestOwn.time>Prediction::MaxSpan&&velocity.Length()>0)||untrusted))++stats.capped;
-            const Vector predictedRoot=Prediction::Extrapolate(newestOwn.position,newestOwn.time,velocity,target);
+            if(&player!=&out.local&&((rootRelative&&target-root.fit[0].time>Prediction::MaxSpan)||untrusted))++stats.capped;
             if(posed) {
                 // The skeleton follows its own pelvis history, so a root update
                 // landing on a different capture cannot drag the bones back and
@@ -401,7 +434,7 @@ public:
                 // pose keeps moving rigidly with the predicted root instead.
                 const bool anchored=posed->boneValid[5]&&pelvis.count>=2&&SamePosition(pelvis.fit[0].position,posed->bones[5]);
                 Vector anchor{};
-                if(anchored){bool ignored=false;anchor=Prediction::Extrapolate(pelvis.fit[0].position,pelvis.fit[0].time,pelvis.Velocity(ignored),target);}
+                if(anchored){bool u=false,r=false;anchor=pelvis.PredictAt(target,viewCamera,u,r);}
                 for(size_t bone=0;bone<22;++bone) {
                     const Player* source=posed->boneValid[bone]?posed:(backfill&&backfill->boneValid[bone]?backfill:nullptr);
                     player.boneValid[bone]=source!=nullptr;
@@ -420,11 +453,13 @@ public:
                 t.anchored=posed&&posed->boneValid[5]&&pelvis.count>=2&&SamePosition(pelvis.fit[0].position,posed->bones[5]);
                 t.rootUpdates=int(root.count);t.pelvisUpdates=int(pelvis.count);
                 t.rootTime=root.fit[0].time;t.rootSeen=root.newestSeen;t.rawRoot=root.fit[0].position;
-                t.rootVelocity=velocity;t.predictedRoot=predictedRoot;t.predictedPelvis=player.boneValid[5]?player.bones[5]:Vector{};
+                t.rootVelocity=Prediction::Detail::Slope({root.fit.data(),root.count});t.predictedRoot=predictedRoot;t.predictedPelvis=player.boneValid[5]?player.bones[5]:Vector{};
                 if(pelvis.count){
-                    bool ignored=false;
+                    // pelvisVelocity: velocity of the camera-relative offset
+                    // actually extrapolated; pelvisSlope: world velocity.
                     t.pelvisTime=pelvis.fit[0].time;t.pelvisSeen=pelvis.newestSeen;t.rawPelvis=pelvis.fit[0].position;
-                    t.pelvisVelocity=pelvis.Velocity(ignored);t.pelvisSlope=Prediction::Detail::Slope({pelvis.fit.data(),pelvis.count});
+                    t.pelvisVelocity=pelvis.Held()?Vector{}:Prediction::Detail::Slope({pelvis.rel.data(),pelvis.count});
+                    t.pelvisSlope=Prediction::Detail::Slope({pelvis.fit.data(),pelvis.count});
                 }
             }
             return boundary&&root.count<2;
