@@ -421,6 +421,30 @@ inline void PredictIntoChecks() {
         }
         Check(worst<1.,"majority camera lag moved the pilot off its seat");
     }
+    {   // passenger updated only every other game frame (live 2026-11-24): on
+        // odd frames it still holds the previous frame's position, one frame of
+        // travel behind the helicopter. Captures land 1-3 frames apart, so some
+        // read it stale. The drawn passenger must stay on its seat.
+        VisualMotion m;double worst=0;const double speed=5000.,frame=.01;
+        const Vector eye{0,0,170},seat{-33,55,-25};
+        const int gaps[]={2,1,3,2,2,1,3,2,1,2,3,2};int k=0;
+        for(int i=0;i<=40;++i){
+            k+=i?gaps[i%12]:0;
+            const double t=t0+k*frame;
+            Frame f=MovingFrame(t,true);
+            const Vector camera{speed*t,0,0};
+            f.local.position=camera-eye;f.camera.location=camera;
+            const double shownAt=t0+(k-(k%2))*frame; // even frames only
+            auto& p=f.players[0];p.position=Vector{speed*shownAt,0,0}+seat;
+            for(size_t b=0;b<22;++b)p.bones[b]=p.position+BoneOffset(b);
+            m.Push(std::move(f),t);
+            if(i<8)continue;
+            const double target=t+.012;const Vector drawn{speed*target,0,0};
+            Frame out;const auto stats=m.PredictInto(out,t+.002,target,&drawn);
+            worst=std::max(worst,(out.players[0].bones[5]-out.camera.location-(seat+BoneOffset(5))).Length());
+        }
+        Check(worst<2.,"every-other-frame passenger rubber-banded");
+    }
     {   // a player who stops is not pushed along its old velocity
         VisualMotion m;
         for(int i=0;i<=5;++i)m.Push(MovingFrame(t0+i*step,true),t0+i*step);

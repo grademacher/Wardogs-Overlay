@@ -19,7 +19,7 @@ namespace Wardogs {
 // player included).
 // fromLocal/eye: whether players were placed relative to our own character,
 // and the median camera-minus-character offset used.
-struct PredictStats { int players{}, capped{}, boundaries{}; double newestAgeMs{}; int walked{}; bool fromLocal{}; Vector eye; };
+struct PredictStats { int players{}, capped{}, boundaries{}; double newestAgeMs{}; int walked{}; bool fromLocal{}; Vector eye; int stale{}; }; // stale: updates left out as a frame behind their path
 // Live-test trace of one player's prediction internals (2026-11-24 helicopter
 // rubber-banding hunt). Filled only for the pawn PredictInto is asked to trace.
 struct PlayerTrace {
@@ -141,13 +141,54 @@ class VisualMotion {
         // ('camera': the camera location the frame is projected from). A moving
         // point is predicted as camera + its offset from the camera; a stopped,
         // single-update or untrusted one stays at its newest world position.
-        Vector PredictAt(double target,Vector camera,bool& untrusted,bool& relative) const {
+        Vector PredictAt(double target,Vector camera,bool& untrusted,bool& relative,int* stale=nullptr) const {
             untrusted=false;relative=false;
             if(count<2||Held())return fit[0].position;
-            const Vector offset=Prediction::Detail::Slope({rel.data(),count});
+            // Stale updates: some actors are updated only every other game
+            // frame (live 2026-11-24: a helicopter passenger held its previous
+            // position on alternate frames, one frame of travel behind the
+            // helicopter). Fresh updates lie on the point's real path; stale
+            // ones lie on the same path one frame (3-25 ms) behind. So the
+            // speed is the one that puts every update on one of two parallel
+            // lines, the front line holding at least two updates (a fitted line
+            // through all of them is tilted by the stale ones). If some speed
+            // puts every update on one line, nothing is stale.
+            std::array<Prediction::TimedPosition,4> kept=rel;std::size_t n=count;
+            if(count>=3){
+                const Vector travel=Prediction::Detail::Slope({fit.data(),count});
+                const double speed=travel.Length();
+                if(speed>100.){
+                    const Vector forward=travel*(1./speed);
+                    constexpr double OnLine=2.,Behind=5.,MinLag=.003,MaxLag=.025;
+                    std::array<double,4> s{};for(std::size_t i=0;i<count;++i)s[i]=fit[i].position.Dot(forward);
+                    bool oneLine=false;int bestFresh=0;std::array<bool,4> fresh{};
+                    for(std::size_t i=0;i<count&&!oneLine;++i)for(std::size_t j=i+1;j<count&&!oneLine;++j){
+                        const double dt=fit[j].time-fit[i].time;if(std::abs(dt)<1e-6)continue;
+                        const double rate=(s[j]-s[i])/dt;if(rate<=0)continue;
+                        // Intercept of each update on a line of this speed.
+                        std::array<double,4> c{};double top=-1e300;
+                        for(std::size_t q=0;q<count;++q){c[q]=s[q]-rate*fit[q].time;top=std::max(top,c[q]);}
+                        std::array<bool,4> on{};int up=0;double lowTop=-1e300,lowBottom=1e300;
+                        for(std::size_t q=0;q<count;++q){
+                            if(c[q]>=top-OnLine){on[q]=true;++up;}
+                            else {lowTop=std::max(lowTop,c[q]);lowBottom=std::min(lowBottom,c[q]);}
+                        }
+                        if(up==int(count)){oneLine=true;break;}
+                        if(up<2||!on[i]||!on[j])continue;
+                        const double gap=top-lowTop,lag=gap/rate;
+                        if(lowTop-lowBottom>OnLine||gap<Behind||lag<MinLag||lag>MaxLag)continue;
+                        if(up>bestFresh){bestFresh=up;fresh=on;}
+                    }
+                    if(!oneLine&&bestFresh>=2){
+                        std::size_t m=0;for(std::size_t q=0;q<count;++q)if(fresh[q])kept[m++]=rel[q];
+                        n=m;if(stale)*stale+=int(count-m);
+                    }
+                }
+            }
+            const Vector offset=Prediction::Detail::Slope({kept.data(),n});
             if(!(offset.Length()<=Prediction::MaxSpeed)){untrusted=true;return fit[0].position;}
             relative=true;
-            return camera+Prediction::Extrapolate(rel[0].position,rel[0].time,offset,target);
+            return camera+Prediction::Extrapolate(kept[0].position,kept[0].time,offset,target);
         }
         bool Full(double time) const {return count&&(count==fit.size()||fit[0].time-time>Prediction::FitWindow);}
         // Velocity of the newest update; zero when the fit would need clamping
@@ -475,7 +516,7 @@ public:
             pelvis.Finish();
             if(!root.count)return boundary;
             bool untrusted=false,rootRelative=false;
-            const Vector predictedRoot=root.PredictAt(target,drawOrigin,untrusted,rootRelative);
+            const Vector predictedRoot=root.PredictAt(target,drawOrigin,untrusted,rootRelative,&stats.stale);
             // Capped counts moving players only: a stationary player's newest
             // position is naturally older than MaxSpan.
             if(&player!=&out.local&&((rootRelative&&target-root.fit[0].time>Prediction::MaxSpan)||untrusted))++stats.capped;
@@ -487,7 +528,7 @@ public:
                 // pose keeps moving rigidly with the predicted root instead.
                 const bool anchored=posed->boneValid[5]&&pelvis.count>=2&&SamePosition(pelvis.fit[0].position,posed->bones[5]);
                 Vector anchor{};
-                if(anchored){bool u=false,r=false;anchor=pelvis.PredictAt(target,drawOrigin,u,r);}
+                if(anchored){bool u=false,r=false;anchor=pelvis.PredictAt(target,drawOrigin,u,r,&stats.stale);}
                 for(size_t bone=0;bone<22;++bone) {
                     const Player* source=posed->boneValid[bone]?posed:(backfill&&backfill->boneValid[bone]?backfill:nullptr);
                     player.boneValid[bone]=source!=nullptr;
