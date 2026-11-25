@@ -129,6 +129,10 @@ public:
     }
 
     void Reset(){count=0;latestRaw=Camera{};}
+    // Diagnostics: newest stored sample time (0 when empty) and the learned
+    // game frame interval.
+    double LatestTime() const {return count?samples[0].time:0;}
+    double FramePeriod() const {return framePeriod;}
     // Twice the learned game frame interval, bounded to 8..80 ms.
     double StillAfter() const {return std::clamp(framePeriod*2.,.008,.080);}
 

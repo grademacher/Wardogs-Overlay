@@ -2,6 +2,7 @@
 // Prediction primitives: velocity fit, capped extrapolation, camera predictor.
 #include "../src/overlay/Prediction.h"
 #include "../src/overlay/VisualMotion.h"
+#include "../src/overlay/MotionDiagnostics.h"
 #include "OptimizationChecks.h"
 
 namespace OptimizationTests {
@@ -11,7 +12,29 @@ using OptimizationTests::Check;
 
 inline bool Close(double a,double b,double tolerance=1e-9){return std::abs(a-b)<=tolerance;}
 
+inline void StepStatsChecks() {
+    auto frameAt=[](double x){Frame f;f.valid=true;Player p;p.pawn=7;p.state=8;p.mesh=9;p.position={x,0,0};f.players.push_back(p);return f;};
+    {   // smooth motion: every step advances, ratio ~1, no repeats
+        StepStats s;
+        for(int i=0;i<40;++i)s.Add(frameAt(10.*i),1.0+i*.0175);
+        Check(s.Steps()>30&&s.Repeats()==0,"smooth motion counted repeats");
+        const auto line=s.Report();
+        Check(line.find("exact repeats 0.0%")!=std::string::npos&&line.find("p50 1.00")!=std::string::npos,"smooth motion report wrong");
+    }
+    {   // stepped motion: the game updates every other capture
+        StepStats s;
+        for(int i=0;i<40;++i)s.Add(frameAt(20.*(i/2)),1.0+i*.0175);
+        Check(s.Steps()>30&&s.Repeats()*2>=s.Steps()-2,"stepped motion repeats not counted");
+    }
+    {   // a still player is not measured
+        StepStats s;
+        for(int i=0;i<40;++i)s.Add(frameAt(5.),1.0+i*.0175);
+        Check(s.Steps()==0&&s.Report().empty(),"still player measured");
+    }
+    std::cout<<"PASS: step statistics (smooth, stepped, still)\n";
+}
 inline void PredictionChecks() {
+    StepStatsChecks();
     using namespace Wardogs::Prediction;
     {   // FitConstantVelocity
         std::vector<TimedPosition> s;
