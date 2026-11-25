@@ -273,7 +273,7 @@ static void Worker() {
             Dma::MotionMemory memory;
             Wardogs::MotionReader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},[&](const auto& r){memory.Prefetch(r);},[&]{return memory.sampledAt;});
             Wardogs::StepStats steps,pelvisSteps(Wardogs::StepStats::Source::Pelvis);Wardogs::DesyncStats desync; // live-test diagnostics: how other players' root and mesh positions advance
-            Wardogs::Prediction::GameClock gameClock;double lastPushed=0;int duplicateFrames=0;
+            Wardogs::Prediction::GameClock gameClock;double lastPushed=0;int duplicateFrames=0,cleanCaptures=0,spannedCaptures=0,unclockedCaptures=0;
             std::vector<float> readTimeErrors; // diagnostics: old read-time stamp minus game-frame time, ms
             Wardogs::VisualMotion motion;double last=Seconds(),lastReport=0,lastProcessCheck=last,lastRescan=0,lastGoodRead=last,lastStallReport=0,lastTlbRefresh=last;
             int processMisses=0;std::string motionStatus;double readHzEma=0,cycleMsEma=0,workMsEma=0;
@@ -295,6 +295,8 @@ static void Worker() {
                 {std::lock_guard lock(stateMutex);seed=discovery;age=Seconds()-discoveryAt;cost=discoveryMs;}
                 if(!opts.esp&&!opts.radar&&!opts.squadPanel){motion.Clear();readHzEma=0;{std::lock_guard lock(stateMutex);history=std::make_shared<const Wardogs::VisualMotion>();readHz=0;}Pause(std::chrono::milliseconds(100));continue;}
                 memory.Clear();Wardogs::Frame frame;
+                // Game clock read just before and after the capture's scatter.
+                memory.clockAddress=seed&&seed->valid&&Wardogs::Pointer(seed->world)?seed->world+Wardogs::Offsets::WorldClock:0;
                 // A roster is metadata, not a positional sample. MotionReader checks
                 // current world, pawn identities, life tags and positions each capture.
                 // An overdue metadata scan must not discard fresh motion.
@@ -322,21 +324,38 @@ static void Worker() {
                 // to capture (game ~100 FPS vs ~57 Hz captures), which showed as
                 // rubber-banding at vehicle speed (live 2026-11-24, video).
                 // Fallback until the mapping is established: the scatter midpoint.
+                // The clock is read just before and after the scatter: only a
+                // capture that stayed inside one game frame has a single right
+                // timestamp. One that spanned a frame change can mix two frames
+                // (stamping it with the in-batch clock was off by a whole frame,
+                // 1-2 m at helicopter speed, live 2026-11-24 video), so it is
+                // left out of prediction entirely.
                 double sampledAt=frame.captureTime>0?frame.captureTime:now;
-                if(fresh&&frame.gameTime>0){
-                    gameClock.Observe(frame.gameTime,memory.finishedAt>0?memory.finishedAt:now);
-                    if(gameClock.Valid()){
-                        const double game=gameClock.ToLocal(frame.gameTime);
-                        readTimeErrors.push_back(float((sampledAt-game)*1000.));
-                        sampledAt=game;
+                const auto timing=Wardogs::Prediction::ClassifyCapture(memory.clockBefore,memory.clockAfter);
+                bool spanned=false;
+                if(fresh){
+                    double game=0,observedAt=0;
+                    if(timing==Wardogs::Prediction::FrameTiming::Clean){game=memory.clockBefore;observedAt=memory.clockReadAt;++cleanCaptures;}
+                    else if(timing==Wardogs::Prediction::FrameTiming::Spanned){
+                        spanned=true;++spannedCaptures;
+                        gameClock.Observe(memory.clockAfter,memory.clockReadAt); // still a valid mapping observation
+                    } else {++unclockedCaptures;if(frame.gameTime>0){game=frame.gameTime;observedAt=memory.finishedAt>0?memory.finishedAt:now;}}
+                    if(game>0){
+                        gameClock.Observe(game,observedAt);
+                        if(gameClock.Valid()){
+                            const double mapped=gameClock.ToLocal(game);
+                            readTimeErrors.push_back(float((sampledAt-mapped)*1000.));
+                            sampledAt=mapped;
+                        }
                     }
                 }
                 // The same game frame captured twice (or the switch from read-time
                 // to game-time stamps) is not a new sample.
-                const bool duplicate=fresh&&sampledAt<=lastPushed;
+                const bool duplicate=fresh&&!spanned&&sampledAt<=lastPushed;
                 if(duplicate)++duplicateFrames;
-                if(fresh&&!duplicate){steps.Add(frame,sampledAt);pelvisSteps.Add(frame,sampledAt);desync.Add(frame,sampledAt);lastPushed=sampledAt;}
-                if(!duplicate)motion.Push(std::move(frame),sampledAt);
+                const bool skip=duplicate||spanned;
+                if(fresh&&!skip){steps.Add(frame,sampledAt);pelvisSteps.Add(frame,sampledAt);desync.Add(frame,sampledAt);lastPushed=sampledAt;}
+                if(!skip)motion.Push(std::move(frame),sampledAt);
                 motion.SetClockOffset(gameClock.Valid()?gameClock.Offset():std::numeric_limits<double>::quiet_NaN());
                 // Publish a smoothed successful-capture rate: one failed frame
                 // must not zero the display, and cycle time includes cooldown.
@@ -360,6 +379,10 @@ static void Worker() {
                             gameClock.Offset(),at(.1),at(.5),at(.9),at(.9)-at(.1),duplicateFrames);
                         readTimeErrors.clear();duplicateFrames=0;
                     } else Log("Game clock: not established (world clock %s)",gameClock.Valid()?"valid":"unread or settling");
+                    const int timed=cleanCaptures+spannedCaptures+unclockedCaptures;
+                    if(timed)Log("Capture timing: within one game frame %d (%.0f%%) | spanned a frame change %d (%.0f%%, left out) | clock unread %d",
+                        cleanCaptures,100.*cleanCaptures/timed,spannedCaptures,100.*spannedCaptures/timed,unclockedCaptures);
+                    cleanCaptures=spannedCaptures=unclockedCaptures=0;
                     // Squad visibility metric: Guid matches and member-array
                     // hits are counted separately so a matchmade squad that
                     // only satisfies one signal is identifiable from the log.

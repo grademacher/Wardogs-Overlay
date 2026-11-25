@@ -53,6 +53,18 @@ inline Vector Extrapolate(Vector latest,double latestTime,Vector velocity,double
     return latest+velocity*std::clamp(target-latestTime,0.,MaxSpan);
 }
 
+// A capture read with the game clock just before and just after it:
+// Clean - both equal, so every field came from that one game frame;
+// Spanned - the game started a new frame mid-read, so fields may mix two
+// frames and no single timestamp is right (live 2026-11-24: stamping those
+// with an in-batch clock was off by a whole frame, 1-2 m at helicopter speed);
+// Unknown - a clock read failed.
+enum class FrameTiming { Clean, Spanned, Unknown };
+inline FrameTiming ClassifyCapture(double before,double after){
+    if(!(std::isfinite(before)&&std::isfinite(after))||before<=0||after<=0)return FrameTiming::Unknown;
+    return before==after?FrameTiming::Clean:FrameTiming::Spanned;
+}
+
 // Maps the game's world clock onto our steady clock (Seconds()). Each
 // observation pairs a game time G with a local time L by which that value had
 // certainly been read: L - G = (frame start -> read) + (read -> L) is never

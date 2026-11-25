@@ -93,7 +93,10 @@ inline void GameClockChecks() {
         Prediction::GameClock c;c.Observe(std::numeric_limits<double>::quiet_NaN(),1.);c.Observe(0.,1.);
         Check(!c.Valid(),"invalid game time accepted");
     }
-    std::cout<<"PASS: game clock mapping (convergence, jump reset, window, invalid input)\n";
+    Check(Prediction::ClassifyCapture(12.5,12.5)==Prediction::FrameTiming::Clean,"equal clocks must be clean");
+    Check(Prediction::ClassifyCapture(12.5,12.51)==Prediction::FrameTiming::Spanned,"a clock change mid-read must be spanned");
+    Check(Prediction::ClassifyCapture(0,12.5)==Prediction::FrameTiming::Unknown&&Prediction::ClassifyCapture(12.5,std::numeric_limits<double>::quiet_NaN())==Prediction::FrameTiming::Unknown,"failed clock reads must be unknown");
+    std::cout<<"PASS: game clock mapping (convergence, jump reset, window, invalid input, capture classification)\n";
 }
 inline void PredictionChecks() {
     GameClockChecks();
