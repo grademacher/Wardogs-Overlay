@@ -272,7 +272,7 @@ static void Worker() {
         {
             Dma::MotionMemory memory;
             Wardogs::MotionReader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},[&](const auto& r){memory.Prefetch(r);},[&]{return memory.sampledAt;});
-            Wardogs::StepStats steps; // live-test diagnostics: how other players' positions advance
+            Wardogs::StepStats steps,pelvisSteps(Wardogs::StepStats::Source::Pelvis); // live-test diagnostics: how other players' root and mesh positions advance
             Wardogs::VisualMotion motion;double last=Seconds(),lastReport=0,lastProcessCheck=last,lastRescan=0,lastGoodRead=last,lastStallReport=0,lastTlbRefresh=last;
             int processMisses=0;std::string motionStatus;double readHzEma=0,cycleMsEma=0,workMsEma=0;
             while(running){
@@ -317,7 +317,7 @@ static void Worker() {
                 // Stamp the sample with when its scatter read completed, not when
                 // processing finished, so interpolation sees true sample spacing.
                 const double sampledAt=frame.captureTime>0?frame.captureTime:now;
-                if(fresh)steps.Add(frame,sampledAt);
+                if(fresh){steps.Add(frame,sampledAt);pelvisSteps.Add(frame,sampledAt);}
                 motion.Push(std::move(frame),sampledAt);
                 // Publish a smoothed successful-capture rate: one failed frame
                 // must not zero the display, and cycle time includes cooldown.
@@ -328,7 +328,8 @@ static void Worker() {
                     Log("Reader: %.1f Hz | fresh players %zu | discovery %.0f ms | scatter batches %d / descriptors %d / bytes %zu / misses %d | cycle %.0f ms / work %.0f ms | pose cap hits %d",
                         readHzEma,count,cost,memory.batches,memory.descriptors,memory.bytes,memory.failures,cycleMsEma,workMsEma,reader.poseBudgetHits);
                     reader.poseBudgetHits=0;
-                    if(const auto line=steps.Report();!line.empty())Log("Player steps: %s",line.c_str());
+                    if(const auto line=steps.Report();!line.empty())Log("Player steps (root): %s",line.c_str());
+                    if(const auto line=pelvisSteps.Report();!line.empty())Log("Player steps (pelvis): %s",line.c_str());
                     // Squad visibility metric: Guid matches and member-array
                     // hits are counted separately so a matchmade squad that
                     // only satisfies one signal is identifiable from the log.
@@ -767,16 +768,28 @@ struct MotionView {
     // frame (rate-limited or failed); prediction then continues from existing
     // history. Once no live read has arrived for MaxSpan, the history is dropped
     // and the streamed snapshot camera is used until reads resume.
-    void Project(Wardogs::Frame& frame,double now,int latencyMs,const Wardogs::Camera* live,double liveTime=0){
-        if(live){camera.Add(liveTime,*live);hasCamera=true;lastLive=liveTime;}
+    // motion: the newest capture also carries a camera reading (every capture
+    // reads the camera block). It is often newer than the last live read,
+    // because that capture's transfer is exactly what made the live read skip
+    // (live 2026-11-24: ~35% of live reads skipped busy), so feed it too.
+    double fedCapture=0;
+    void Project(Wardogs::Frame& frame,double now,int latencyMs,const Wardogs::Camera* live,double liveTime=0,const Wardogs::VisualMotion* motion=nullptr){
+        const Wardogs::Camera* captured=nullptr;double capturedTime=0;
+        if(motion){
+            double t=0;const auto* newest=motion->Newest(t);
+            if(newest&&newest->valid&&t>fedCapture){captured=&newest->camera;capturedTime=t;fedCapture=t;}
+        }
+        // The predictor ignores readings older than its newest, so add in time order.
+        auto add=[&](const Wardogs::Camera& c,double t){camera.Add(t,c);hasCamera=true;lastLive=std::max(lastLive,t);};
+        if(captured&&live&&liveTime<capturedTime){add(*live,liveTime);add(*captured,capturedTime);}
+        else {if(captured)add(*captured,capturedTime);if(live)add(*live,liveTime);}
         if(hasCamera&&now-lastLive>Wardogs::Prediction::MaxSpan){camera.Reset();hasCamera=false;}
         lastSpanMs=-1;
         if(!frame.valid)return;
         if(latencyMs<0){if(live)frame.camera=*live;}
         else if(hasCamera){
-            const double target=now+latencyMs/1000.;
-            frame.camera=camera.Predict(target); // fov from the latest live read
-            lastSpanMs=std::clamp(target-camera.LatestTime(),0.,Wardogs::Prediction::MaxSpan)*1000.;
+            frame.camera=camera.Predict(now+latencyMs/1000.); // fov from the latest reading
+            lastSpanMs=camera.LastSpan()*1000.;
         }
     }
 };
@@ -1428,7 +1441,7 @@ int main(int argc,char** argv){
             }
             const auto cameraStart=Clock::now();
             Wardogs::Camera live{};double liveTime{};const bool fresh=RefreshCamera(frame,live,liveTime);
-            motionView.Project(frame,renderNow,latencyMs,fresh?&live:nullptr,liveTime);
+            motionView.Project(frame,renderNow,latencyMs,fresh?&live:nullptr,liveTime,snapshots.get());
             freshness.AddCameraSpan(motionView.lastSpanMs);
             profiler.Add(FrameProfiler::CameraStage,cameraStart);
             freshness.Report(renderNow,latencyMs,motionView.camera,cameraReadAttempts,cameraBusySkips);

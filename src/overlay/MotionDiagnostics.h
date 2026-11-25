@@ -1,12 +1,16 @@
 #pragma once
 // Live-test diagnostics for prediction jitter (2026-11-24). Measures how other
-// players' root positions actually advance between our captures: if the game
+// players' positions actually advance between our captures: if the game
 // updates them in steps (network rate) rather than every frame, consecutive
 // captures repeat a position exactly and then jump a double step, which
-// extrapolation turns into jitter. Motion-thread only; no memory reads.
+// extrapolation turns into jitter. Runs on the root position or on the pelvis
+// bone (the character mesh, which the game may smooth between updates).
+// Motion-thread only; no memory reads.
 #include "core/Reader.h"
 #include <algorithm>
+#include <array>
 #include <cstdio>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -15,34 +19,43 @@
 namespace Wardogs {
 class StepStats {
 public:
-    // A player counts as moving when its average speed over its last four
-    // steps exceeds this (1 m/s); only moving players' steps are measured.
-    static constexpr double MovingSpeed=100.;
+    enum class Source { Root, Pelvis };
+    // Moving = net movement over the last four readings faster than 1 m/s and
+    // longer than 15 cm (a walk covers ~23 cm across them at our capture
+    // rate), so near-idle players' small corrections don't count.
+    static constexpr double MovingSpeed=100.,MovingDistance=15.;
     static constexpr double MaxGap=.1;
+
+    explicit StepStats(Source source=Source::Root):source_(source){}
 
     void Add(const Frame& frame,double time){
         seen_.clear();
         for(const auto& p:frame.players){
+            const auto point=Point(p);
+            if(!point)continue;
             seen_.insert(p.pawn);
             auto it=tracks_.find(p.pawn);
             if(it==tracks_.end()||it->second.state!=p.state||it->second.mesh!=p.mesh||it->second.dead!=p.dead){
-                tracks_[p.pawn]=Track{p.position,time,p.state,p.mesh,p.dead};continue;
+                tracks_[p.pawn]=Fresh(p,*point,time);continue;
             }
             Track& t=it->second;
-            const double dt=time-t.time;
-            if(!(dt>0)||dt>MaxGap){t=Track{p.position,time,p.state,p.mesh,p.dead};continue;}
-            const double moved=(p.position-t.position).Length();
-            const double speed=moved/dt;
-            const double average=t.count?t.sum/t.count:0;
-            if(t.count>=2&&average>MovingSpeed){
-                ++steps_;
-                if(moved==0)++repeats_;
-                ratios_.push_back(float(speed/average));
+            const auto& last=t.history[(t.next+t.history.size()-1)%t.history.size()];
+            const double dt=time-last.time;
+            if(!(dt>0)||dt>MaxGap){t=Fresh(p,*point,time);continue;}
+            if(t.count>=t.history.size()){
+                // Net movement across the stored readings (oldest -> newest).
+                const auto& oldest=t.history[t.next];
+                const double span=last.time-oldest.time;
+                const double net=(last.position-oldest.position).Length();
+                if(span>0&&net>MovingDistance&&net/span>MovingSpeed){
+                    const double moved=(*point-last.position).Length();
+                    ++steps_;
+                    if(moved==0)++repeats_;
+                    ratios_.push_back(float((moved/dt)/(net/span)));
+                }
             }
-            t.speeds[t.next]=speed;t.next=(t.next+1)%t.speeds.size();
-            t.count=std::min<int>(t.count+1,int(t.speeds.size()));
-            t.sum=0;for(int i=0;i<t.count;++i)t.sum+=t.speeds[i];
-            t.position=p.position;t.time=time;
+            t.history[t.next]={*point,time};t.next=(t.next+1)%t.history.size();
+            t.count=std::min<std::size_t>(t.count+1,t.history.size());
         }
         std::erase_if(tracks_,[&](const auto& e){return !seen_.contains(e.first);});
     }
@@ -61,10 +74,21 @@ public:
     int Steps() const {return steps_;}
     int Repeats() const {return repeats_;}
 private:
+    struct Reading { Vector position;double time{}; };
     struct Track {
-        Vector position;double time{};std::uint64_t state{},mesh{};bool dead{};
-        std::array<double,4> speeds{};int next{},count{};double sum{};
+        std::uint64_t state{},mesh{};bool dead{};
+        std::array<Reading,4> history{};std::size_t next{},count{};
     };
+    Track Fresh(const Player& p,Vector point,double time) const {
+        Track t;t.state=p.state;t.mesh=p.mesh;t.dead=p.dead;
+        t.history[0]={point,time};t.next=1;t.count=1;return t;
+    }
+    std::optional<Vector> Point(const Player& p) const {
+        if(source_==Source::Root)return p.position;
+        if(p.hasBones&&p.boneValid[5])return p.bones[5];
+        return std::nullopt;
+    }
+    Source source_;
     std::unordered_map<std::uint64_t,Track> tracks_;
     std::unordered_set<std::uint64_t> seen_;
     std::vector<float> ratios_;

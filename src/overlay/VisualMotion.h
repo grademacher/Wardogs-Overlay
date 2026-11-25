@@ -69,6 +69,11 @@ class VisualMotion {
     static bool SameSource(const std::shared_ptr<const MotionSource>& a,const std::shared_ptr<const MotionSource>& b) {
         return (!a&&!b)||(a&&b&&a->root==b->root&&a->type==b->type);
     }
+    // Exactly the same position: the game has not updated it between captures.
+    static bool SamePosition(Vector a,Vector b) {return a.x==b.x&&a.y==b.y&&a.z==b.z;}
+    // A player's newest position held longer than this (and 1.5x its own
+    // update interval) is treated as stopped.
+    static constexpr double HoldStill=.030;
     // Adaptive expiry shared by Latest, SampleInto and PredictInto.
     double AdaptiveExpiry() const {return std::clamp(interval_*4,.35,.75);}
     // Repair explicit per-actor read failures from ORIGINAL samples only.
@@ -102,6 +107,12 @@ public:
         UpdateInterval();
     }
     double Interval() const {return interval_;}
+    // Newest capture and its sample time (nullptr when empty). The camera
+    // block read in every capture also feeds the render-side camera predictor.
+    const Frame* Newest(double& time) const {
+        if(samples_.empty())return nullptr;
+        time=samples_.back()->time;return &samples_.back()->frame;
+    }
     // Borrow only while this immutable render snapshot remains alive. No
     // interpolation or recovery of missing players is performed for raw radar.
     const Frame* Latest(double now) const {
@@ -282,7 +293,13 @@ public:
             std::array<Prediction::TimedPosition,4> fit{};size_t count=0;
             // posed: newest posed sample on the walk; backfill: the next older
             // posed sample, which supplies bones the newest pose lacks.
-            const Player* posed=nullptr;const Player* backfill=nullptr;bool boundary=false;Vector previous{};double previousTime{};
+            const Player* posed=nullptr;const Player* backfill=nullptr;bool boundary=false;
+            // Other players' root positions update at the game's network rate
+            // (~20-25 Hz, live 2026-11-24), slower than our captures, so most
+            // captures repeat the last update exactly. Repeats merge into one
+            // fit entry timestamped when that position was first seen; fitting
+            // them would alternate stale anchors and double steps (jitter).
+            double newestSeen=-1;
             for(auto it=samples_.rbegin();it!=samples_.rend();++it) {
                 const Sample& sample=**it;
                 // Stop once the fit is full (or the walk is past FitWindow) and
@@ -294,16 +311,19 @@ public:
                 const Player* found=lookup(sample,missed);
                 if(!found){if(missed)continue;boundary=true;break;}
                 if(!SameSource(found->motion,player.motion)){boundary=true;break;}
-                if(count) {
+                if(newestSeen<0)newestSeen=sample.time;
+                const bool repeat=count&&SamePosition(found->position,fit[count-1].position);
+                if(count&&!repeat) {
                     // Jumps, and snaps faster than MaxSpeed between consecutive
-                    // used samples (seat change, vault snap, server correction),
-                    // are boundaries rather than motion to extrapolate.
-                    const double moved=(found->position-previous).Length();
-                    if(moved>Prediction::JumpDistance||moved>Prediction::MaxSpeed*(previousTime-sample.time)){boundary=true;break;}
+                    // updates (seat change, vault snap, server correction), are
+                    // boundaries rather than motion to extrapolate. The newer
+                    // update's time is when it was first seen.
+                    const double moved=(found->position-fit[count-1].position).Length();
+                    if(moved>Prediction::JumpDistance||moved>Prediction::MaxSpeed*(fit[count-1].time-sample.time)){boundary=true;break;}
                 }
                 if(count&&fit[0].time-sample.time>.75)break;
-                previous=found->position;previousTime=sample.time;
-                if(count<fit.size())fit[count++]={sample.time,found->position};
+                if(repeat)fit[count-1].time=sample.time;
+                else if(count<fit.size())fit[count++]={sample.time,found->position};
                 if(found->hasBones&&poseOpen) {
                     if(!posed) {
                         posed=found;
@@ -319,6 +339,12 @@ public:
             Vector velocity=Prediction::Detail::Slope({fit.data(),count});
             const bool untrusted=!(velocity.Length()<=Prediction::MaxSpeed);
             if(untrusted)velocity={};
+            // Held clearly longer than this player's own update interval: it
+            // has stopped, so do not keep pushing it along its old velocity.
+            if(count>=2) {
+                const double interval=(fit[0].time-fit[count-1].time)/double(count-1);
+                if(newestSeen-fit[0].time>std::max(interval*1.5,HoldStill))velocity={};
+            }
             if(&player!=&out.local&&(target-newestOwn.time>Prediction::MaxSpan||untrusted))++stats.capped;
             const Vector root=Prediction::Extrapolate(newestOwn.position,newestOwn.time,velocity,target);
             if(posed) {

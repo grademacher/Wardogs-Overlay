@@ -85,7 +85,10 @@ public:
                 ||std::abs(std::remainder(c.rotation.z-prev.raw.z,360.))>JumpAngle;
             if(jump){Reset();++resets;}
         }
-        const bool held=count>0&&c.location.x==latestRaw.location.x&&c.location.y==latestRaw.location.y&&c.location.z==latestRaw.location.z;
+        // Held = the same game frame re-added after the repeat window. Location
+        // AND rotation must match: standing still while turning is motion.
+        const bool held=count>0&&c.location.x==latestRaw.location.x&&c.location.y==latestRaw.location.y&&c.location.z==latestRaw.location.z
+            &&c.rotation.x==latestRaw.rotation.x&&c.rotation.y==latestRaw.rotation.y&&c.rotation.z==latestRaw.rotation.z;
         Sample s;s.time=time;s.since=held?samples[0].since:time;s.camera=c;s.raw=c.rotation;
         if(count>0){
             const Vector& prev=samples[0].camera.rotation;
@@ -101,6 +104,7 @@ public:
     }
 
     Camera Predict(double target) const {
+        lastSpan=0;
         if(count==0)return Camera{};
         if(count<2)return latestRaw;
         // The game has shown the same frame for longer than its own frame
@@ -121,9 +125,15 @@ public:
         Vector limited{Detail::Clamp(angular.x,MaxAngularSpeed),Detail::Clamp(angular.y,MaxAngularSpeed),Detail::Clamp(angular.z,MaxAngularSpeed)};
         if(limited.x!=angular.x||limited.y!=angular.y||limited.z!=angular.z)clamped=true;
         if(clamped)++capped;
+        // The game shows a new frame at most once per frame interval, and our
+        // reads since the newest frame have kept seeing it: the screen cannot
+        // be more than one frame past it, plus however long ago we last read.
+        // (Extrapolating further is the drift that follows a stopped flick.)
+        const double effective=std::min(target,latestTime+framePeriod+std::max(0.,target-lastRead));
+        lastSpan=std::clamp(effective-latestTime,0.,MaxSpan);
         Camera out=latestRaw;
-        out.location=Extrapolate(samples[0].camera.location,latestTime,velocity,target);
-        Vector r=Extrapolate(samples[0].camera.rotation,latestTime,limited,target);
+        out.location=Extrapolate(samples[0].camera.location,latestTime,velocity,effective);
+        Vector r=Extrapolate(samples[0].camera.rotation,latestTime,limited,effective);
         out.rotation={std::clamp(r.x,-90.,90.),std::remainder(r.y,360.),std::remainder(r.z,360.)};
         return out;
     }
@@ -133,8 +143,11 @@ public:
     // game frame interval.
     double LatestTime() const {return count?samples[0].time:0;}
     double FramePeriod() const {return framePeriod;}
-    // Twice the learned game frame interval, bounded to 8..80 ms.
-    double StillAfter() const {return std::clamp(framePeriod*2.,.008,.080);}
+    // Seconds the last Predict pushed the camera past its newest sample.
+    double LastSpan() const {return lastSpan;}
+    // 1.5x the learned game frame interval, bounded to 8..80 ms: a frame held
+    // that long means the camera stopped (one late frame does not trip it).
+    double StillAfter() const {return std::clamp(framePeriod*1.5,.008,.080);}
 
 private:
     struct Sample { double time{}; double since{}; Camera camera; Vector raw; };
@@ -142,6 +155,7 @@ private:
     size_t count{};
     Camera latestRaw{};
     double lastRead{};          // time of the newest read, repeats included
+    mutable double lastSpan{};  // diagnostics for the Freshness log
     double framePeriod=1/60.;   // learned game frame interval
 };
 

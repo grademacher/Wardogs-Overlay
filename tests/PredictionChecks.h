@@ -31,7 +31,24 @@ inline void StepStatsChecks() {
         for(int i=0;i<40;++i)s.Add(frameAt(5.),1.0+i*.0175);
         Check(s.Steps()==0&&s.Report().empty(),"still player measured");
     }
-    std::cout<<"PASS: step statistics (smooth, stepped, still)\n";
+    {   // a near-idle player with occasional 10 cm corrections is not "moving"
+        StepStats s;
+        for(int i=0;i<40;++i)s.Add(frameAt(i%8==0?10.:0.),1.0+i*.0175);
+        Check(s.Steps()==0,"idle corrections counted as moving");
+    }
+    {   // pelvis source reads bone 5 and skips unposed players
+        StepStats s(StepStats::Source::Pelvis);
+        for(int i=0;i<40;++i){
+            Frame f=frameAt(0.);auto& p=f.players[0];
+            p.hasBones=true;p.boneValid.fill(true);p.bones[5]={10.*i,0,90};
+            s.Add(f,1.0+i*.0175);
+        }
+        Check(s.Steps()>30&&s.Repeats()==0,"pelvis source not measured");
+        StepStats u(StepStats::Source::Pelvis);
+        for(int i=0;i<40;++i)u.Add(frameAt(10.*i),1.0+i*.0175);
+        Check(u.Steps()==0,"unposed player measured on pelvis");
+    }
+    std::cout<<"PASS: step statistics (smooth, stepped, still, idle corrections, pelvis)\n";
 }
 inline void PredictionChecks() {
     StepStatsChecks();
@@ -175,6 +192,26 @@ inline void PredictionChecks() {
         for(int i=1;i<=4;++i)h.Add(1.0+7*fast+i*.005,held);
         Check(h.Predict(1.0+7*fast+.02+.02).location.x==350,"stop not recognised quickly at 144 FPS");
     }
+    {   // a fast flick that stops (600 deg/s, game at 60 FPS, reads every 5 ms):
+        // after the stop the prediction may lead by at most one game frame,
+        // and once the frame has been held 1.5 frames it must sit exactly on it.
+        CameraPredictor c;const double frame=1/60.,rate=600.,stop=.2;
+        double firstStopped=-1,worst=0;bool settled=true;
+        for(int i=0;i<120;++i){
+            const double t=1.0+i*.005;const double shown=int((t-1.0)/frame)*frame;
+            Camera k;k.fov=90;k.rotation={0,rate*std::min(shown,stop),0};
+            c.Add(t,k);
+            if(shown<stop)continue;
+            if(firstStopped<0)firstStopped=t;
+            const double lead=c.Predict(t).rotation.y-rate*stop;
+            worst=std::max(worst,lead);
+            if(t-firstStopped>1.5*frame+.005&&std::abs(lead)>1e-9)settled=false;
+        }
+        // One game frame, plus one 5 ms read interval of timing uncertainty
+        // (frames are only seen when a read lands on them).
+        Check(worst<=rate*(frame+.005),"stopped flick drifted more than one game frame");
+        Check(settled,"stopped flick did not settle on the held frame");
+    }
     {   // a 3 m location snap inside one 16 ms interval (seat change, camera
         // mode switch) resets instead of streaking along the snap; prediction
         // resumes once two post-snap samples exist
@@ -206,6 +243,7 @@ inline Frame MovingFrame(double time,bool posed){
     f.players.push_back(MovingPlayer(time,posed));
     return f;
 }
+inline bool SamePoint(Vector a,Vector b){return (a-b).Length()<1e-6;}
 inline bool BonesAtOffsets(const Player& p,double tolerance=1e-6){
     if(!p.hasBones)return false;
     for(size_t b=0;b<22;++b){
@@ -231,6 +269,34 @@ inline void PredictIntoChecks() {
         Check(Close(out.local.position.x,1000.*(newest+.030),1e-6),"constant velocity: local player not predicted");
         Check(stats.players==1&&stats.capped==0&&stats.boundaries==0,"constant velocity: stats wrong");
         Check(Close(stats.newestAgeMs,5.,1e-6),"constant velocity: newestAgeMs wrong");
+    }
+    {   // stepped network updates: the root only changes every third capture
+        // (30 ms), so two of three captures repeat it. Prediction must follow
+        // the true motion on every capture, not saw-tooth around it.
+        VisualMotion m;double worst=0;
+        for(int i=0;i<=30;++i){
+            const double t=t0+i*step;const double updated=t0+(i/3)*3*step;
+            Frame f=MovingFrame(t,true);
+            const Vector moved{2000.*updated,50,0};
+            for(size_t b=0;b<22;++b)f.players[0].bones[b]=moved+BoneOffset(b);
+            f.players[0].position=moved;
+            m.Push(std::move(f),t);
+            if(i<9)continue;
+            Frame out;m.PredictInto(out,t+.005,t+.010);
+            worst=std::max(worst,std::abs(out.players[0].position.x-2000.*(t+.010)));
+        }
+        // Without repeat merging the anchor lags up to two captures (40 cm).
+        Check(worst<2000.*.0205,"stepped updates: prediction saw-toothed");
+    }
+    {   // a player who stops is not pushed along its old velocity
+        VisualMotion m;
+        for(int i=0;i<=5;++i)m.Push(MovingFrame(t0+i*step,true),t0+i*step);
+        const Vector held=MovingPlayer(newest,true).position;
+        for(int i=1;i<=8;++i){Frame f=MovingFrame(newest+i*step,true);f.players[0]=MovingPlayer(newest,true);m.Push(std::move(f),newest+i*step);}
+        Frame out;const double last=newest+8*step;
+        m.PredictInto(out,last+.005,last+.020);
+        Check(SamePoint(out.players[0].position,held),"stopped player kept extrapolating");
+        Check(BonesAtOffsets(out.players[0]),"stopped player lost bone offsets");
     }
     {   // target <= newest gives the newest positions (no backwards extrapolation)
         VisualMotion m;
