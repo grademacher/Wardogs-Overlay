@@ -18,6 +18,14 @@ namespace Wardogs {
 // now - newest sample; walked: history samples visited by all walks (local
 // player included).
 struct PredictStats { int players{}, capped{}, boundaries{}; double newestAgeMs{}; int walked{}; };
+// Live-test trace of one player's prediction internals (2026-11-24 helicopter
+// rubber-banding hunt). Filled only for the pawn PredictInto is asked to trace.
+struct PlayerTrace {
+    bool found{},posed{},anchored{},boundary{},pelvisBroken{},untrusted{};
+    int rootUpdates{},pelvisUpdates{};
+    double rootTime{},pelvisTime{},rootSeen{},pelvisSeen{}; // newest update's first-seen and newest sample times
+    Vector rawRoot,rawPelvis,rootVelocity,pelvisVelocity,pelvisSlope,predictedRoot,predictedPelvis;
+};
 class PlaybackClock {
     double target_{},last_{};std::uint64_t world_{},pawn_{};
 public:
@@ -326,7 +334,8 @@ public:
     // SampleInto(out,now,0,true). Camera stays the latest sample's (the caller
     // predicts it separately). target <= the newest sample gives the newest
     // positions; nothing extrapolates backwards. Allocation-free beyond 'out'.
-    PredictStats PredictInto(Frame& out,double now,double target) const {
+    PredictStats PredictInto(Frame& out,double now,double target,std::uint64_t tracePawn=0,PlayerTrace* trace=nullptr) const {
+        if(trace)*trace={};
         PredictStats stats;
         const double expiry=AdaptiveExpiry();
         if(samples_.empty()||now-samples_.back()->time>expiry){out=Frame{};return stats;}
@@ -406,6 +415,18 @@ public:
             }
             player.position=predictedRoot;
             player.hasBones=player.boneValid[0]&&player.boneValid[1]&&player.boneValid[2]&&player.boneValid[5];
+            if(trace&&tracePawn&&&player!=&out.local&&player.pawn==tracePawn){
+                auto& t=*trace;t.found=true;t.posed=posed!=nullptr;t.boundary=boundary;t.pelvisBroken=pelvisBroken;t.untrusted=untrusted;
+                t.anchored=posed&&posed->boneValid[5]&&pelvis.count>=2&&SamePosition(pelvis.fit[0].position,posed->bones[5]);
+                t.rootUpdates=int(root.count);t.pelvisUpdates=int(pelvis.count);
+                t.rootTime=root.fit[0].time;t.rootSeen=root.newestSeen;t.rawRoot=root.fit[0].position;
+                t.rootVelocity=velocity;t.predictedRoot=predictedRoot;t.predictedPelvis=player.boneValid[5]?player.bones[5]:Vector{};
+                if(pelvis.count){
+                    bool ignored=false;
+                    t.pelvisTime=pelvis.fit[0].time;t.pelvisSeen=pelvis.newestSeen;t.rawPelvis=pelvis.fit[0].position;
+                    t.pelvisVelocity=pelvis.Velocity(ignored);t.pelvisSlope=Prediction::Detail::Slope({pelvis.fit.data(),pelvis.count});
+                }
+            }
             return boundary&&root.count<2;
         };
         predict(out.local,[&](const Sample& sample,bool&)->const Player* {

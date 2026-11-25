@@ -149,12 +149,12 @@ public:
     }
 
     Camera Predict(double target) const {
-        lastSpan=0;
+        lastSpan=0;lastStill=false;lastVelocity={};lastAngular={};
         if(count==0)return Camera{};
         if(count<2)return latestRaw;
         // The game has shown the same frame for longer than its own frame
         // cadence: the camera is still, so there is nothing to extrapolate.
-        if(lastRead-samples[0].since>=StillAfter())return latestRaw;
+        if(lastRead-samples[0].since>=StillAfter()){lastStill=true;return latestRaw;}
         std::array<TimedPosition,4> location,rotation;
         for(size_t i=0;i<count;++i){
             location[i]={samples[i].time,samples[i].camera.location};
@@ -176,6 +176,7 @@ public:
         // (Extrapolating further is the drift that follows a stopped flick.)
         const double effective=std::min(target,latestTime+framePeriod+std::max(0.,target-lastRead));
         lastSpan=std::clamp(effective-latestTime,0.,MaxSpan);
+        lastVelocity=velocity;lastAngular=limited;
         Camera out=latestRaw;
         out.location=Extrapolate(samples[0].camera.location,latestTime,velocity,effective);
         Vector r=Extrapolate(samples[0].camera.rotation,latestTime,limited,effective);
@@ -192,6 +193,12 @@ public:
     double LastRead() const {return count?lastRead:0;}
     // Seconds the last Predict pushed the camera past its newest sample.
     double LastSpan() const {return lastSpan;}
+    // Trace diagnostics from the last Predict: still-camera shortcut taken,
+    // and the location velocity / angular rate it extrapolated with.
+    bool LastStill() const {return lastStill;}
+    Vector LastVelocity() const {return lastVelocity;}
+    Vector LastAngular() const {return lastAngular;}
+    const Camera& LatestRaw() const {return latestRaw;}
     // 1.5x the learned game frame interval, bounded to 8..80 ms: a frame held
     // that long means the camera stopped (one late frame does not trip it).
     double StillAfter() const {return std::clamp(framePeriod*1.5,.008,.080);}
@@ -203,6 +210,7 @@ private:
     Camera latestRaw{};
     double lastRead{};          // time of the newest read, repeats included
     mutable double lastSpan{};  // diagnostics for the Freshness log
+    mutable bool lastStill{};mutable Vector lastVelocity,lastAngular; // trace diagnostics
     double framePeriod=1/60.;   // learned game frame interval
 };
 

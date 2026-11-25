@@ -812,10 +812,22 @@ struct MotionView {
     void Follow(std::pair<std::uint64_t,std::uint64_t> current){
         if(current!=identity){camera.Reset();hasCamera=false;identity=current;}
     }
+    // Live-test trace (2026-11-24): the nearest drawn skeleton within 10 m,
+    // chosen from the previous frame, has its prediction internals recorded.
+    std::uint64_t tracePawn=0;mutable Wardogs::PlayerTrace trace;
     Wardogs::PredictStats Sample(const Wardogs::VisualMotion& motion,Wardogs::Frame& frame,double now,int latencyMs) const {
         const double target=now+latencyMs/1000.;
+        trace={};
         if(latencyMs<0){motion.SampleInto(frame,now,-latencyMs/1000.,true,target);return {};}
-        return motion.PredictInto(frame,now,target);
+        return motion.PredictInto(frame,now,target,tracePawn,&trace);
+    }
+    void PickTracePawn(const Wardogs::Frame& frame){
+        tracePawn=0;double best=1000.;
+        for(const auto& p:frame.players){
+            if(!p.hasBones||!p.boneValid[5])continue;
+            const double d=(p.bones[5]-frame.camera.location).Length();
+            if(d<best){best=d;tracePawn=p.pawn;}
+        }
     }
     // live: a real camera read completed at liveTime, or nullptr when none this
     // frame (rate-limited or failed); prediction then continues from existing
@@ -848,6 +860,55 @@ struct MotionView {
             frame.camera=camera.Predict(now+latencyMs/1000.); // fov from the latest reading
             lastSpanMs=camera.LastSpan()*1000.;
         }
+    }
+};
+// Per-frame prediction trace (2026-11-24 helicopter rubber-banding hunt): one
+// CSV row per drawn frame for the traced player, next to the executable.
+// "raw" columns come from the newest capture alone (that capture's own camera
+// and pelvis), so raw_rel = raw pelvis - raw camera shows whether the game's
+// data itself jumps; pred_rel = drawn pelvis - drawn camera is what is shown.
+struct PredictionTrace {
+    std::FILE* file=nullptr;long rows=0;static constexpr long MaxRows=30000;
+    ~PredictionTrace(){if(file)std::fclose(file);}
+    void Write(const std::filesystem::path& path,double now,int latencyMs,const Wardogs::Frame& frame,const MotionView& view,
+               const Wardogs::VisualMotion& motion,bool live,double liveTime,double liveGameTime){
+        const auto& t=view.trace;
+        if(!t.found||rows>=MaxRows||latencyMs<0)return;
+        if(!file){
+            file=_wfopen(path.c_str(),L"w");
+            if(!file)return;
+            std::fprintf(file,"now,comp_ms,live,live_t,live_game,"
+                "cam_x,cam_y,cam_z,cam_pitch,cam_yaw,cam_latest_t,cam_last_read,cam_span_ms,cam_still,cam_vx,cam_vy,cam_vz,cam_yaw_rate,"
+                "cap_t,cap_cam_x,cap_cam_y,cap_cam_z,cap_pelvis_x,cap_pelvis_y,cap_pelvis_z,"
+                "posed,anchored,boundary,pelvis_broken,untrusted,root_n,pelvis_n,root_t,root_seen,pelvis_t,pelvis_seen,"
+                "raw_pelvis_x,raw_pelvis_y,raw_pelvis_z,pelvis_vx,pelvis_vy,pelvis_vz,pelvis_slope_x,pelvis_slope_y,pelvis_slope_z,"
+                "pred_pelvis_x,pred_pelvis_y,pred_pelvis_z,raw_rel_x,raw_rel_y,raw_rel_z,pred_rel_x,pred_rel_y,pred_rel_z\n");
+            Log("Trace: writing %ls",path.c_str());
+        }
+        double capTime=0;const auto* newest=motion.Newest(capTime);
+        Wardogs::Vector capCam,capPelvis;bool capOk=false;
+        if(newest){
+            capCam=newest->camera.location;
+            for(const auto& p:newest->players)if(p.pawn==view.tracePawn&&p.hasBones&&p.boneValid[5]){capPelvis=p.bones[5];capOk=true;break;}
+        }
+        const auto& cam=view.camera;
+        const auto rawRel=capOk?capPelvis-capCam:Wardogs::Vector{};
+        const auto predRel=t.predictedPelvis-frame.camera.location;
+        std::fprintf(file,"%.6f,%d,%d,%.6f,%.6f,"
+            "%.2f,%.2f,%.2f,%.4f,%.4f,%.6f,%.6f,%.2f,%d,%.1f,%.1f,%.1f,%.2f,"
+            "%.6f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,"
+            "%d,%d,%d,%d,%d,%d,%d,%.6f,%.6f,%.6f,%.6f,"
+            "%.2f,%.2f,%.2f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,"
+            "%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f\n",
+            now,latencyMs,live?1:0,liveTime,liveGameTime,
+            frame.camera.location.x,frame.camera.location.y,frame.camera.location.z,frame.camera.rotation.x,frame.camera.rotation.y,
+            cam.LatestTime(),cam.LastRead(),cam.LastSpan()*1000.,cam.LastStill()?1:0,cam.LastVelocity().x,cam.LastVelocity().y,cam.LastVelocity().z,cam.LastAngular().y,
+            capTime,capCam.x,capCam.y,capCam.z,capPelvis.x,capPelvis.y,capPelvis.z,
+            t.posed,t.anchored,t.boundary,t.pelvisBroken,t.untrusted,t.rootUpdates,t.pelvisUpdates,t.rootTime,t.rootSeen,t.pelvisTime,t.pelvisSeen,
+            t.rawPelvis.x,t.rawPelvis.y,t.rawPelvis.z,t.pelvisVelocity.x,t.pelvisVelocity.y,t.pelvisVelocity.z,t.pelvisSlope.x,t.pelvisSlope.y,t.pelvisSlope.z,
+            t.predictedPelvis.x,t.predictedPelvis.y,t.predictedPelvis.z,rawRel.x,rawRel.y,rawRel.z,predRel.x,predRel.y,predRel.z);
+        if(++rows%500==0)std::fflush(file);
+        if(rows==MaxRows){std::fflush(file);Log("Trace: %ld rows written, stopped.",rows);}
     }
 };
 // Freshness telemetry, logged every 15 s: averages over frames that predicted,
@@ -1464,7 +1525,7 @@ int main(int argc,char** argv){
     Log("Overlay running. Use borderless/windowed mode on the display containing this overlay.");
     double dirtyAt{},testStart=Seconds();int frames=0;bool captureOk=true;int backgroundMode=-1;
     Wardogs::Frame frame; // reused across rendered frames so SampleInto/PredictInto retain vector capacity
-    FrameProfiler profiler;MotionView motionView;FreshnessTelemetry freshness;
+    FrameProfiler profiler;MotionView motionView;FreshnessTelemetry freshness;PredictionTrace predictionTrace;
     while(running){
         auto start=Clock::now();
         if(frameLatencyWait){WaitForSingleObjectEx(frameLatencyWait,100,TRUE);profiler.Add(FrameProfiler::WaitStage,start);}
@@ -1520,6 +1581,10 @@ int main(int argc,char** argv){
             }
             motionView.Project(frame,renderNow,latencyMs,fresh?&live:nullptr,liveTime,snapshots.get());
             freshness.AddCameraSpan(motionView.lastSpanMs);
+            if(frame.valid){
+                predictionTrace.Write(configPath.parent_path()/L"WardogsLite-trace.csv",renderNow,latencyMs,frame,motionView,*snapshots,fresh,liveTime,liveGameTime);
+                motionView.PickTracePawn(frame);
+            }
             profiler.Add(FrameProfiler::CameraStage,cameraStart);
             freshness.Report(renderNow,latencyMs,motionView.camera,cameraReadAttempts,cameraBusySkips,motionView.liveSamples,motionView.captureSamples,cameraClockStamped,cameraClockMismatch);
         }
