@@ -117,6 +117,41 @@ inline void PredictionChecks() {
         Camera p=c.Predict(1.02);
         Check(Close(p.location.x,100,1e-6),"bad-timestamp sample altered the fit");
     }
+    {   // fast vehicle at a low game frame rate: the overlay reads the camera
+        // every 5 ms but the game only moves it once per 33 ms frame, so most
+        // reads repeat the previous frame and the next one jumps a full frame.
+        // Repeats must be ignored, not fitted, so this is never mistaken for
+        // a snap and the velocity comes out right.
+        CameraPredictor c;
+        const double speed=7000.,frame=1/30.;
+        int frames=0;
+        for(int i=0;i<60;++i){
+            const double t=1.0+i*.005;
+            const int f=int((t-1.0)/frame);frames=f;
+            Camera k;k.fov=90;k.location={speed*f*frame,0,0};k.rotation={0,10.,0};
+            c.Add(t,k);
+        }
+        Check(c.resets==0,"repeated game frames were mistaken for a snap");
+        const double latestFrameTime=1.0+frames*frame;
+        const double target=1.0+59*.005+.02;
+        const Camera p=c.Predict(target);
+        const double truth=speed*(target-1.0);
+        Check(std::abs(p.location.x-truth)<speed*frame,"aliased camera reads gave a wrong velocity");
+        (void)latestFrameTime;
+        // a camera that stops still settles: repeats older than the window count
+        CameraPredictor s;
+        for(int i=0;i<4;++i){Camera k;k.fov=90;k.location={100.*i,0,0};s.Add(1.0+i*frame,k);}
+        Camera still;still.fov=90;still.location={300,0,0};
+        for(int i=1;i<=30;++i)s.Add(1.0+3*frame+i*.005,still);
+        const Camera q=s.Predict(1.0+3*frame+.15+.02);
+        Check(q.location.x==300,"stopped camera kept extrapolating");
+        // at a high game frame rate a stop is recognised within a few frames
+        CameraPredictor h;const double fast=1/144.;
+        for(int i=0;i<8;++i){Camera k;k.fov=90;k.location={50.*i,0,0};h.Add(1.0+i*fast,k);}
+        Camera held;held.fov=90;held.location={350,0,0};
+        for(int i=1;i<=4;++i)h.Add(1.0+7*fast+i*.005,held);
+        Check(h.Predict(1.0+7*fast+.02+.02).location.x==350,"stop not recognised quickly at 144 FPS");
+    }
     {   // a 3 m location snap inside one 16 ms interval (seat change, camera
         // mode switch) resets instead of streaking along the snap; prediction
         // resumes once two post-snap samples exist

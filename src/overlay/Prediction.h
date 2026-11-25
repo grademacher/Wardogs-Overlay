@@ -59,20 +59,34 @@ public:
     mutable int capped{};
 
     void Add(double time,const Camera& c){
-        if(count>0&&!(time-samples[0].time>=.001))return;
+        if(count>0&&!(time-lastRead>=.001))return;
         if(count>0){
             const Sample& prev=samples[0];
+            lastRead=time;
+            // Same game frame read again: fitting it would alias the motion
+            // into zero steps followed by whole-frame jumps (false snaps and
+            // a noisy velocity in fast vehicles). Only a frame held longer
+            // than the game's own frame cadence is evidence of a still camera.
+            const bool repeat=c.location.x==latestRaw.location.x&&c.location.y==latestRaw.location.y&&c.location.z==latestRaw.location.z
+                &&c.rotation.x==latestRaw.rotation.x&&c.rotation.y==latestRaw.rotation.y&&c.rotation.z==latestRaw.rotation.z;
+            if(repeat&&time-prev.since<StillAfter())return;
+            // Learn the game's frame interval from gaps between new frames.
+            const double gap=time-prev.since;
+            if(!repeat&&gap<=StillAfter())framePeriod=std::clamp(framePeriod*.8+gap*.2,.004,.05);
             // A move faster than MaxSpeed between consecutive samples (seat
             // change, camera-mode switch) is a snap, not motion: reset rather
-            // than fit it. Time steps are >= 1 ms (checked above).
+            // than fit it. Speed is measured from when the previous position
+            // was first seen, so a held frame re-added as "still" cannot make
+            // the next real frame look instantaneous.
             const double moved=(c.location-prev.camera.location).Length();
-            bool jump=moved>JumpDistance||moved/(time-prev.time)>MaxSpeed
+            bool jump=moved>JumpDistance||moved/std::max(time-prev.since,.001)>MaxSpeed
                 ||std::abs(std::remainder(c.rotation.x-prev.raw.x,360.))>JumpAngle
                 ||std::abs(std::remainder(c.rotation.y-prev.raw.y,360.))>JumpAngle
                 ||std::abs(std::remainder(c.rotation.z-prev.raw.z,360.))>JumpAngle;
             if(jump){Reset();++resets;}
         }
-        Sample s;s.time=time;s.camera=c;s.raw=c.rotation;
+        const bool held=count>0&&c.location.x==latestRaw.location.x&&c.location.y==latestRaw.location.y&&c.location.z==latestRaw.location.z;
+        Sample s;s.time=time;s.since=held?samples[0].since:time;s.camera=c;s.raw=c.rotation;
         if(count>0){
             const Vector& prev=samples[0].camera.rotation;
             s.camera.rotation={prev.x+std::remainder(c.rotation.x-prev.x,360.),
@@ -83,11 +97,15 @@ public:
         samples[0]=s;
         count=std::min<size_t>(count+1,samples.size());
         latestRaw=c;
+        lastRead=time;
     }
 
     Camera Predict(double target) const {
         if(count==0)return Camera{};
         if(count<2)return latestRaw;
+        // The game has shown the same frame for longer than its own frame
+        // cadence: the camera is still, so there is nothing to extrapolate.
+        if(lastRead-samples[0].since>=StillAfter())return latestRaw;
         std::array<TimedPosition,4> location,rotation;
         for(size_t i=0;i<count;++i){
             location[i]={samples[i].time,samples[i].camera.location};
@@ -111,12 +129,16 @@ public:
     }
 
     void Reset(){count=0;latestRaw=Camera{};}
+    // Twice the learned game frame interval, bounded to 8..80 ms.
+    double StillAfter() const {return std::clamp(framePeriod*2.,.008,.080);}
 
 private:
-    struct Sample { double time{}; Camera camera; Vector raw; };
+    struct Sample { double time{}; double since{}; Camera camera; Vector raw; };
     std::array<Sample,4> samples{};
     size_t count{};
     Camera latestRaw{};
+    double lastRead{};          // time of the newest read, repeats included
+    double framePeriod=1/60.;   // learned game frame interval
 };
 
 }
