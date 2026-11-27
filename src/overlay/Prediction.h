@@ -106,6 +106,63 @@ private:
     double last_{},period_{};
 };
 
+// Auto capture rate: how many game frames apart captures go, chosen from what
+// captures actually cost. Every game frame when a capture plus its required
+// rest fits in one frame with margin, else every second (third...) frame, kept
+// steady: an irregular mix of one- and two-frame gaps (100 Hz on a full server,
+// live 2026-11-26: 27-32% of captures straddled a frame change and the camera
+// reads were crowded out) shows as jitter. Faster only after 2 s of clear
+// slack; slower at once, and for 10 s when too many captures straddle frames.
+class CaptureRhythm {
+public:
+    static constexpr std::size_t Window=32;
+    static constexpr int MaxFrames=6;
+    static constexpr double Margin=.0017;   // frame-start margin plus safety, s
+    // One capture: 'busy' seconds from its start until the next may begin
+    // (capture including device waits, plus the required rest); 'spanned'
+    // when it straddled a game frame change.
+    void Add(double busy,bool spanned){
+        busy_[next_]=busy;spanned_[next_]=spanned;next_=(next_+1)%Window;count_=std::min(count_+1,Window);
+    }
+    // Game frames per capture for frames of 'period' s, never faster than maxHz.
+    int Update(double now,double period,double maxHz){
+        if(!(period>.002)||count_<8)return frames_;
+        const int least=std::clamp(int(std::ceil(1./std::max(maxHz,1.)/period-1e-6)),1,MaxFrames);
+        std::array<double,Window> b{};std::copy_n(busy_.begin(),count_,b.begin());
+        const std::size_t k=std::min(count_-1,std::size_t(std::ceil(.9*double(count_-1))));
+        std::nth_element(b.begin(),b.begin()+k,b.begin()+count_);
+        const double p90=b[k];
+        auto fits=[&](int n,double slack){return p90+Margin<=n*period*slack;};
+        int need=least;while(need<MaxFrames&&!fits(need,1.))++need;
+        int straddled=0;for(std::size_t i=0;i<count_;++i)straddled+=spanned_[i]?1:0;
+        if(count_==Window&&straddled>int(Window*.15)&&frames_<MaxFrames){
+            need=std::max(need,frames_+1);holdUntil_=now+10.;
+            spanned_.fill(false); // judge the new rhythm on its own captures
+        }
+        if(need>frames_){frames_=need;lowSince_=-1;}
+        else if(need<frames_&&now>=holdUntil_&&frames_-1>=least&&fits(frames_-1,.8)){
+            if(lowSince_<0)lowSince_=now;
+            else if(now-lowSince_>=2.){--frames_;lowSince_=-1;}
+        } else lowSince_=-1;
+        return frames_;
+    }
+    int Frames() const {return frames_;}
+    // Start of the next capture: 'frames' frames after the frame the last one
+    // started in, plus margin; if that leaves too little rest (before
+    // 'earliest'), the first frame start after 'earliest' instead.
+    static double NextStart(double captureStart,double earliest,double frameStart,double period,int frames,double margin){
+        if(!(period>.002)||!(frameStart>0))return earliest;
+        const double own=frameStart+std::floor((captureStart-frameStart)/period+1e-9)*period;
+        const double target=own+frames*period+margin;
+        if(target>=earliest-1e-9)return target;
+        return frameStart+std::ceil((earliest-margin-frameStart)/period-1e-9)*period+margin;
+    }
+private:
+    std::array<double,Window> busy_{};std::array<bool,Window> spanned_{};
+    std::size_t next_{},count_{};
+    int frames_=1;double holdUntil_=0,lowSince_=-1;
+};
+
 // The start of the game frame in effect at time t, on a grid of frames of
 // 'period' through 'frameStart'. The game image steps once per frame, so the
 // overlay predicts for that frame's start rather than a continuous t (gliding

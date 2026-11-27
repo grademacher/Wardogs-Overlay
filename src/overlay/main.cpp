@@ -45,6 +45,7 @@ struct Settings {
     int squadX=0,squadY=30;
     int range=1000,indicatorRange=300,mapRange=1000,snaplineFreeZone=200;
     int motionHz=60;
+    bool motionAuto=true; // capture every game frame when it fits (else every 2nd, 3rd...); motionHz is then the cap
     int latencyMs=0; // <0 replays between captures; >=0 predicts camera and players this far ahead
     int espToggleKey=0x75; // VK_F6; polled on the TARGET PC via the win32kbase key-state array
     std::array<ImVec4,ColorCount> colors{{
@@ -108,7 +109,7 @@ static void SettingsFile(bool save) {
         value=std::clamp(value,lo,hi);
         if(save)WritePrivateProfileStringW(L"ESP",key,std::to_wstring(value).c_str(),configPath.c_str());
     };
-    number(L"MapRange",settings.mapRange,1,1000);number(L"PlayerRange",settings.range,1,1000);number(L"IndicatorRange",settings.indicatorRange,50,1000);number(L"SnaplineFreeZone",settings.snaplineFreeZone,0,1000);number(L"MotionHz",settings.motionHz,10,120);
+    number(L"MapRange",settings.mapRange,1,1000);number(L"PlayerRange",settings.range,1,1000);number(L"IndicatorRange",settings.indicatorRange,50,1000);number(L"SnaplineFreeZone",settings.snaplineFreeZone,0,1000);number(L"MotionHz",settings.motionHz,10,120);boolean(L"MotionAuto",settings.motionAuto);
     number(L"RadarRange",settings.radarRange,10,1000);number(L"RadarSize",settings.radarSize,160,400);number(L"RadarBlipBorder",settings.radarBlipBorder,0,6);
     number(L"RadarX",settings.radarX,0,100);number(L"RadarY",settings.radarY,0,100);
     number(L"SquadPanelX",settings.squadX,0,100);number(L"SquadPanelY",settings.squadY,0,100);
@@ -275,12 +276,12 @@ static void Worker() {
             Dma::MotionMemory memory;
             Wardogs::MotionReader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},[&](const auto& r){memory.Prefetch(r);},[&]{return memory.sampledAt;});
             Wardogs::StepStats steps,pelvisSteps(Wardogs::StepStats::Source::Pelvis);Wardogs::DesyncStats desync; // live-test diagnostics: how other players' root and mesh positions advance
-            Wardogs::Prediction::GameClock gameClock;Wardogs::Prediction::FramePacer pacer;double lastPushed=0;int duplicateFrames=0,cleanCaptures=0,spannedCaptures=0,unclockedCaptures=0;
+            Wardogs::Prediction::GameClock gameClock;Wardogs::Prediction::FramePacer pacer;Wardogs::Prediction::CaptureRhythm rhythm;double lastPushed=0;int duplicateFrames=0,cleanCaptures=0,spannedCaptures=0,unclockedCaptures=0;
             std::vector<float> readTimeErrors; // diagnostics: old read-time stamp minus game-frame time, ms
             Wardogs::VisualMotion motion;double last=Seconds(),lastReport=0,lastProcessCheck=last,lastRescan=0,lastGoodRead=last,lastStallReport=0,lastTlbRefresh=last;
             int processMisses=0;std::string motionStatus;double readHzEma=0,cycleMsEma=0,workMsEma=0;
             while(running){
-                auto start=Clock::now();auto opts=GetSettings();std::shared_ptr<const Wardogs::Frame> seed;double age{},cost{};
+                auto start=Clock::now();const double startSeconds=Seconds();auto opts=GetSettings();std::shared_ptr<const Wardogs::Frame> seed;double age{},cost{};
                 // Successful world/controller reads already validate the process.
                 // Expensive process refresh is a recovery check, never periodic work on healthy motion.
                 if(Seconds()-lastGoodRead>=2&&Seconds()-lastProcessCheck>=5){
@@ -370,8 +371,9 @@ static void Worker() {
                 // Publish one immutable snapshot; the render loop copies only the pointer.
                 {std::lock_guard lock(stateMutex);history=std::make_shared<const Wardogs::VisualMotion>(motion);readHz=float(readHzEma);}
                 if(report){
-                    Log("Reader: %.1f Hz | fresh players %zu | discovery %.0f ms | scatter batches %d / descriptors %d / bytes %zu / misses %d | cycle %.0f ms / work %.0f ms | pose cap hits %d | poses built %d of %d wanted, lost to bone-array moves %d",
-                        readHzEma,count,cost,memory.batches,memory.descriptors,memory.bytes,memory.failures,cycleMsEma,workMsEma,reader.poseBudgetHits,reader.posesBuilt,reader.posesWanted,reader.poseHeaderMoves);
+                    Log("Reader: %.1f Hz | fresh players %zu | discovery %.0f ms | scatter batches %d / descriptors %d / bytes %zu / misses %d | cycle %.0f ms / work %.0f ms | pose cap hits %d | poses built %d of %d wanted, lost to bone-array moves %d | %s",
+                        readHzEma,count,cost,memory.batches,memory.descriptors,memory.bytes,memory.failures,cycleMsEma,workMsEma,reader.poseBudgetHits,reader.posesBuilt,reader.posesWanted,reader.poseHeaderMoves,
+                        (opts.motionAuto&&pacer.Ready()?"matched to game: every "+std::to_string(rhythm.Frames())+" frame(s), ~"+std::to_string(int(std::lround(1./(rhythm.Frames()*pacer.Period()))))+" Hz":std::string("fixed rate ")+std::to_string(opts.motionHz)+" Hz").c_str());
                     reader.poseBudgetHits=reader.posesBuilt=reader.posesWanted=reader.poseHeaderMoves=0;
                     if(const auto line=steps.Report();!line.empty())Log("Player steps (root): %s",line.c_str());
                     if(const auto line=pelvisSteps.Report();!line.empty())Log("Player steps (pelvis): %s",line.c_str());
@@ -430,7 +432,14 @@ static void Worker() {
                 // scatter finishes inside that frame (unaligned, half of all
                 // captures spanned a frame change and were left out on a full
                 // server). Only ever waits later, by at most about a frame.
-                if(pacer.Ready()){
+                if(opts.motionAuto&&pacer.Ready()&&fresh){
+                    // Auto: a steady whole number of game frames per capture.
+                    rhythm.Add((elapsed+cooldown)/1000.,spanned);
+                    const int frames=rhythm.Update(now,pacer.Period(),std::clamp(opts.motionHz,10,120));
+                    const double nowSeconds=Seconds();
+                    const double next=Wardogs::Prediction::CaptureRhythm::NextStart(startSeconds,nowSeconds+cooldown/1000.,pacer.LastStart(),pacer.Period(),frames,FrameStartMargin);
+                    deadline=Clock::now()+std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(std::max(0.,next-nowSeconds)));
+                } else if(pacer.Ready()){
                     const double earliest=Seconds()+std::chrono::duration<double>(idle).count();
                     const double aligned=pacer.NextStart(earliest,FrameStartMargin);
                     if(aligned>earliest&&aligned-earliest<1.5*pacer.Period())
@@ -1275,8 +1284,10 @@ static bool Menu(const std::string& message,float hz){
     changed|=ImGui::Checkbox("Distance",&edit.distance);ImGui::SameLine(215);changed|=ImGui::Checkbox("Team check",&edit.team);
     changed|=ImGui::Checkbox("Player names",&edit.names);
     changed|=ImGui::Checkbox("Compact labels (faster)",&edit.compactLabels);
-    changed|=ImGui::SliderInt("Motion update rate",&edit.motionHz,10,120,"%d Hz",ImGuiSliderFlags_AlwaysClamp);
-    if(ImGui::IsItemHovered())ImGui::SetTooltip("Player position read rate. Higher = smoother motion, more DMA load. Default 60.");
+    changed|=ImGui::Checkbox("Match game frame rate",&edit.motionAuto);
+    if(ImGui::IsItemHovered())ImGui::SetTooltip("Reads players on a steady rhythm of game frames: every frame when a read fits, otherwise every second (third...) frame, picked from measured read times. The rate below becomes the upper limit.");
+    changed|=ImGui::SliderInt(edit.motionAuto?"Max motion update rate":"Motion update rate",&edit.motionHz,10,120,"%d Hz",ImGuiSliderFlags_AlwaysClamp);
+    if(ImGui::IsItemHovered())ImGui::SetTooltip(edit.motionAuto?"Upper limit for the matched rate. 120 lets it read every game frame up to 120 FPS.":"Player position read rate. Higher = smoother motion, more DMA load. Default 60.");
     changed|=ImGui::SliderInt("Latency compensation",&edit.latencyMs,-40,80,"%d ms",ImGuiSliderFlags_AlwaysClamp);
     if(ImGui::IsItemHovered())ImGui::SetTooltip("Draws players and camera this far ahead to match the fused game picture. Each frame is matched to the game frame on screen at that time; below 0 looks back (up to 50 ms). Tune while flicking the camera.");
     changed|=ImGui::Checkbox("Current weapon",&edit.weapon);
