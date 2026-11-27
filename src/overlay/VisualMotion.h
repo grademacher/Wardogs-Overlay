@@ -169,9 +169,14 @@ class VisualMotion {
             // helicopter). Fresh updates lie on the point's real path; stale
             // ones lie on the same path one frame (3-25 ms) behind. So the
             // speed is the one that puts every update on one of two parallel
-            // lines, the front line holding at least two updates (a fitted line
-            // through all of them is tilted by the stale ones). If some speed
-            // puts every update on one line, nothing is stale.
+            // lines (a fitted line through all of them is tilted by the stale
+            // ones). If some speed puts every update on one line, nothing is
+            // stale. The line holding more updates is the real path: a
+            // minority behind it is stale, a minority AHEAD of it ran a frame
+            // early (live 2026-11-26: a pilot riding a network-smoothed
+            // helicopter was a frame ahead on ~1% of captures, never behind; a
+            // lone ahead update was never filtered and two outvoted four good
+            // ones). A tie goes to the front line (alternate-frame staleness).
             std::array<Prediction::TimedPosition,HistoryUpdates> kept=rel;std::size_t n=count;
             if(count>=3&&!Stepped()){
                 const Vector travel=Prediction::Detail::Slope({fit.data(),count});
@@ -180,7 +185,7 @@ class VisualMotion {
                     const Vector forward=travel*(1./speed);
                     constexpr double OnLine=2.,Behind=5.,MinLag=.003,MaxLag=.025;
                     std::array<double,HistoryUpdates> s{};for(std::size_t i=0;i<count;++i)s[i]=fit[i].position.Dot(forward);
-                    bool oneLine=false;int bestFresh=0;std::array<bool,HistoryUpdates> fresh{};
+                    bool oneLine=false;int bestFresh=0;std::array<bool,HistoryUpdates> fresh{}; // fresh: on the real path
                     for(std::size_t i=0;i<count&&!oneLine;++i)for(std::size_t j=i+1;j<count&&!oneLine;++j){
                         const double dt=fit[j].time-fit[i].time;if(std::abs(dt)<1e-6)continue;
                         const double rate=(s[j]-s[i])/dt;if(rate<=0)continue;
@@ -193,10 +198,14 @@ class VisualMotion {
                             else {lowTop=std::max(lowTop,c[q]);lowBottom=std::min(lowBottom,c[q]);}
                         }
                         if(up==int(count)){oneLine=true;break;}
-                        if(up<2||!on[i]||!on[j])continue;
                         const double gap=top-lowTop,lag=gap/rate;
                         if(lowTop-lowBottom>OnLine||gap<Behind||lag<MinLag||lag>MaxLag)continue;
-                        if(up>bestFresh){bestFresh=up;fresh=on;}
+                        const int low=int(count)-up;
+                        const bool frontReal=up>=low;
+                        const int real=frontReal?up:low;
+                        // The pair setting this speed must lie on the real path.
+                        if(real<2||on[i]!=frontReal||on[j]!=frontReal)continue;
+                        if(real>bestFresh){bestFresh=real;for(std::size_t q=0;q<count;++q)fresh[q]=on[q]==frontReal;}
                     }
                     if(!oneLine&&bestFresh>=2){
                         std::size_t m=0;for(std::size_t q=0;q<count;++q)if(fresh[q])kept[m++]=rel[q];

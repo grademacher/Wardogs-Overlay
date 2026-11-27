@@ -462,6 +462,34 @@ inline void PredictIntoChecks() {
         Check(worst<1.,"our character a frame ahead moved the passenger off its seat");
         Check(skipped>0,"inconsistent captures were not counted");
     }
+    {   // a pilot whose position runs a frame AHEAD on some captures (live
+        // 2026-11-26: 28 of 2,562 captures, all 56-113 cm ahead along the
+        // flight path, never behind, isolated but several per second). A lone
+        // ahead update is not a line, and two in the window used to outvote
+        // four good ones as "the front line"; either must not move the pilot.
+        VisualMotion m;std::mt19937 random(64);double worst=0;const double speed=7500.;
+        m.SetFrameGrid(t0,.01);
+        const Vector eye{0,0,170},seat{54,-17,-65};
+        bool previousAhead=false;
+        for(int i=0;i<=120;++i){
+            const double t=t0+i*step;
+            Frame f=MovingFrame(t,true);
+            const Vector camera{speed*t,0,0};
+            f.camera.location=camera;f.local.position=camera-eye;
+            // isolated, as live (30+ ms apart): one or two in a 6-update window
+            const bool ahead=i>=8&&!previousAhead&&random()%100<8;previousAhead=ahead;
+            auto& p=f.players[0];p.position=camera+seat+(ahead?Vector{speed*.01,0,0}:Vector{});
+            for(size_t b=0;b<22;++b)p.bones[b]=p.position+BoneOffset(b);
+            m.Push(std::move(f),t);
+            if(i<12)continue;
+            for(double hold:{.012,.03}){
+                const double target=t+hold;const Vector drawn{speed*target,0,0};
+                Frame out;m.PredictInto(out,t+.002,target,&drawn);
+                worst=std::max(worst,(out.players[0].bones[5]-out.camera.location-(seat+BoneOffset(5))).Length());
+            }
+        }
+        Check(worst<5.,"a pilot running a frame ahead on some captures was drawn off its seat");
+    }
     {   // a seated passenger whose skeleton lags a frame on some captures and
         // whose pose goes unread for up to 60 ms at a time (live 2026-11-26: a
         // seat-mate drawn drifting 6.6 cm per frame toward the camera, a
