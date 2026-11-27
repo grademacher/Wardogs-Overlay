@@ -139,7 +139,7 @@ inline Frame WithoutBones(Frame frame){
 struct MotionRig {
     Memory memory;Frame seed;MotionReader reader;
     MotionRig(int count,std::uint64_t base):seed(MotionScene(memory,count,base)),
-        reader(base,[this](auto a,auto p,auto n){return memory.Read(a,p,n);},[this](const auto& ranges){memory.batches.push_back(ranges);}){memory.strict=true;}
+        reader(base,[this](auto a,auto p,auto n){return memory.Read(a,p,n);},[this](const auto& ranges){memory.batches.push_back(ranges);}){memory.strict=true;reader.radarOnlyTiering=false;}
     Frame Capture(const Frame& input,const DrawPolicy& policy){
         memory.batches.clear();auto frame=reader.Capture(input,policy);
         Check(memory.batches.size()==1,"scatter phase count: capture must issue exactly one prefetch batch");
@@ -174,7 +174,7 @@ inline void SinglePhaseChecks(){
     for(int count:{1,12,50}){
         Memory original,optimized;const Frame seed=MotionScene(original,count,base);optimized.data=original.data;optimized.strict=true;
         BaselineMotionReader old(base,[&](auto a,auto p,auto n){return original.Read(a,p,n);},[&](const auto& ranges){original.batches.push_back(ranges);});
-        MotionReader current(base,[&](auto a,auto p,auto n){return optimized.Read(a,p,n);},[&](const auto& ranges){optimized.batches.push_back(ranges);},[&]{return optimized.sampledAt;});
+        MotionReader current(base,[&](auto a,auto p,auto n){return optimized.Read(a,p,n);},[&](const auto& ranges){optimized.batches.push_back(ranges);},[&]{return optimized.sampledAt;});current.radarOnlyTiering=false;
         bool cold=true;
         for(int i=0;i<72;++i){
             auto input=seed;
@@ -209,7 +209,7 @@ inline void SinglePhaseChecks(){
     {
         Memory original,optimized;const Frame seed=MotionScene(original,50,base);optimized.data=original.data;optimized.strict=true;
         BaselineMotionReader old(base,[&](auto a,auto p,auto n){return original.Read(a,p,n);},[&](const auto& ranges){original.batches.push_back(ranges);});
-        MotionReader current(base,[&](auto a,auto p,auto n){return optimized.Read(a,p,n);},[&](const auto& ranges){optimized.batches.push_back(ranges);});
+        MotionReader current(base,[&](auto a,auto p,auto n){return optimized.Read(a,p,n);},[&](const auto& ranges){optimized.batches.push_back(ranges);});current.radarOnlyTiering=false;
         bool cold=true;std::size_t previous=0;
         for(int i=0;i<180;++i){
             auto input=seed;input.players.resize(i%3==0?1:(i%3==1?12:50));
@@ -361,6 +361,28 @@ inline void SinglePhaseChecks(){
         const auto next=rig.Capture(rig.seed,policy);
         for(std::size_t i=0;i<many;++i)Check(capped.players[i].hasBones||next.players[i].hasBones,"pose rotation must serve players dropped by the byte cap");
     }
+    // Radar-only tiering: players nothing draws in detail are read on every
+    // 3rd capture, staggered; skipped ones are unread (kept), not removed, and
+    // none of their fields are queued. Never-seen players and drawn players
+    // are read every capture.
+    {
+        MotionRig rig(12,base);rig.reader.radarOnlyTiering=true;
+        DrawPolicy radarOnly=CompatibilityPolicy(false);radarOnly.healthBars=false;
+        const auto first=rig.Capture(rig.seed,radarOnly);
+        Check(first.valid&&first.players.size()==12&&first.unreadPlayers.empty(),"never-seen radar-only players must all be read on their first capture");
+        std::map<std::uint64_t,int> reads;
+        for(int c=0;c<6;++c){
+            const auto f=rig.Capture(rig.seed,radarOnly);
+            Check(f.valid&&f.players.size()+f.unreadPlayers.size()==12,"a skipped radar-only player must be listed as unread, not removed");
+            Check(!f.players.empty()&&!f.unreadPlayers.empty(),"radar-only reads must be staggered across captures");
+            for(const auto& p:f.players)++reads[p.pawn];
+            for(const auto& p:f.unreadPlayers)Check(!rig.Queued(p.pawn+Offsets::UObjectClass)&&!rig.Queued(p.motion->root+(p.motion->rootTransform>=0?p.motion->rootTransform:Offsets::SceneRelativeLocation)),"a skipped radar-only player was still read");
+        }
+        for(const auto& p:rig.seed.players)Check(reads[p.pawn]==2,"each radar-only player must be read on every 3rd capture");
+        Check(rig.reader.radarOnlyRead>0&&rig.reader.radarOnlySkipped>0,"radar-only counters not kept");
+        const auto drawn=CompatibilityPolicy(true);
+        for(int c=0;c<3;++c){const auto f=rig.Capture(rig.seed,drawn);Check(f.valid&&f.players.size()==12&&f.unreadPlayers.empty(),"drawn players must be read every capture");}
+    }
     std::cout<<"PASS: single-scatter captures ("<<compared<<" match baseline incl. partial failures, disabled bones and world resets; "<<rosterCompared
         <<" exact + rest bone-less across roster changes; no read outside the batch; header, identity, mesh and bone-map changes revalidate the pose cache; eligibility follows fresh position and life)\n";
 }
@@ -433,7 +455,7 @@ inline void PolicyChecks(){
     for(auto offset:{Offsets::ControllerPawnCurrent,Offsets::ControllerPawn,Offsets::ControllerPawnAlt})memory.Put(seed.controller+offset,seed.local.pawn);
     std::array<std::uint8_t,0x60> camera{};float fov=90;
     std::memcpy(camera.data()+0x40,&fov,sizeof(fov));memory.Put(seed.cameraManager+seed.cameraOffset,camera);
-    MotionReader reader(base,[&](auto a,auto p,auto n){return memory.Read(a,p,n);},[&](const auto& ranges){memory.batches.push_back(ranges);});
+    MotionReader reader(base,[&](auto a,auto p,auto n){return memory.Read(a,p,n);},[&](const auto& ranges){memory.batches.push_back(ranges);});reader.radarOnlyTiering=false;
     reader.Capture(seed,all); // the first capture only warms the pose cache
     const auto result=reader.Capture(seed,all);
     Check(result.valid&&result.players.size()==20,"policy capture failed");

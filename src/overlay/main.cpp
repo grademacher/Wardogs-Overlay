@@ -370,9 +370,9 @@ static void Worker() {
                 // Publish one immutable snapshot; the render loop copies only the pointer.
                 {std::lock_guard lock(stateMutex);history=std::make_shared<const Wardogs::VisualMotion>(motion);readHz=float(readHzEma);}
                 if(report){
-                    Log("Reader: %.1f Hz | fresh players %zu | discovery %.0f ms | scatter batches %d / descriptors %d / bytes %zu / misses %d | cycle %.0f ms / work %.0f ms | pose cap hits %d | poses built %d of %d wanted, lost to bone-array moves %d",
-                        readHzEma,count,cost,memory.batches,memory.descriptors,memory.bytes,memory.failures,cycleMsEma,workMsEma,reader.poseBudgetHits,reader.posesBuilt,reader.posesWanted,reader.poseHeaderMoves);
-                    reader.poseBudgetHits=reader.posesBuilt=reader.posesWanted=reader.poseHeaderMoves=0;
+                    Log("Reader: %.1f Hz | fresh players %zu | discovery %.0f ms | scatter batches %d / descriptors %d / bytes %zu / misses %d | cycle %.0f ms / work %.0f ms | pose cap hits %d | poses built %d of %d wanted, lost to bone-array moves %d | radar-only player reads %d, skipped %d",
+                        readHzEma,count,cost,memory.batches,memory.descriptors,memory.bytes,memory.failures,cycleMsEma,workMsEma,reader.poseBudgetHits,reader.posesBuilt,reader.posesWanted,reader.poseHeaderMoves,reader.radarOnlyRead,reader.radarOnlySkipped);
+                    reader.poseBudgetHits=reader.posesBuilt=reader.posesWanted=reader.poseHeaderMoves=reader.radarOnlyRead=reader.radarOnlySkipped=0;
                     if(const auto line=steps.Report();!line.empty())Log("Player steps (root): %s",line.c_str());
                     if(const auto line=pelvisSteps.Report();!line.empty())Log("Player steps (pelvis): %s",line.c_str());
                     if(const auto line=desync.Report();!line.empty())Log("Root/pose updates: %s",line.c_str());
@@ -1563,6 +1563,7 @@ int main(int argc,char** argv){
     Log("Overlay running. Use borderless/windowed mode on the display containing this overlay.");
     double dirtyAt{},testStart=Seconds();int frames=0;bool captureOk=true;int backgroundMode=-1;
     Wardogs::Frame frame; // reused across rendered frames so SampleInto/PredictInto retain vector capacity
+    Wardogs::Frame rawRadar; // reused: raw radar frame with unread players restored
     FrameProfiler profiler;MotionView motionView;FreshnessTelemetry freshness;PredictionTrace predictionTrace;
     while(running){
         auto start=Clock::now();
@@ -1640,7 +1641,10 @@ int main(int argc,char** argv){
         auto stageStart=Clock::now();
         Draw(frame,renderSettings,io.DisplaySize.x,io.DisplaySize.y);
         profiler.Add(FrameProfiler::DrawStage,stageStart);
-        const auto* radarFrame=(test||renderSettings.radarSmoothing)?&frame:snapshots->Latest(renderNow);
+        // Raw radar: the newest capture plus radar-only players between their
+        // every-3rd-capture reads (they would blink otherwise).
+        const Wardogs::Frame* radarFrame=&frame;
+        if(!test&&!renderSettings.radarSmoothing)radarFrame=snapshots->LatestInto(rawRadar,renderNow)?&rawRadar:nullptr;
         stageStart=Clock::now();
         DrawRadar(radarFrame,renderSettings,io.DisplaySize.x,io.DisplaySize.y);
         DrawSquadPanel(radarFrame,renderSettings,io.DisplaySize.x,io.DisplaySize.y);

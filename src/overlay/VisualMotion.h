@@ -313,6 +313,17 @@ public:
         if(age<0||age>AdaptiveExpiry())return nullptr;
         return &samples_.back()->frame;
     }
+    // The newest frame for the raw (unsmoothed) radar, with players listed as
+    // unread restored from their last reading: radar-only players are read on
+    // every 3rd capture only (MotionReader), and must not blink in between.
+    // False when there is no live history. 'out' keeps its capacity.
+    bool LatestInto(Frame& out,double now) const {
+        const auto* latest=Latest(now);
+        if(!latest)return false;
+        out=*latest;
+        RepairUnread(out,*samples_.back(),now,AdaptiveExpiry());
+        return true;
+    }
     double Delay(double minimum,bool adaptive) const {
         minimum=std::clamp(minimum,0.0,.06);
         return adaptive?std::max(minimum,std::min(.45,Interval()*1.15+.002)):minimum;

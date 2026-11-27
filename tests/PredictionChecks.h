@@ -806,6 +806,23 @@ inline void PredictIntoChecks() {
         Check(out.valid&&out.players.size()==1&&Close(out.players[0].position.x,2000.*(last+.030),1e-6),"early stop: position inexact");
         Check(stats.walked>0&&stats.walked<=2*20,"early stop: unposed walk visited the whole history");
     }
+    {   // raw radar (smoothing off): a radar-only player read on every 3rd
+        // capture and unread in between must stay on the radar at its last
+        // reading, not blink.
+        VisualMotion m;Frame out;int shown=0,frames=0;
+        for(int i=0;i<12;++i){
+            const double t=50.+i*.02;
+            Frame f=MovingFrame(t,false);
+            Player far=MovingPlayer(t,false);far.pawn=777;far.state=7770;far.mesh=77700;far.position={30000,0,0};
+            if(i%3==0)f.players.push_back(far);else f.unreadPlayers.push_back(far);
+            m.Push(std::move(f),t);
+            if(i<3)continue;
+            ++frames;
+            if(m.LatestInto(out,t+.001)&&std::any_of(out.players.begin(),out.players.end(),[](const Player& p){return p.pawn==777;}))++shown;
+        }
+        Check(shown==frames,"a radar-only player between its reads blinked off the raw radar");
+        Check(!m.LatestInto(out,60.),"an expired history must give no raw radar frame");
+    }
     std::cout<<"PASS: PredictInto constant velocity, rigid stale pose, teleport/snap/identity/life/source/removal boundaries, pose window, early walk stop, bone backfill, span cap, unread repair, expiry, non-finite times\n";
 }
 

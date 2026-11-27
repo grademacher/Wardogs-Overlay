@@ -29,6 +29,7 @@ class MotionReader {
     struct PoseCache { std::uint64_t mesh{}; Array array{}; std::vector<int> indices; int poseOffset=-1; };
     std::unordered_map<std::uint64_t,PoseCache> poseCache_;
     std::vector<int> indexScratch_;
+    std::uint64_t captureIndex_{};
     // This reader's own last fresh observation per pawn (and of the local
     // player). Pose/health eligibility is queued on it, because the discovery
     // seed can be 10-25 s old; the seed is the fallback for unseen pawns.
@@ -37,7 +38,7 @@ class MotionReader {
     Vector lastLocal_{};bool hasLastLocal_{};
     // Per frame.players entry: what this capture queued. Kept aligned with
     // frame.players through every removal.
-    struct Plan {bool health{},pose{},cached{};};
+    struct Plan {bool health{},pose{},cached{},skip{};}; // skip: radar-only, not read this capture
     std::vector<Plan> plans_;
     // Owned by this reader's worker, never published in a Frame. Keep capacity
     // across captures.
@@ -137,6 +138,16 @@ public:
     // poses built, and wanted poses lost because the bone array's header moved
     // (the player stays unposed for that capture while the new header is cached).
     int posesWanted{},posesBuilt{},poseHeaderMoves{};
+    // Players nothing draws in detail (no pose, no health: outside ESP range,
+    // team-checked friendlies) only feed the radar, which smooths between
+    // readings; they are read on every RadarOnlyEvery-th capture, staggered
+    // per player. Their 7 descriptors each were most of a full-server read
+    // (live 2026-11-26: ~60-70 radar-only of ~85 players, 5-8 ms reads).
+    // A skipped player is listed as unread, so prediction and the radar keep
+    // its last reading. Counters for the Reader log (reset by the caller).
+    static constexpr std::uint64_t RadarOnlyEvery=3;
+    bool radarOnlyTiering=true; // off only for parity tests against the baseline reader
+    int radarOnlyRead{},radarOnlySkipped{};
     MotionReader(std::uint64_t base,Reader::ReadFn read,Reader::PrefetchFn prefetch,std::function<double()> sampledAt={}):read_(std::move(read)),prefetch_(std::move(prefetch)),sampledAt_(std::move(sampledAt)),base_(base){}
     Frame Capture(const Frame& seed,const DrawPolicy& policy) {
         if(!seed.valid||!seed.local.motion||!Pointer(seed.controller)||!Pointer(seed.cameraManager)||seed.cameraOffset<0) return {};
@@ -147,6 +158,7 @@ public:
         std::erase_if(poseMarks_,[&](const auto& pair){return !roster.contains(pair.first);});
         std::erase_if(poseCache_,[&](const auto& pair){return !roster.contains(pair.first);});
         std::erase_if(lastSeen_,[&](const auto& pair){return !roster.contains(pair.first);});
+        ++captureIndex_;
         Frame frame=seed;
         frame.unreadPlayers.clear();frame.identityRejects=frame.lifeRejects=0;frame.captureTime=0;
 
@@ -167,8 +179,6 @@ public:
             auto& p=frame.players[i];
             if(!p.motion)continue;
             const auto& source=*p.motion;
-            IdentityRanges(ranges,p);
-            PositionRange(ranges,source);
             bool wantHealth{},wantPose{};
             {
                 const Seen original{p.position,p.dead,p.downed};
@@ -176,6 +186,12 @@ public:
                 wantHealth=WantsHealth(frame,p,policy);wantPose=WantsPose(frame,p,policy);
                 const Vector judged=p.position;
                 p.position=original.position;p.dead=original.dead;p.downed=original.downed;
+                if(radarOnlyTiering&&!wantHealth&&!wantPose&&lastSeen_.contains(p.pawn)){
+                    if((captureIndex_+(p.pawn>>4))%RadarOnlyEvery!=0){plans_[i].skip=true;++radarOnlySkipped;continue;}
+                    ++radarOnlyRead;
+                }
+                IdentityRanges(ranges,p);
+                PositionRange(ranges,source);
                 if(wantPose&&source.poseOffset>=0&&source.componentTransform>=0) {
                     const auto cache=poseCache_.find(p.pawn);
                     bool cached=cache!=poseCache_.end()&&cache->second.mesh==p.mesh&&cache->second.poseOffset==source.poseOffset;
@@ -261,6 +277,8 @@ public:
         if(!currentPawn)return failed("Local pawn unavailable");
         const auto localIdentity=Identity(seed.local,false);
         if(localIdentity!=IdentityResult::Match)return failed(localIdentity==IdentityResult::Changed?"Local identity changed":"Local identity read failed",localIdentity==IdentityResult::Changed);
+        // Radar-only players not read this capture: unread, not removed.
+        {std::size_t at=0;Remove(frame.players,[&](Player& p){if(!plans_[at++].skip)return false;frame.unreadPlayers.push_back(p);return true;});}
         Remove(frame.players,[&](Player& p){
             const auto identity=Identity(p);
             if(identity!=IdentityResult::Match) {
