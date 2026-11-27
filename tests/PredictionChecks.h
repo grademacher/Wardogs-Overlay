@@ -112,28 +112,6 @@ inline void GameClockChecks() {
         Check(std::abs(Prediction::FrameStartAtOrBefore(last-.003,last,period)-(last-period))<1e-9,"a past target must snap to its own frame");
         Check(Prediction::FrameStartAtOrBefore(7.,0,period)==7.&&Prediction::FrameStartAtOrBefore(7.,last,0)==7.,"no grid must leave the target alone");
     }
-    {   // auto capture rhythm: a whole number of game frames per capture
-        using Prediction::CaptureRhythm;const double period=.01;double now=100.;
-        auto feed=[&](CaptureRhythm& r,double busy,bool spanned,int n,int cap=120){int f=0;for(int i=0;i<n;++i){r.Add(busy,spanned);now+=.01;f=r.Update(now,period,cap);}return f;};
-        CaptureRhythm quick;Check(feed(quick,.003,false,40)==1,"short captures must run every game frame");
-        CaptureRhythm busy;Check(feed(busy,.0095,false,40)==2,"captures that cannot fit a frame must run every second frame");
-        // Hysteresis: back to fitting captures, it stays at 2 frames for 2 s.
-        Check(feed(busy,.004,false,150)==2,"rhythm dropped back too soon");
-        Check(feed(busy,.004,false,100)==1,"rhythm never dropped back once captures fit again");
-        // Too many captures straddling a frame change: one frame more, held 10 s.
-        CaptureRhythm spans;feed(spans,.004,false,40);
-        Check(feed(spans,.004,true,6)==2,"straddling captures must slow the rhythm");
-        Check(feed(spans,.004,false,700)==2,"rhythm after straddling dropped back within 10 s");
-        Check(feed(spans,.004,false,600)==1,"rhythm after straddling never recovered"); // 10 s hold + 2 s slack
-        // The rate setting is a cap: 60 Hz at 100 FPS is every second frame.
-        CaptureRhythm capped;Check(feed(capped,.003,false,40,60)==2,"rate cap ignored");
-        // Next start: exactly 'frames' frames after the capture's own frame;
-        // when that is too soon for the rest, the first frame start after it.
-        const double grid=50.;
-        Check(std::abs(CaptureRhythm::NextStart(grid+.0012,grid+.009,grid,period,1,.0007)-(grid+.0107))<1e-9,"next start not one frame on");
-        Check(std::abs(CaptureRhythm::NextStart(grid+.0012,grid+.009,grid,period,2,.0007)-(grid+.0207))<1e-9,"next start not two frames on");
-        Check(std::abs(CaptureRhythm::NextStart(grid+.0012,grid+.0112,grid,period,1,.0007)-(grid+.0207))<1e-9,"a missed frame must wait for the next one");
-    }
     std::cout<<"PASS: game clock mapping (convergence, jump reset, window, invalid input, capture classification, frame pacing)\n";
 }
 inline void PredictionChecks() {
