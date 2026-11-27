@@ -27,6 +27,10 @@ struct PlayerTrace {
     int rootUpdates{},pelvisUpdates{};
     double rootTime{},pelvisTime{},rootSeen{},pelvisSeen{}; // newest update's first-seen and newest sample times
     Vector rawRoot,rawPelvis,rootVelocity,pelvisVelocity,pelvisSlope,predictedRoot,predictedPelvis;
+    // Which captures the drawn skeleton came from (0 = none) and the life state
+    // drawn: a downed player drawn standing (live 2026-11-26) shows as a pose
+    // time from before it went down, or as a downed flag that flickers.
+    double posedTime{},backfillTime{};bool downed{},dead{};
 };
 class PlaybackClock {
     double target_{},last_{};std::uint64_t world_{},pawn_{};
@@ -586,7 +590,7 @@ public:
             MergedFit root,pelvis;bool pelvisBroken=false;
             // posed: newest posed sample on the walk; backfill: the next older
             // posed sample, which supplies bones the newest pose lacks.
-            const Player* posed=nullptr;const Player* backfill=nullptr;bool boundary=false;
+            const Player* posed=nullptr;const Player* backfill=nullptr;bool boundary=false;double posedAt=0,backfillAt=0;
             for(auto it=samples_.rbegin();it!=samples_.rend();++it) {
                 const Sample& sample=**it;
                 // Stop once both fits are full (or past FitWindow) and the pose
@@ -609,10 +613,10 @@ public:
                     pelvisBroken=!pelvis.Add(sample.time,found->bones[5],found->bones[5]-seenFrom);
                 if(found->hasBones&&poseOpen) {
                     if(!posed) {
-                        posed=found;
+                        posed=found;posedAt=sample.time;
                         // A complete newest pose needs no backfill.
-                        if(std::all_of(posed->boneValid.begin(),posed->boneValid.end(),[](bool b){return b;}))backfill=posed;
-                    } else if(!backfill) backfill=found;
+                        if(std::all_of(posed->boneValid.begin(),posed->boneValid.end(),[](bool b){return b;})){backfill=posed;backfillAt=sample.time;}
+                    } else if(!backfill){backfill=found;backfillAt=sample.time;}
                 }
             }
             if(!root.Finish())boundary=true;
@@ -646,7 +650,7 @@ public:
             player.position=predictedRoot;
             player.hasBones=player.boneValid[0]&&player.boneValid[1]&&player.boneValid[2]&&player.boneValid[5];
             if(trace&&tracePawn&&&player!=&out.local&&player.pawn==tracePawn){
-                auto& t=*trace;t.found=true;t.posed=posed!=nullptr;t.boundary=boundary;t.pelvisBroken=pelvisBroken;t.untrusted=untrusted;
+                auto& t=*trace;t.found=true;t.posed=posed!=nullptr;t.posedTime=posedAt;t.backfillTime=backfillAt;t.downed=player.downed;t.dead=player.dead;t.boundary=boundary;t.pelvisBroken=pelvisBroken;t.untrusted=untrusted;
                 t.anchored=posed&&posed->boneValid[5]&&pelvis.count>=2&&SamePosition(pelvis.fit[0].position,posed->bones[5]);
                 t.rootUpdates=int(root.count);t.pelvisUpdates=int(pelvis.count);
                 t.rootTime=root.fit[0].time;t.rootSeen=root.newestSeen;t.rawRoot=root.fit[0].position;

@@ -854,14 +854,28 @@ struct MotionView {
     // stays posed and in range unless another is under 60% of its distance (the
     // nearest flipped between three helicopter passengers every few frames,
     // live 2026-11-26, so no single player's history could be read).
-    void PickTracePawn(const Wardogs::Frame& frame){
-        std::uint64_t nearest=0;double best=1000.,current=-1;
+    // Before that: the posed player nearest the crosshair (pelvis within 12% of
+    // the screen height of its centre, any distance), so aiming at a
+    // misbehaving skeleton traces it (live 2026-11-26: the players worth tracing
+    // were 60-145 m away). Kept while within twice that radius unless another
+    // is under half its distance from the centre.
+    void PickTracePawn(const Wardogs::Frame& frame,double width,double height){
+        const double radius=.12*height,cx=width/2,cy=height/2;
+        std::uint64_t aimed=0,nearest=0;double aimBest=radius,best=1000.,currentAim=-1,current=-1;
         for(const auto& p:frame.players){
             if(!p.hasBones||!p.boneValid[5])continue;
+            double x{},y{};
+            if(Wardogs::Project(frame.camera,p.bones[5],width,height,x,y)){
+                const double s=std::hypot(x-cx,y-cy);
+                if(p.pawn==tracePawn&&s<2*radius)currentAim=s;
+                if(s<aimBest){aimBest=s;aimed=p.pawn;}
+            }
             const double d=(p.bones[5]-frame.camera.location).Length();
             if(p.pawn==tracePawn&&d<1000.)current=d;
             if(d<best){best=d;nearest=p.pawn;}
         }
+        if(currentAim>=0){if(aimed&&aimBest<currentAim*.5)tracePawn=aimed;return;}
+        if(aimed){tracePawn=aimed;return;}
         if(current<0||best<current*.6)tracePawn=nearest;
     }
     // live: a real camera read completed at liveTime, or nullptr when none this
@@ -905,7 +919,7 @@ struct PredictionTrace {
         if(!file){
             file=_wfopen(path.c_str(),L"w");
             if(!file)return;
-            std::fprintf(file,"now,pawn,cap_posed,comp_ms,live,live_t,live_game,"
+            std::fprintf(file,"now,pawn,cap_posed,downed,dead,posed_t,backfill_t,comp_ms,live,live_t,live_game,"
                 "cam_x,cam_y,cam_z,cam_pitch,cam_yaw,cam_latest_t,cam_last_read,cam_span_ms,cam_still,cam_vx,cam_vy,cam_vz,cam_yaw_rate,"
                 "cap_t,cap_cam_x,cap_cam_y,cap_cam_z,cap_pelvis_x,cap_pelvis_y,cap_pelvis_z,"
                 "posed,anchored,boundary,pelvis_broken,untrusted,root_n,pelvis_n,root_t,root_seen,pelvis_t,pelvis_seen,"
@@ -924,14 +938,14 @@ struct PredictionTrace {
         const auto rawRel=capOk?capPelvis-capCam:Wardogs::Vector{};
         const auto rawRelLocal=capOk?capPelvis-capLocal:Wardogs::Vector{};
         const auto predRel=t.predictedPelvis-frame.camera.location;
-        std::fprintf(file,"%.6f,%llx,%d,%d,%d,%.6f,%.6f,"
+        std::fprintf(file,"%.6f,%llx,%d,%d,%d,%.6f,%.6f,%d,%d,%.6f,%.6f,"
             "%.2f,%.2f,%.2f,%.4f,%.4f,%.6f,%.6f,%.2f,%d,%.1f,%.1f,%.1f,%.2f,"
             "%.6f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,"
             "%d,%d,%d,%d,%d,%d,%d,%.6f,%.6f,%.6f,%.6f,"
             "%.2f,%.2f,%.2f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,"
             "%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,"
             "%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%d,%.2f,%.2f,%.2f\n",
-            now,static_cast<unsigned long long>(view.tracePawn),capOk?1:0,latencyMs,live?1:0,liveTime,liveGameTime,
+            now,static_cast<unsigned long long>(view.tracePawn),capOk?1:0,t.downed?1:0,t.dead?1:0,t.posedTime,t.backfillTime,latencyMs,live?1:0,liveTime,liveGameTime,
             frame.camera.location.x,frame.camera.location.y,frame.camera.location.z,frame.camera.rotation.x,frame.camera.rotation.y,
             cam.LatestTime(),cam.LastRead(),cam.LastSpan()*1000.,cam.LastStill()?1:0,cam.LastVelocity().x,cam.LastVelocity().y,cam.LastVelocity().z,cam.LastAngular().y,
             capTime,capCam.x,capCam.y,capCam.z,capPelvis.x,capPelvis.y,capPelvis.z,
@@ -1626,7 +1640,7 @@ int main(int argc,char** argv){
             freshness.AddCameraSpan(motionView.lastSpanMs);
             if(frame.valid){
                 predictionTrace.Write(configPath.parent_path()/L"WardogsLite-trace.csv",renderNow,latencyMs,frame,motionView,*snapshots,fresh,liveTime,liveGameTime);
-                motionView.PickTracePawn(frame);
+                motionView.PickTracePawn(frame,io.DisplaySize.x,io.DisplaySize.y);
             }
             freshness.Report(renderNow,latencyMs,motionView.camera,cameraReadAttempts,cameraBusySkips,motionView.liveSamples,motionView.captureSamples,cameraClockStamped,cameraClockMismatch);
         }
