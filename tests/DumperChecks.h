@@ -100,7 +100,7 @@ namespace Fixture {
         PutField(m,Field(1),fcObject,0x200,0,0x2D8,8);                         // Pawn::PlayerState
         PutField(m,Field(2),fcObject,0x220,Field(3),0x748,8,clsVitality);      // WDMoverCharacter::VitalityComponent
         PutField(m,Field(3),fcStruct,0x240,Field(4),0x804,0x20,clsVitalityState); // ::CurrentDeathState
-        PutField(m,Field(4),fcFloat,0x260,0,0x820,4);                          // ::BleedoutTimer
+        PutField(m,Field(4),fcFloat,0x260,0,0x829,4);                          // ::BleedoutTimer
         PutField(m,Field(5),fcArray,0x280,0,0x2E0,0x10,Field(9));              // ReferenceSkeleton::RawRefBoneInfo
         PutField(m,Field(9),fcStruct,0x3E0,0,0,0xC);                           //   inner: StructProperty
         PutField(m,Field(6),fcObject,0x2A0,0,0x1B0,8);                         // World::GameState

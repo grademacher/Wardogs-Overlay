@@ -39,6 +39,24 @@ template<class Fn> void Transfer(bool motion,Fn&& fn) {
     const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
     if(ms>50.&&slowHoldReport)slowHoldReport(ms,motion,transferThreadName);
 }
+// Non-blocking motion-priority Transfer for the render thread: runs fn() only
+// if the device lock is free right now and returns whether it ran. A busy
+// device (the motion scatter, several ms) must not push a frame past vsync;
+// the caller skips this read instead. Same slow-hold reporting and release
+// notification as Transfer.
+template<class Fn> bool TryTransfer(Fn&& fn) {
+    std::unique_lock lock(transferMutex,std::try_to_lock);
+    if(!lock.owns_lock())return false;
+    struct Release {
+        std::unique_lock<std::mutex>& lock;
+        ~Release(){lock.unlock();transferReady.notify_all();}
+    } release{lock};
+    const auto begin=std::chrono::steady_clock::now();
+    fn();
+    const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
+    if(ms>50.&&slowHoldReport)slowHoldReport(ms,true,transferThreadName);
+    return true;
+}
 	// Per-frame page cache batches known actor fields through one scatter transfer.
 	// Pages are discarded every frame; failed/partial transfers are never reused.
 	class FrameMemory {
@@ -123,9 +141,25 @@ template<class Fn> void Transfer(bool motion,Fn&& fn) {
 	public:
 		int batches{}, failures{}, requests{}, descriptors{}, transferFailures{};
         double waitMs{},transferMs{};
+        // Steady-clock seconds (as Seconds()) at the midpoint of the last
+        // VMMDLL_Scatter_ExecuteRead: roots are sampled during the scatter,
+        // so the midpoint has no batch-size-dependent bias (the end would lag
+        // by ~transferMs/2). 0 until a batch executes.
+        double sampledAt{};
+        // Steady-clock seconds when that ExecuteRead returned: every value in
+        // the batch was read by then (the game-clock mapping needs an upper bound).
+        double finishedAt{};
+        // Game clock sandwich (2026-11-24): when clockAddress is set, the game
+        // world clock is read just before and just after the scatter, inside
+        // the same device lock. Equal values mean every field in the batch
+        // came from that one game frame; different values mean the batch
+        // spanned a frame change. 0 when unread. clockReadAt: steady-clock
+        // seconds after the second read (an upper bound for the clock mapping).
+        std::uint64_t clockAddress{};
+        double clockBefore{},clockAfter{},clockReadAt{};
 		std::size_t bytes{};
 		~MotionMemory() { if (handle) VMMDLL_Scatter_CloseHandle(handle); }
-		void Clear() { blocks.clear(); batches = failures = requests = descriptors = transferFailures = 0; bytes = 0; waitMs=transferMs=0; }
+		void Clear() { blocks.clear(); batches = failures = requests = descriptors = transferFailures = 0; bytes = 0; waitMs=transferMs=sampledAt=finishedAt=0; clockBefore=clockAfter=clockReadAt=0; }
 
 		void Prefetch(std::vector<Wardogs::Reader::Range> ranges) {
 			if (!handle) { ++failures; ++transferFailures; return; }
@@ -159,10 +193,22 @@ template<class Fn> void Transfer(bool motion,Fn&& fn) {
                 ++batches;
                 const auto waiting=std::chrono::steady_clock::now();
                 Transfer(true,[&] {
+                    auto clock=[&](double& value){
+                        DWORD got=0;value=0;
+                        if(!VMMDLL_MemReadEx(vmm,pid,clockAddress,reinterpret_cast<PBYTE>(&value),sizeof(value),&got,VMMDLL_FLAG_NOCACHE)||got!=sizeof(value)||!std::isfinite(value))value=0;
+                    };
+                    if(Wardogs::Pointer(clockAddress))clock(clockBefore);
                     const auto begin=std::chrono::steady_clock::now();
                     waitMs+=std::chrono::duration<double,std::milli>(begin-waiting).count();
                     if(!VMMDLL_Scatter_ExecuteRead(handle)){++failures;++transferFailures;}
-                    transferMs+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
+                    const auto end=std::chrono::steady_clock::now();
+                    if(Wardogs::Pointer(clockAddress)){
+                        clock(clockAfter);
+                        clockReadAt=std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+                    }
+                    sampledAt=std::chrono::duration<double>((begin+(end-begin)/2).time_since_epoch()).count();
+                    finishedAt=std::chrono::duration<double>(end.time_since_epoch()).count();
+                    transferMs+=std::chrono::duration<double,std::milli>(end-begin).count();
                 });
             }
 			// A stable page address does not mean stable contents: transforms,

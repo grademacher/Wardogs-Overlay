@@ -51,10 +51,22 @@ struct Memory {
     std::map<std::uint64_t,std::vector<std::uint8_t>> data;
     std::vector<std::vector<Reader::Range>> batches;
     std::uint64_t failAddress{};int failPhase{};
+    double sampledAt{}; // injected scatter sample clock (Frame::captureTime)
+    // Strict mode models MotionMemory: a read outside every range of the latest
+    // batch fails and is counted, so a field the capture forgot to queue (or
+    // queued in another batch) is a test failure, not a silent fake success.
+    // Exempt ranges cover on-demand fallbacks (vitality) that are never queued.
+    bool strict{};int strayReads{};
+    std::vector<Reader::Range> exempt;
     template<class T> void Put(std::uint64_t address,const T& value){
         auto& bytes=data[address];bytes.resize(sizeof(value));std::memcpy(bytes.data(),&value,sizeof(value));
     }
     bool Read(std::uint64_t address,void* destination,size_t size){
+        if(strict){
+            auto inside=[&](const Reader::Range& r){return address>=r.address&&address+size<=r.address+r.size;};
+            const bool queued=!batches.empty()&&std::any_of(batches.back().begin(),batches.back().end(),inside);
+            if(!queued&&std::none_of(exempt.begin(),exempt.end(),inside)){++strayReads;return false;}
+        }
         if(address==failAddress&&(!failPhase||int(batches.size())==failPhase)){
             if(size)std::memset(destination,0x7f,size/2);return false;
         }
@@ -80,9 +92,10 @@ inline void CompareFrames(const Frame& a,const Frame& b){
     };
     players(a.players,b.players);players(a.unreadPlayers,b.unreadPlayers);
 }
-inline void BufferChecks(){
-    constexpr std::uint64_t base=0x10000000;
-    Memory original,optimized;Frame seed;seed.valid=true;seed.world=0x20000000;
+// Builds a seed of `count` players (plus the local player) whose pose array
+// sits at pawn+0x8000 with 22 transforms; every Capture reads the same scene.
+inline Frame MotionScene(Memory& memory,int count,std::uint64_t base){
+    Frame seed;seed.valid=true;seed.world=0x20000000;
     seed.controller=0x30000000;seed.cameraManager=0x40000000;seed.cameraOffset=0x1560;
     auto add=[&](int i){
         Player p;p.pawn=0x50000000+std::uint64_t(i)*0x10000;p.state=p.pawn+0x2000;p.mesh=p.pawn+0x4000;
@@ -91,30 +104,58 @@ inline void BufferChecks(){
         source->poseOffset=0x630;source->componentTransform=0x200;
         for(int j=0;j<22;++j)source->selected[j]=j;
         p.motion=source;
-        original.Put(p.pawn+Offsets::ActorRootComponent,source->root);
-        original.Put(p.pawn+Offsets::UObjectClass,source->type);
-        original.Put(p.pawn+Offsets::MoverMesh,p.mesh);
-        original.Put(p.state+Offsets::PlayerStatePawn,p.pawn);
-        original.Put(p.pawn+Offsets::BleedoutState,std::uint8_t{0});
-        original.Put(source->root+Offsets::SceneRelativeLocation,p.position);
-        const Array array{p.pawn+0x8000,22,22};original.Put(p.mesh+source->poseOffset,array);
-        Transform component;component.translation=p.position;original.Put(p.mesh+source->componentTransform,component);
-        for(int j=0;j<22;++j){Transform bone;bone.translation={0,0,90.-j*5.};original.Put(array.data+j*sizeof(Transform),bone);}
+        memory.Put(p.pawn+Offsets::ActorRootComponent,source->root);
+        memory.Put(p.pawn+Offsets::UObjectClass,source->type);
+        memory.Put(p.pawn+Offsets::MoverMesh,p.mesh);
+        memory.Put(p.state+Offsets::PlayerStatePawn,p.pawn);
+        memory.Put(p.pawn+Offsets::BleedoutState,std::uint8_t{0});
+        memory.Put(source->root+Offsets::SceneRelativeLocation,p.position);
+        const Array array{p.pawn+0x8000,22,22};memory.Put(p.mesh+source->poseOffset,array);
+        Transform component;component.translation=p.position;memory.Put(p.mesh+source->componentTransform,component);
+        for(int j=0;j<22;++j){Transform bone;bone.translation={0,0,90.-j*5.};memory.Put(array.data+j*sizeof(Transform),bone);}
         return p;
     };
-    seed.local=add(0);for(int i=1;i<=60;++i)seed.players.push_back(add(i));
-    original.Put(base+Offsets::GWorld,seed.world);
-    original.Put(seed.controller+Offsets::CameraManager,seed.cameraManager);
-    for(auto offset:{Offsets::ControllerPawnCurrent,Offsets::ControllerPawn,Offsets::ControllerPawnAlt})original.Put(seed.controller+offset,seed.local.pawn);
+    seed.local=add(0);for(int i=1;i<=count;++i)seed.players.push_back(add(i));
+    memory.Put(base+Offsets::GWorld,seed.world);
+    memory.Put(seed.controller+Offsets::CameraManager,seed.cameraManager);
+    for(auto offset:{Offsets::ControllerPawnCurrent,Offsets::ControllerPawn,Offsets::ControllerPawnAlt})memory.Put(seed.controller+offset,seed.local.pawn);
     std::array<std::uint8_t,0x60> camera{};float fov=90;
-    std::memcpy(camera.data()+0x40,&fov,sizeof(fov));original.Put(seed.cameraManager+seed.cameraOffset,camera);
-    optimized.data=original.data;
-    BaselineMotionReader old(base,[&](auto a,auto p,auto n){return original.Read(a,p,n);},[&](const auto& ranges){original.batches.push_back(ranges);});
-    MotionReader current(base,[&](auto a,auto p,auto n){return optimized.Read(a,p,n);},[&](const auto& ranges){optimized.batches.push_back(ranges);});
-    for(int i=0;i<180;++i){
-        auto input=seed;input.players.resize(i%3==0?1:(i%3==1?12:60));
-        original.batches.clear();optimized.batches.clear();original.failAddress=optimized.failAddress=0;
-        original.failPhase=optimized.failPhase=0;
+    std::memcpy(camera.data()+0x40,&fov,sizeof(fov));memory.Put(seed.cameraManager+seed.cameraOffset,camera);
+    return seed;
+}
+// Compatibility policy (ruling R1) under which the baseline and the policy-gated
+// reader request the same poses and health.
+inline DrawPolicy CompatibilityPolicy(bool bones){
+    DrawPolicy policy;policy.teamCheck=false;policy.healthBars=true;policy.showDowned=true;
+    policy.squadPanel=false;policy.squadOnEsp=true;policy.bones=bones;policy.boneDistance=1000;
+    return policy;
+}
+inline Frame WithoutBones(Frame frame){
+    for(auto* list:{&frame.players,&frame.unreadPlayers})for(auto& p:*list){p.hasBones=false;p.boneValid={};p.bones={};}
+    return frame;
+}
+// One strict fake memory + reader. Capture() asserts the single-batch contract:
+// exactly one prefetch and no read outside it.
+struct MotionRig {
+    Memory memory;Frame seed;MotionReader reader;
+    MotionRig(int count,std::uint64_t base):seed(MotionScene(memory,count,base)),
+        reader(base,[this](auto a,auto p,auto n){return memory.Read(a,p,n);},[this](const auto& ranges){memory.batches.push_back(ranges);}){memory.strict=true;reader.radarOnlyTiering=false;}
+    Frame Capture(const Frame& input,const DrawPolicy& policy){
+        memory.batches.clear();auto frame=reader.Capture(input,policy);
+        Check(memory.batches.size()==1,"scatter phase count: capture must issue exactly one prefetch batch");
+        Check(memory.strayReads==0,"capture read a field outside its single batch");
+        return frame;
+    }
+    bool Queued(std::uint64_t address) const {
+        return std::any_of(memory.batches.back().begin(),memory.batches.back().end(),[&](const auto& r){return r.address==address;});
+    }
+};
+inline void SinglePhaseChecks(){
+    constexpr std::uint64_t base=0x10000000;
+    // Fault schedule shared by both baseline loops. 7 is fault-free so the
+    // capture after a world change (6) warms every pose.
+    auto fault=[&](int i,Memory& original,Frame& input){
+        original.failAddress=0;original.failPhase=0;
         const auto& player=input.players[0];
         switch(i%9){
             case 1:original.failAddress=player.pawn+0x8000;break;
@@ -123,24 +164,318 @@ inline void BufferChecks(){
             case 4:original.failAddress=player.motion->root+Offsets::SceneRelativeLocation;break;
             case 5:original.failAddress=base+Offsets::GWorld;break;
             case 6:++input.world;break;
-            case 7:original.failAddress=player.pawn+Offsets::UObjectClass;break;
+            case 8:original.failAddress=player.pawn+Offsets::UObjectClass;break;
         }
-        optimized.failAddress=original.failAddress;optimized.failPhase=original.failPhase;
-        const bool bones=i%8!=0;
-        const auto before=old.Capture(input,bones,1000),after=current.Capture(input,bones,1000);
-        CompareFrames(before,after);
-        if(i%9==0){
-            Check(after.valid&&!after.players.empty(),"mock failed to produce healthy capture");
-            if(bones)Check(std::any_of(after.players.begin(),after.players.end(),[](const auto& p){return p.hasBones;}),"mock failed to exercise skeleton reads");
-        }
-        Check(original.batches.size()==optimized.batches.size(),"scatter phase count changed");
-        for(size_t phase=0;phase<original.batches.size();++phase){
-            const auto& a=original.batches[phase];const auto& b=optimized.batches[phase];
-            Check(a.size()==b.size(),"scatter request count changed");
-            for(size_t j=0;j<a.size();++j)Check(a[j].address==b[j].address&&a[j].size==b[j].size,"scatter requests changed");
+    };
+    // Baseline parity. Rosters stay <=50 so the baseline's 56-pose budget never
+    // bites. The first capture after a cache reset (start, world change) warms
+    // the pose cache: same positions/health/life as the baseline, no bones.
+    int compared=0,rosterCompared=0;
+    for(int count:{1,12,50}){
+        Memory original,optimized;const Frame seed=MotionScene(original,count,base);optimized.data=original.data;optimized.strict=true;
+        BaselineMotionReader old(base,[&](auto a,auto p,auto n){return original.Read(a,p,n);},[&](const auto& ranges){original.batches.push_back(ranges);});
+        MotionReader current(base,[&](auto a,auto p,auto n){return optimized.Read(a,p,n);},[&](const auto& ranges){optimized.batches.push_back(ranges);},[&]{return optimized.sampledAt;});current.radarOnlyTiering=false;
+        bool cold=true;
+        for(int i=0;i<72;++i){
+            auto input=seed;
+            original.batches.clear();optimized.batches.clear();
+            fault(i,original,input);
+            // The baseline's phase-3 header re-read is this reader's only batch.
+            optimized.failAddress=original.failAddress;optimized.failPhase=original.failPhase?1:0;
+            optimized.sampledAt=1000.+i;
+            const bool bones=i%9!=4;
+            const auto before=old.Capture(input,bones,1000),after=current.Capture(input,CompatibilityPolicy(bones));
+            Check(optimized.batches.size()==1,"scatter phase count: capture must issue exactly one prefetch batch");
+            Check(optimized.strayReads==0,"capture read a field outside its single batch");
+            if(after.valid)Check(after.captureTime==optimized.sampledAt,"captureTime must equal the scatter sample time");
+            if(cold&&after.valid){
+                CompareFrames(WithoutBones(before),after);
+                Check(std::none_of(after.players.begin(),after.players.end(),[](const auto& p){return p.hasBones;}),"first capture after a cache reset must be unposed");
+                cold=false;
+            }else{
+                CompareFrames(before,after);++compared;
+            }
+            if(i%9==6)cold=true; // world change clears the pose cache
+            if(i%9==0&&i>0){
+                Check(after.valid&&!after.players.empty(),"mock failed to produce healthy capture");
+                Check(std::all_of(after.players.begin(),after.players.end(),[](const auto& p){return p.hasBones;}),"mock failed to exercise skeleton reads");
+            }
         }
     }
-    std::cout<<"PASS: 180 reused-buffer captures match baseline, including partial failures, roster changes, disabled bones and world resets\n";
+    // Roster changes (1/12/50 per capture). Re-added players are cold for one
+    // capture, so a growing roster compares without bones; position, health,
+    // life, rejects and status always match, and a shrinking roster matches
+    // exactly (its players kept their cache).
+    {
+        Memory original,optimized;const Frame seed=MotionScene(original,50,base);optimized.data=original.data;optimized.strict=true;
+        BaselineMotionReader old(base,[&](auto a,auto p,auto n){return original.Read(a,p,n);},[&](const auto& ranges){original.batches.push_back(ranges);});
+        MotionReader current(base,[&](auto a,auto p,auto n){return optimized.Read(a,p,n);},[&](const auto& ranges){optimized.batches.push_back(ranges);});current.radarOnlyTiering=false;
+        bool cold=true;std::size_t previous=0;
+        for(int i=0;i<180;++i){
+            auto input=seed;input.players.resize(i%3==0?1:(i%3==1?12:50));
+            original.batches.clear();optimized.batches.clear();
+            fault(i,original,input);
+            optimized.failAddress=original.failAddress;optimized.failPhase=original.failPhase?1:0;
+            const bool bones=i%9!=4;
+            const auto before=old.Capture(input,bones,1000),after=current.Capture(input,CompatibilityPolicy(bones));
+            Check(optimized.batches.size()==1&&optimized.strayReads==0,"roster-change capture broke the single-batch contract");
+            if(!cold&&input.players.size()<=previous){CompareFrames(before,after);++rosterCompared;}
+            else CompareFrames(WithoutBones(before),WithoutBones(after));
+            if(after.valid)cold=false;
+            if(i%9==6)cold=true;
+            previous=input.players.size();
+        }
+    }
+    auto posed=[](const Frame& f){return std::count_if(f.players.begin(),f.players.end(),[](const auto& p){return p.hasBones;});};
+    auto find=[](const Frame& f,std::uint64_t pawn)->const Player*{
+        for(const auto& p:f.players)if(p.pawn==pawn)return &p;
+        return nullptr;
+    };
+    const auto policy=CompatibilityPolicy(true);
+    // Header change: a moved pose array leaves only that player unposed for one
+    // capture; the next capture builds bones from the new array.
+    {
+        MotionRig rig(12,base);
+        Check(posed(rig.Capture(rig.seed,policy))==0,"first capture must warm the pose cache unposed");
+        Check(posed(rig.Capture(rig.seed,policy))==12,"warm pose cache must pose everyone");
+        const auto& moved=rig.seed.players[4];
+        const Array array{moved.pawn+0xA000,22,22};rig.memory.Put(moved.mesh+moved.motion->poseOffset,array);
+        for(int j=0;j<22;++j){Transform bone;bone.translation={0,0,95.-j*5.};rig.memory.Put(array.data+j*sizeof(Transform),bone);}
+        const auto changed=rig.Capture(rig.seed,policy);
+        Check(changed.valid&&changed.players.size()==12&&posed(changed)==11&&!changed.players[4].hasBones,"header change must unpose exactly that player for one capture");
+        Check(changed.captureTime==0,"captureTime must be 0 without a sample clock");
+        const auto rebuilt=rig.Capture(rig.seed,policy);
+        Check(posed(rebuilt)==12,"header change must re-pose on the next capture");
+        Check(rebuilt.players[4].bones[0].z==95.&&rebuilt.players[3].bones[0].z==90.,"bones must come from the new pose array");
+    }
+    // Game clock: read in the same single batch and carried on the frame;
+    // 0 when unreadable or implausible.
+    {
+        MotionRig rig(12,base);
+        Check(rig.Capture(rig.seed,policy).gameTime==0,"unreadable game clock must give gameTime 0");
+        rig.memory.Put(rig.seed.world+Offsets::WorldClock,123.25);
+        const auto timed=rig.Capture(rig.seed,policy);
+        Check(rig.Queued(rig.seed.world+Offsets::WorldClock)&&timed.valid&&timed.gameTime==123.25,"game clock not read in the capture batch");
+        rig.memory.Put(rig.seed.world+Offsets::WorldClock,std::numeric_limits<double>::quiet_NaN());
+        Check(rig.Capture(rig.seed,policy).gameTime==0,"implausible game clock accepted");
+    }
+    // Identity change: a rejected pawn loses its pose cache, so it is unposed
+    // again for one capture after the old identity comes back.
+    {
+        MotionRig rig(12,base);
+        rig.Capture(rig.seed,policy);
+        Check(posed(rig.Capture(rig.seed,policy))==12,"warm pose cache must pose everyone");
+        const auto& target=rig.seed.players[6];
+        rig.memory.Put(target.pawn+Offsets::ActorRootComponent,target.motion->root+0x100);
+        const auto rejected=rig.Capture(rig.seed,policy);
+        Check(rejected.identityRejects==1&&rejected.players.size()==11&&!find(rejected,target.pawn),"identity change must reject the player");
+        rig.memory.Put(target.pawn+Offsets::ActorRootComponent,target.motion->root);
+        const auto restored=rig.Capture(rig.seed,policy);
+        Check(restored.players.size()==12&&!restored.players[6].hasBones&&posed(restored)==11,"identity change must drop that player's pose cache");
+        Check(posed(rig.Capture(rig.seed,policy))==12,"restored identity must re-pose on the next capture");
+    }
+    // Seed mesh change: the cache entry for the old mesh is not used; one
+    // unposed capture, then bones from the new mesh's pose.
+    {
+        MotionRig rig(12,base);
+        rig.Capture(rig.seed,policy);
+        Check(posed(rig.Capture(rig.seed,policy))==12,"warm pose cache must pose everyone");
+        Frame remeshed=rig.seed;auto& p=remeshed.players[2];
+        p.mesh=p.pawn+0xC000;rig.memory.Put(p.pawn+Offsets::MoverMesh,p.mesh);
+        const Array array{p.pawn+0x8000,22,22};rig.memory.Put(p.mesh+p.motion->poseOffset,array);
+        Transform component;component.translation=p.position;rig.memory.Put(p.mesh+p.motion->componentTransform,component);
+        const auto first=rig.Capture(remeshed,policy);
+        Check(first.identityRejects==0&&posed(first)==11&&!first.players[2].hasBones,"mesh change must not reuse the old mesh's pose cache");
+        Check(rig.Queued(p.mesh+p.motion->poseOffset)&&!rig.Queued(array.data),"mesh change must re-read the header without cached transforms");
+        Check(posed(rig.Capture(remeshed,policy))==12,"mesh change must re-pose on the next capture");
+    }
+    // Bone map change for the same mesh and array: the cached index set no
+    // longer covers the selected bones, so the entry is rebuilt.
+    {
+        MotionRig rig(12,base);
+        Frame before=rig.seed;
+        auto narrow=std::make_shared<MotionSource>(*before.players[3].motion);narrow->selected[21]=5;before.players[3].motion=narrow;
+        rig.Capture(before,policy);
+        const auto warm=rig.Capture(before,policy);
+        Check(posed(warm)==12&&warm.players[3].bones[21].z==warm.players[3].bones[5].z,"narrow bone map must pose from its own indices");
+        Frame after=rig.seed; // discovery resolved slot 21 to bone 21 (not cached)
+        const auto changed=rig.Capture(after,policy);
+        Check(posed(changed)==11&&!changed.players[3].hasBones,"bone map change must invalidate the cached indices for one capture");
+        const auto rebuilt=rig.Capture(after,policy);
+        Check(posed(rebuilt)==12&&rebuilt.players[3].boneValid[21]&&rebuilt.players[3].bones[21].z==90.-21*5.,"bone map change must pose with the new indices");
+    }
+    // Fresh eligibility: a player the seed places out of bone range, but whom
+    // this reader saw come back into range, is posed within two captures.
+    {
+        MotionRig rig(12,base);
+        auto nearPolicy=policy;nearPolicy.boneDistance=20;
+        rig.Capture(rig.seed,nearPolicy);
+        Check(posed(rig.Capture(rig.seed,nearPolicy))==12,"warm pose cache must pose everyone");
+        auto& target=rig.seed.players[7];
+        const Vector near=target.position,far=near+Vector{5000,0,0};
+        rig.memory.Put(target.motion->root+Offsets::SceneRelativeLocation,far);
+        Check(!rig.Capture(rig.seed,nearPolicy).players[7].hasBones,"out-of-range player must not be posed");
+        Frame stale=rig.seed;stale.players[7].position=far; // discovery saw it far away
+        rig.Capture(stale,nearPolicy);
+        Check(!rig.Queued(target.mesh+target.motion->poseOffset),"player last seen out of range must not queue a pose");
+        rig.memory.Put(target.motion->root+Offsets::SceneRelativeLocation,near);
+        const auto seen=rig.Capture(stale,nearPolicy);
+        const auto served=rig.Capture(stale,nearPolicy);
+        Check(seen.players[7].hasBones||served.players[7].hasBones,"player back in range must be posed within two captures despite a stale seed");
+    }
+    // Fresh eligibility: a player the seed records as dead who has revived is
+    // posed within two captures of the revive being observed.
+    {
+        MotionRig rig(12,base);
+        Frame alive=rig.seed;alive.lifeTags={11,22,33};
+        auto& target=alive.players[8];target.lifeAddress=target.pawn+0x9000;target.lifeId=11;target.lifeKind=0;
+        rig.memory.Put(target.lifeAddress,std::uint32_t{11});
+        rig.Capture(alive,policy);
+        Check(posed(rig.Capture(alive,policy))==12,"warm pose cache must pose everyone");
+        rig.memory.Put(target.lifeAddress,std::uint32_t{33});
+        Check(find(rig.Capture(alive,policy),target.pawn)->dead,"dead tag must kill the player");
+        Frame dead=alive;auto& corpse=dead.players[8];corpse.dead=true;corpse.lifeKind=2;corpse.lifeId=33; // discovery saw the death
+        Check(!find(rig.Capture(dead,policy),target.pawn)->hasBones,"dead player must not be posed");
+        rig.memory.Put(target.lifeAddress,std::uint32_t{11});
+        const auto revived=rig.Capture(dead,policy);
+        Check(!find(revived,target.pawn)->dead,"revive must be observed");
+        const auto served=rig.Capture(dead,policy);
+        Check(find(revived,target.pawn)->hasBones||find(served,target.pawn)->hasBones,"revived player must be posed within two captures despite a dead seed");
+    }
+    // Byte cap: 1 MB holds ~470 warm poses (~2.2 KB each), so 130 (and a
+    // 5-6 KB local-space roster of ~150) fit; 500 exceed it. The capture counts
+    // one hit and the rotation serves the dropped players next.
+    {
+        MotionRig rig(130,base);
+        rig.Capture(rig.seed,policy);
+        Check(posed(rig.Capture(rig.seed,policy))==130&&rig.reader.poseBudgetHits==0,"130 warm poses must fit the byte cap");
+        Check(MotionReader::PoseByteCap>=150*6*1024,"byte cap must fit ~150 local-space poses");
+    }
+    {
+        constexpr int many=500;
+        MotionRig rig(many,base);
+        rig.Capture(rig.seed,policy);
+        Check(rig.reader.poseBudgetHits==0,"pose headers alone must fit the byte cap");
+        const auto capped=rig.Capture(rig.seed,policy);
+        Check(rig.reader.poseBudgetHits==1&&posed(capped)>0&&posed(capped)<many,"byte cap must drop some poses and count one hit");
+        const auto next=rig.Capture(rig.seed,policy);
+        for(std::size_t i=0;i<many;++i)Check(capped.players[i].hasBones||next.players[i].hasBones,"pose rotation must serve players dropped by the byte cap");
+    }
+    // Radar-only tiering: players nothing draws in detail are read on every
+    // 3rd capture, staggered; skipped ones are unread (kept), not removed, and
+    // none of their fields are queued. Never-seen players and drawn players
+    // are read every capture.
+    {
+        MotionRig rig(12,base);rig.reader.radarOnlyTiering=true;
+        DrawPolicy radarOnly=CompatibilityPolicy(false);radarOnly.healthBars=false;
+        const auto first=rig.Capture(rig.seed,radarOnly);
+        Check(first.valid&&first.players.size()==12&&first.unreadPlayers.empty(),"never-seen radar-only players must all be read on their first capture");
+        std::map<std::uint64_t,int> reads;
+        for(int c=0;c<6;++c){
+            const auto f=rig.Capture(rig.seed,radarOnly);
+            Check(f.valid&&f.players.size()+f.unreadPlayers.size()==12,"a skipped radar-only player must be listed as unread, not removed");
+            Check(!f.players.empty()&&!f.unreadPlayers.empty(),"radar-only reads must be staggered across captures");
+            for(const auto& p:f.players)++reads[p.pawn];
+            for(const auto& p:f.unreadPlayers)Check(!rig.Queued(p.pawn+Offsets::UObjectClass)&&!rig.Queued(p.motion->root+(p.motion->rootTransform>=0?p.motion->rootTransform:Offsets::SceneRelativeLocation)),"a skipped radar-only player was still read");
+        }
+        for(const auto& p:rig.seed.players)Check(reads[p.pawn]==2,"each radar-only player must be read on every 3rd capture");
+        Check(rig.reader.radarOnlyRead>0&&rig.reader.radarOnlySkipped>0,"radar-only counters not kept");
+        const auto drawn=CompatibilityPolicy(true);
+        for(int c=0;c<3;++c){const auto f=rig.Capture(rig.seed,drawn);Check(f.valid&&f.players.size()==12&&f.unreadPlayers.empty(),"drawn players must be read every capture");}
+    }
+    std::cout<<"PASS: single-scatter captures ("<<compared<<" match baseline incl. partial failures, disabled bones and world resets; "<<rosterCompared
+        <<" exact + rest bone-less across roster changes; no read outside the batch; header, identity, mesh and bone-map changes revalidate the pose cache; eligibility follows fresh position and life)\n";
+}
+inline void PolicyChecks(){
+    DrawPolicy all;all.bones=true;all.boneDistance=100;all.teamCheck=true;all.squadOnEsp=true;all.showDowned=false;all.healthBars=true;all.squadPanel=false;
+    Frame frame;frame.local.factionId=1;frame.local.position={0,0,0};
+    auto make=[&](std::uint32_t faction,double meters){Player p;p.factionId=faction;p.state=0x1000+faction;p.position={meters*100,0,0};return p;};
+    const Player enemy=make(2,50);
+    Check(WantsPose(frame,enemy,all)&&WantsHealth(frame,enemy,all),"enemy in range must get pose and health");
+    const Player friendly=make(1,50);
+    Check(!WantsPose(frame,friendly,all)&&!WantsHealth(frame,friendly,all),"friendly with team check must get neither");
+    Player squad=friendly;frame.squadMemberStates={squad.state};
+    Check(IsSquadMember(frame,squad),"squad member not recognized");
+    Check(WantsPose(frame,squad,all)&&WantsHealth(frame,squad,all),"squad member with squadOnEsp must be drawn");
+    auto noSquadEsp=all;noSquadEsp.squadOnEsp=false;
+    Check(!WantsPose(frame,squad,noSquadEsp)&&!WantsHealth(frame,squad,noSquadEsp),"squad member without squadOnEsp must be skipped");
+    auto panel=noSquadEsp;panel.squadPanel=true;
+    Check(!WantsPose(frame,squad,panel)&&WantsHealth(frame,squad,panel),"squad panel must want health only");
+    auto noBars=all;noBars.healthBars=false;
+    Check(WantsPose(frame,enemy,noBars)&&!WantsHealth(frame,enemy,noBars),"health bars off must skip health");
+    auto noBones=all;noBones.bones=false;
+    Check(!WantsPose(frame,enemy,noBones)&&WantsHealth(frame,enemy,noBones),"bones off must skip pose only");
+    const Player far=make(2,150);
+    Check(!WantsPose(frame,far,all)&&!WantsHealth(frame,far,all),"enemy beyond boneDistance must get neither");
+    Player downed=make(2,50);downed.downed=true;
+    Check(!WantsPose(frame,downed,all),"downed enemy without showDowned must have no pose");
+    auto showDowned=all;showDowned.showDowned=true;
+    Check(WantsPose(frame,downed,showDowned),"downed enemy with showDowned must have pose");
+    Player dead=make(2,50);dead.dead=true;
+    Check(!WantsPose(frame,dead,showDowned)&&!WantsHealth(frame,dead,showDowned),"dead enemy must get neither");
+    auto toggled=all;toggled.teamCheck=false;
+    Check(PolicyNeedsRescan(all,toggled),"toggling teamCheck must rescan");
+    toggled=all;toggled.boneDistance=50;
+    Check(!PolicyNeedsRescan(all,toggled),"lowering boneDistance must not rescan");
+    toggled.boneDistance=200;
+    Check(PolicyNeedsRescan(all,toggled),"raising boneDistance must rescan");
+    toggled=all;toggled.bones=false;Check(PolicyNeedsRescan(all,toggled),"toggling bones must rescan");
+    toggled=all;toggled.showDowned=true;Check(PolicyNeedsRescan(all,toggled),"toggling showDowned must rescan");
+    toggled=all;toggled.squadOnEsp=false;Check(PolicyNeedsRescan(all,toggled),"toggling squadOnEsp must rescan");
+    toggled=all;toggled.healthBars=false;Check(!PolicyNeedsRescan(all,toggled),"healthBars must not rescan");
+
+    // Capture over fake memory: 10 enemies + 10 friendlies, team check on.
+    constexpr std::uint64_t base=0x10000000;
+    Memory memory;Frame seed;seed.valid=true;seed.world=0x20000000;
+    seed.controller=0x30000000;seed.cameraManager=0x40000000;seed.cameraOffset=0x1560;
+    auto add=[&](int i,std::uint32_t faction){
+        Player p;p.pawn=0x50000000+std::uint64_t(i)*0x10000;p.state=p.pawn+0x2000;p.mesh=p.pawn+0x4000;
+        p.factionId=faction;p.position={1500.+i*5.,0,0};p.lifeKind=0;
+        auto source=std::make_shared<MotionSource>();source->root=p.pawn+0x6000;source->type=0x60000000;
+        source->poseOffset=0x630;source->componentTransform=0x200;
+        for(int j=0;j<22;++j)source->selected[j]=j;
+        p.motion=source;
+        memory.Put(p.pawn+Offsets::ActorRootComponent,source->root);
+        memory.Put(p.pawn+Offsets::UObjectClass,source->type);
+        memory.Put(p.pawn+Offsets::MoverMesh,p.mesh);
+        memory.Put(p.state+Offsets::PlayerStatePawn,p.pawn);
+        memory.Put(p.pawn+Offsets::BleedoutState,std::uint8_t{0});
+        memory.Put(p.pawn+Offsets::PawnHealthCurrent,100.f);memory.Put(p.pawn+Offsets::PawnHealthMax,100.f);
+        memory.Put(source->root+Offsets::SceneRelativeLocation,p.position);
+        const Array array{p.pawn+0x8000,22,22};memory.Put(p.mesh+source->poseOffset,array);
+        Transform component;component.translation=p.position;memory.Put(p.mesh+source->componentTransform,component);
+        for(int j=0;j<22;++j){Transform bone;bone.translation={0,0,90.-j*5.};memory.Put(array.data+j*sizeof(Transform),bone);}
+        return p;
+    };
+    seed.local=add(0,1);
+    for(int i=1;i<=10;++i)seed.players.push_back(add(i,2));
+    for(int i=11;i<=20;++i)seed.players.push_back(add(i,1));
+    memory.Put(base+Offsets::GWorld,seed.world);
+    memory.Put(seed.controller+Offsets::CameraManager,seed.cameraManager);
+    for(auto offset:{Offsets::ControllerPawnCurrent,Offsets::ControllerPawn,Offsets::ControllerPawnAlt})memory.Put(seed.controller+offset,seed.local.pawn);
+    std::array<std::uint8_t,0x60> camera{};float fov=90;
+    std::memcpy(camera.data()+0x40,&fov,sizeof(fov));memory.Put(seed.cameraManager+seed.cameraOffset,camera);
+    MotionReader reader(base,[&](auto a,auto p,auto n){return memory.Read(a,p,n);},[&](const auto& ranges){memory.batches.push_back(ranges);});reader.radarOnlyTiering=false;
+    reader.Capture(seed,all); // the first capture only warms the pose cache
+    const auto result=reader.Capture(seed,all);
+    Check(result.valid&&result.players.size()==20,"policy capture failed");
+    auto touches=[&](std::uint64_t offset,std::uint64_t size){
+        for(const auto& batch:memory.batches)for(const auto& r:batch)
+            if(r.address<offset+size&&offset<r.address+r.size)return true;
+        return false;
+    };
+    for(const auto& p:seed.players){
+        const bool enemyPlayer=p.factionId==2;
+        const bool pose=touches(p.mesh+0x630,8)||touches(p.mesh+0x200,8)||touches(p.pawn+0x8000,22*sizeof(Transform));
+        const bool health=touches(p.pawn+Offsets::PawnHealthCurrent,4)||touches(p.pawn+Offsets::PawnHealthMax,4);
+        Check(pose==enemyPlayer,"pose ranges must cover exactly the enemies");
+        Check(health==enemyPlayer,"health ranges must cover exactly the enemies");
+    }
+    for(const auto& p:result.players){
+        if(p.factionId==2)Check(p.hasBones&&p.health==100,"enemy lost pose or health");
+        else Check(!p.hasBones&&p.health==-1&&p.healthSource==0&&p.rawHealth==0&&p.rawMaxHealth==0,"friendly was given pose or health");
+    }
+    std::cout<<"PASS: draw policy gates poses and health, and the motion reader reads neither for undrawn friendlies\n";
 }
 inline void ProjectionBenchmark(){
     auto run=[](bool cached){

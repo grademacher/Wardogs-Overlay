@@ -8,6 +8,8 @@
 namespace OptimizationTests {
 using namespace Wardogs;
 
+// Discovery tests capture everyone: no team filtering, dead and downed included.
+inline DrawPolicy TestPolicy(bool bones){DrawPolicy p;p.bones=bones;p.boneDistance=1000;p.teamCheck=false;p.showDowned=true;p.healthBars=true;return p;}
 // ResolveLife: replicated vitality tags beat bleedout substates; bleedout is
 // a fallback only, and zero health never proves death on its own.
 inline void LifeChecks() {
@@ -214,7 +216,7 @@ inline void DiscoveryChecks() {
     PutRaw(mem,playerArrayData,states.data(),states.size()*8);
 
     Reader reader(base,[&](auto a,auto d,auto n){return mem.Read(a,d,n);});
-    const auto healthy=reader.Capture(true,1000,true,true);
+    const auto healthy=reader.Capture(TestPolicy(true),true,true);
     Check(healthy.valid&&healthy.status=="Wardogs connected",(std::string("healthy capture rejected: ")+healthy.status).c_str());
     Check(healthy.slots==4&&healthy.players.size()==3,"roster size wrong or local player not excluded");
     Check(healthy.world==world&&healthy.controller==controller&&healthy.cameraManager==cameraManager&&healthy.cameraOffset==0x1560,
@@ -239,45 +241,87 @@ inline void DiscoveryChecks() {
     Check(TeamRelation(healthy.local,*pp1)==Relation::Friendly,"teammate misclassified");
     Check(TeamRelation(healthy.local,*pp2)==Relation::Enemy&&TeamRelation(healthy.local,*pp3)==Relation::Enemy,"enemy team misclassified");
 
-    const auto noBones=reader.Capture(false,1000,true,true);
+    const auto noBones=reader.Capture(TestPolicy(false),true,true);
     Check(noBones.valid&&noBones.players.size()==3,"capture without bones regressed");
     Check(std::none_of(noBones.players.begin(),noBones.players.end(),[](const Player& p){return p.hasBones;}),"bones present when disabled");
 
     // A transient read failure retains the previously captured player.
     mem.failAddress=one.state+Offsets::PlayerStatePawn;
-    const auto retained=reader.Capture(true,1000,true,true);
+    const auto retained=reader.Capture(TestPolicy(true),true,true);
     Check(retained.valid,"transient pawn read failure invalidated the frame");
     Check(find(retained,one.pawn)!=nullptr,"transient read failure dropped a known player instead of retaining it");
     mem.failAddress=0;
 
     // A transient faction-component failure carries the recently observed faction.
     mem.failAddress=two.factionComp+Offsets::FactionComponentFaction;
-    const auto carried=reader.Capture(true,1000,true,true);
+    const auto carried=reader.Capture(TestPolicy(true),true,true);
     const auto* c2=find(carried,two.pawn);
     Check(c2&&c2->factionId==FactionTagId(1),"recent faction information not carried across a read failure");
     mem.failAddress=0;
 
     {Memory broken=mem;broken.data.erase(base+Offsets::GWorld);
      Reader r(base,[&](auto a,auto d,auto n){return broken.Read(a,d,n);});
-     const auto f=r.Capture(true,1000,true,true);
+     const auto f=r.Capture(TestPolicy(true),true,true);
      Check(!f.valid&&f.status=="World read unavailable","missing world not reported");}
     {Memory broken=mem;broken.data.erase(controller+Offsets::CameraManager);
      Reader r(base,[&](auto a,auto d,auto n){return broken.Read(a,d,n);});
-     const auto f=r.Capture(true,1000,true,true);
+     const auto f=r.Capture(TestPolicy(true),true,true);
      Check(!f.valid&&f.status=="Camera unavailable: verify Wardogs build offsets","missing camera manager not reported");}
     {Memory broken=mem;broken.data.erase(playerArrayData);
      Reader r(base,[&](auto a,auto d,auto n){return broken.Read(a,d,n);});
-     const auto f=r.Capture(true,1000,true,true);
+     const auto f=r.Capture(TestPolicy(true),true,true);
      Check(!f.valid&&f.status=="Player array contents unavailable","missing player array not reported");}
 
     // World change on a live reader: caches reset, capture reports the wait,
     // and restoring the world recovers the full roster.
     PutAt(mem,base+Offsets::GWorld,world+0x1000000);
-    const auto moved=reader.Capture(true,1000,true,true);
+    const auto moved=reader.Capture(TestPolicy(true),true,true);
     Check(!moved.valid&&moved.status=="Waiting for local controller","world change not handled");
     PutAt(mem,base+Offsets::GWorld,world);
-    const auto recovered=reader.Capture(true,1000,true,true);
+    const auto recovered=reader.Capture(TestPolicy(true),true,true);
     Check(recovered.valid&&recovered.players.size()==3,"capture did not recover after world restore");
+
+    // Draw-policy diet in discovery: team check on, downed hidden. Friendly one,
+    // downed two and dead three are never drawn, so they get no skeleton and,
+    // once a previous scan classified them, no pose prefetch either.
+    {
+        DrawPolicy diet;diet.bones=true;diet.boneDistance=1000;diet.teamCheck=true;diet.showDowned=false;diet.healthBars=true;
+        DrawPolicy withDowned=diet;withDowned.showDowned=true;
+        std::vector<std::vector<Reader::Range>> batches;
+        Reader r(base,[&](auto a,auto d,auto n){return mem.Read(a,d,n);},[&](const auto& ranges){batches.push_back(ranges);});
+        auto touches=[&](const FakePlayer& f){
+            for(const auto& batch:batches)for(const auto& range:batch)
+                if((range.address<f.mesh+0xA40&&f.mesh<range.address+range.size)||(range.address<f.pose+0x10000&&f.pose<range.address+range.size))return true;
+            return false;
+        };
+        const auto first=r.Capture(withDowned,false,false);
+        Check(first.valid&&find(first,two.pawn)&&find(first,two.pawn)->hasBones,"downed enemy with showDowned must be posed");
+        Check(!find(first,one.pawn)->hasBones&&!find(first,three.pawn)->hasBones,"undrawn friendly or dead player was posed in discovery");
+        Check(touches(one)&&touches(three),"no previous scan: pose prefetch must stay unfiltered");
+        batches.clear();
+        const auto second=r.Capture(diet,false,false);
+        Check(second.valid&&second.players.size()==3,"policy discovery capture failed");
+        Check(std::none_of(second.players.begin(),second.players.end(),[](const Player& p){return p.hasBones;}),"undrawn players were posed in discovery");
+        Check(!touches(one)&&!touches(two)&&!touches(three),"discovery prefetched poses for undrawn players");
+    }
+    // Pose offsets survive a dead interval: posed, dead, alive again.
+    {
+        Reader r(base,[&](auto a,auto d,auto n){return mem.Read(a,d,n);});
+        PutLifeTag(mem,three,TagAlive);
+        const auto alive=r.Capture(TestPolicy(true),false,false);
+        const auto* a3=find(alive,three.pawn);
+        Check(a3&&a3->hasBones&&a3->motion&&a3->motion->poseOffset>=0&&a3->motion->componentTransform>=0,"revival scenario: initial pose missing");
+        PutLifeTag(mem,three,TagDead);
+        const auto dead=r.Capture(TestPolicy(true),false,false);
+        const auto* d3=find(dead,three.pawn);
+        Check(d3&&d3->dead&&!d3->hasBones,"dead player must not be posed");
+        Check(d3->motion->poseOffset==a3->motion->poseOffset&&d3->motion->componentTransform==a3->motion->componentTransform,"pose offsets lost while dead");
+        PutLifeTag(mem,three,TagAlive);
+        const auto back=r.Capture(TestPolicy(true),false,false);
+        const auto* b3=find(back,three.pawn);
+        Check(b3&&b3->hasBones&&b3->motion->poseOffset==a3->motion->poseOffset,"revived player not re-posed with carried offsets");
+        PutLifeTag(mem,three,TagDead);
+    }
 
     std::cout<<"PASS: discovery capture over mock memory (roster, names, life tags, weapons, squads, bones, retention, faction carry, failure paths, world change)\n";
 }

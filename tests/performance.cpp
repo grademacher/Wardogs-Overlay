@@ -10,6 +10,7 @@
 #include "DumperChecks.h"
 #include "AnchorsChecks.h"
 #include "BoneChecks.h"
+#include "PredictionChecks.h"
 
 using namespace Wardogs;
 static void Require(bool ok,const char* message){if(!ok)throw std::runtime_error(message);}
@@ -219,11 +220,13 @@ static void ReuseBenchmark(){
 }
 int main(){
     try{
-        Differential();PoseInterpolationChecks();RadarChecks();OptimizationTests::ProjectionChecks();OptimizationTests::BufferChecks();OptimizationTests::ProjectionBenchmark();
+        Differential();PoseInterpolationChecks();RadarChecks();OptimizationTests::ProjectionChecks();OptimizationTests::SinglePhaseChecks();OptimizationTests::PolicyChecks();OptimizationTests::ProjectionBenchmark();
         OptimizationTests::LifeChecks();OptimizationTests::RelationChecks();OptimizationTests::Utf8Checks();OptimizationTests::WeaponChecks();OptimizationTests::DiscoveryChecks();
         OptimizationTests::DumpTests::DumperChecks();
         OptimizationTests::AnchorsTests::AnchorsChecks();
         OptimizationTests::BoneTests::BoneChecks();
+        OptimizationTests::PredictionTests::PredictionChecks();
+        OptimizationTests::PredictionTests::PredictIntoChecks();
         ReuseChecks();ReuseBenchmark();
         for(int mode=0;mode<4;++mode)for(int trial=0;trial<3;++trial){
             std::cout<<"\nmode="<<mode<<" trial="<<trial;

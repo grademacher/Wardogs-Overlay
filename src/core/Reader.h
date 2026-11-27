@@ -318,6 +318,12 @@ struct Frame {
     // Only read failures, never confirmed removals or unknown life transitions.
     std::vector<Player> unreadPlayers;
     int identityRejects{},lifeRejects{};
+    // Steady-clock seconds (as Seconds()) at the midpoint of the capture's
+    // scatter read; 0 when unknown. The interpolation buffer stamps samples with it.
+    double captureTime{};
+    // Game world clock (Offsets::WorldClock) read in the same capture: the
+    // game frame the positions belong to. 0 when unread or implausible.
+    double gameTime{};
     int slots{};
     bool valid=false;
     bool resetVisual=false; // positively observed world/possession change
@@ -330,6 +336,36 @@ struct Frame {
     // unverified; pre-made squads also match by Guid (Player.squad).
     std::vector<std::uint64_t> squadMemberStates;
 };
+// What the ESP will actually draw. Readers use it to skip poses and health for
+// players that would be filtered out anyway.
+struct DrawPolicy {
+    bool bones=false;double boneDistance=0;bool teamCheck=true,squadOnEsp=true,showDowned=false,healthBars=false,squadPanel=false;
+};
+// Squad membership: shared Guid (pre-made squads, verified 2026-11-15) or
+// presence in the local squad component's member-state array (matchmade
+// squads, provisional signal logged via the 'squad N' metric).
+inline bool IsSquadMember(const Frame& frame,const Player& p){
+    const std::array<std::uint32_t,4> zero{};
+    if(frame.local.squad!=zero&&p.squad==frame.local.squad)return true;
+    return std::find(frame.squadMemberStates.begin(),frame.squadMemberStates.end(),p.state)!=frame.squadMemberStates.end();
+}
+inline bool PolicyDrawable(const Frame& frame,const Player& p,const DrawPolicy& policy) {
+    if(p.dead||(p.downed&&!policy.showDowned))return false;
+    if((p.position-frame.local.position).Length()/100>policy.boneDistance)return false;
+    return !policy.teamCheck||TeamRelation(frame.local,p)==Relation::Enemy||(policy.squadOnEsp&&IsSquadMember(frame,p));
+}
+inline bool WantsPose(const Frame& frame,const Player& p,const DrawPolicy& policy) {
+    return policy.bones&&PolicyDrawable(frame,p,policy);
+}
+inline bool WantsHealth(const Frame& frame,const Player& p,const DrawPolicy& policy) {
+    return (policy.healthBars&&PolicyDrawable(frame,p,policy))||(policy.squadPanel&&IsSquadMember(frame,p));
+}
+// True when the new policy can make a player newly wanted that earlier
+// captures skipped; shrinking the set needs no rescan.
+inline bool PolicyNeedsRescan(const DrawPolicy& before,const DrawPolicy& after) {
+    return before.teamCheck!=after.teamCheck||before.squadOnEsp!=after.squadOnEsp||before.showDowned!=after.showDowned||
+        before.bones!=after.bones||after.boneDistance>before.boneDistance;
+}
 inline bool Pointer(std::uint64_t p) { return p>=0x10000&&p<0x0000800000000000ULL; }
 inline void AppendUtf8(std::string& out,std::uint32_t c) {
     if (c<0x80) out.push_back(static_cast<char>(c));
@@ -437,7 +473,8 @@ public:
             if(Read(root+offset,t)&&t.Valid()) {out=t.translation;if(source) source->rootTransform=offset;return true;}
         return Read(root+Offsets::SceneRelativeLocation,out)&&out.Valid();
     }
-    Frame Capture(bool bones,double boneDistance,bool playerNames=false,bool weapons=false) {
+    Frame Capture(const DrawPolicy& policy,bool playerNames=false,bool weapons=false) {
+        const bool bones=policy.bones;const double boneDistance=policy.boneDistance;
         captureStarted_=std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
         Frame frame;
         std::uint64_t world{};
@@ -492,6 +529,16 @@ public:
         frame.slots=static_cast<int>(states.size());
         if(prefetch_) {
             std::vector<Range> ranges;
+            // Same filter as the ESP for pose prefetch, judged on the last scan's
+            // faction/life/squad. No usable previous entry: prefetch anyway (a
+            // stale miss only costs an on-demand read).
+            auto wantsPose=[&](std::uint64_t state,std::uint64_t actor,const Vector* position){
+                const auto it=previousPlayers_.find(state);
+                if(it==previousPlayers_.end()||it->second.player.pawn!=actor||captureStarted_-it->second.time>5) return true;
+                Player cached=it->second.player;
+                if(position) cached.position=*position;
+                return WantsPose(frame,cached,policy);
+            };
             for(auto state:states) if(Pointer(state)) ranges.push_back({state,0x600});
             prefetch_(ranges);ranges.clear();
             for(auto state:states) if(Pointer(state)) {
@@ -507,7 +554,7 @@ public:
                 if(auto root=Ptr(actor+Offsets::ActorRootComponent)) ranges.push_back({root,0x280});
                 if constexpr (Offsets::CurrentHealthVerified) if(auto vitality=Ptr(actor+Offsets::VitalityComponent)) ranges.push_back({vitality,0x180});
                 if(auto faction=Ptr(state+Offsets::PlayerStateFactionComponent)) ranges.push_back({faction,0x140});
-                if(bones) if(auto mesh=Ptr(actor+Offsets::MoverMesh)) ranges.push_back({mesh,0xA40});
+                if(bones&&wantsPose(state,actor,nullptr)) if(auto mesh=Ptr(actor+Offsets::MoverMesh)) ranges.push_back({mesh,0xA40});
             }
             prefetch_(ranges);
             ranges.clear();
@@ -523,7 +570,7 @@ public:
                 auto actor=Ptr(state+Offsets::PlayerStatePawn);
                 auto mesh=actor?Ptr(actor+Offsets::MoverMesh):0;
                 Vector position;
-                if(!mesh||!Position(actor,position)||(position-frame.local.position).Length()/100>boneDistance) continue;
+                if(!mesh||!Position(actor,position)||(position-frame.local.position).Length()/100>boneDistance||!wantsPose(state,actor,&position)) continue;
                 for(auto offset:{0xA18,0x630,0x620,0xA08}) {
                     Array pose;
                     if(Read(mesh+offset,pose)&&Pointer(pose.data)&&pose.count>=10&&pose.count<=1024&&pose.capacity>=pose.count) {
@@ -600,7 +647,7 @@ public:
                     CarryFaction(player,old);
                 }
             }
-            if(bones&&player.mesh&&(player.position-frame.local.position).Length()/100<=boneDistance)
+            if(player.mesh&&WantsPose(frame,player,policy))
                 player.hasBones=Skeleton(player,motion.get());
             if(bones&&!player.hasBones)if(auto it=previousPlayers_.find(state);it!=previousPlayers_.end()){
                 const auto& old=it->second.player;
