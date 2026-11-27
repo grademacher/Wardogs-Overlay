@@ -31,6 +31,7 @@
 #include "imgui.h"
 #include "imgui_impl_win32.h"
 #include "imgui_impl_dx11.h"
+#include "FuserColors.h"
 using Microsoft::WRL::ComPtr;
 enum ColorSlot {BoxColor,BoneColor,DistanceColor,NameColor,IndicatorColor,DownedColor,HealthHigh,HealthMid,HealthLow,OutlineColor,ValueColor,WeaponOther,WeaponSMG,WeaponPistol,WeaponSniper,WeaponMarksman,WeaponAssault,WeaponLMG,WeaponShotgun,WeaponLauncher,MapLonestar,MapValkyra,MapManticore,MapUnknown,SnaplineColor,GrenadeColor,SquadColor,ColorCount};
 static const char* colorLabels[ColorCount]={"Box","Skeleton","Distance","Player names","Indicator","Downed players","Health - high","Health - medium","Health - low","Outline","Player value","Weapon - Other","Weapon - SMG","Weapon - Pistol","Weapon - Sniper","Weapon - Marksman","Weapon - Assault","Weapon - LMG","Weapon - Shotgun","Weapon - Launcher","Map - Lonestar","Map - Valkyra","Map - Manticore","Map - Unknown","Snaplines","Grenades","Squad"};
@@ -49,7 +50,7 @@ struct Settings {
     int espToggleKey=0x75; // VK_F6; polled on the TARGET PC via the win32kbase key-state array
     std::array<ImVec4,ColorCount> colors{{
         {.39f,.86f,1,1},{.39f,.86f,1,1},{1,1,1,1},{1,1,1,1},{.39f,.86f,1,1},{1,.72f,.25f,1},
-        {.2f,.9f,.25f,1},{1,.85f,.1f,1},{1,.15f,.15f,1},{.008f,.008f,.008f,.9f},
+        {.2f,.9f,.25f,1},{1,.85f,.1f,1},{1,.15f,.15f,1},FuserColors::Outline,
         {.35f,1,.55f,1},{1,1,1,1},{.25f,.85f,1,1},{1,.85f,.35f,1},{1,.35f,.5f,1},{.8f,.55f,1,1},{.4f,1,.5f,1},{1,.6f,.2f,1},{.9f,.5f,.8f,1},{1,.3f,.2f,1}, {.15f,.6f,1,1},{1,.2f,.2f,1},{.15f,.9f,.3f,1},{.7f,.7f,.7f,1},{.39f,.86f,1.f,.75f},{1,.55f,.15f,1},
         {.25f,1,.55f,1}
     }};
@@ -101,6 +102,9 @@ static void SettingsFile(bool save) {
             wchar_t loaded[32];GetPrivateProfileStringW(L"Colors",colorKeys[i],value,loaded,32,configPath.c_str());
             wchar_t* end{};const auto packed=wcstoul(loaded,&end,16);
             if(wcslen(loaded)==8&&end&&!*end)settings.colors[i]=ImGui::ColorConvertU32ToFloat4(packed);
+            // Colors saved before the fuser fix (e.g. Outline=E6020202) are
+            // lifted so the swatch shows what the ESP actually draws.
+            settings.colors[i]=FuserColors::OverBlack(settings.colors[i]);
         }
     }
     auto number=[&](const wchar_t* key,int& value,int lo,int hi){
@@ -730,11 +734,9 @@ static bool Project(const Wardogs::ProjectionContext& projection,Wardogs::Vector
     double x{},y{};if(!projection.Project(v,x,y))return false;out={float(x),float(y)};return true;
 }
 static ImU32 PackedColor(ImVec4 color){
-    auto packed=ImGui::ColorConvertFloat4ToU32(color);
-    // Legacy from the color-key era: per-pixel alpha handles transparency now,
-    // but keep black outlines nudged off exact black so old captures compare equal.
-    if((packed&0x00FFFFFF)==0&&(packed&0xFF000000))packed|=0x00010101;
-    return packed;
+    // The HDMI fuser keys near-black out as transparent: lift every color so it
+    // survives once blended onto the black backdrop (FuserColors.h).
+    return ImGui::ColorConvertFloat4ToU32(FuserColors::OverBlack(color));
 }
 // Border rings around radar/map blips: the outline color default is near-black
 // at 0.9 alpha, which reads as "no border" on the premultiplied DComp chain.
@@ -1151,7 +1153,7 @@ static void DrawRadar(const Wardogs::Frame* frame,const Settings& opts,float wid
     auto draw=ImGui::GetBackgroundDrawList();
     const auto border=IM_COL32(117,149,176,230),grid=IM_COL32(117,149,176,95);
     draw->AddText({center.x-radius,center.y-radius-24},IM_COL32(225,235,245,255),"RADAR");
-    draw->AddCircleFilled(center,radius,IM_COL32(12,19,29,245),96);
+    draw->AddCircleFilled(center,radius,FuserColors::Packed(FuserColors::PanelBg),96);
     draw->AddCircle(center,radius,border,96,1.5f);
     draw->AddCircle(center,plotRadius*.5f,grid,64);
     draw->AddLine({center.x-plotRadius,center.y},{center.x+plotRadius,center.y},grid);
@@ -1237,7 +1239,7 @@ static void DrawSquadPanel(const Wardogs::Frame* frame,const Settings& opts,floa
     const ImVec2 pos=SquadPanelPos(opts,width,height,panelW,panelH);
     auto draw=ImGui::GetBackgroundDrawList();
     auto font=ImGui::GetFont();
-    draw->AddRectFilled(pos,{pos.x+panelW,pos.y+panelH},IM_COL32(12,19,29,225),6.f);
+    draw->AddRectFilled(pos,{pos.x+panelW,pos.y+panelH},FuserColors::Packed(FuserColors::PanelBg),6.f);
     draw->AddRect(pos,{pos.x+panelW,pos.y+panelH},IM_COL32(117,149,176,230),6.f,0,1.5f);
     draw->AddText(font,14.f,{pos.x+10,pos.y+7},IM_COL32(225,235,245,255),"SQUAD");
     char count[8];std::snprintf(count,sizeof(count),"%zu",members.size());
@@ -1371,6 +1373,7 @@ static bool Menu(const std::string& message,float hz){
                 if(ImGui::BeginPopup("ColorEditor")){
                     ImGui::TextUnformatted(colorLabels[i]);ImGui::SetNextItemWidth(230);
                     changed|=ImGui::ColorPicker4("##Picker",&edit.colors[i].x,ImGuiColorEditFlags_PickerHueWheel|ImGuiColorEditFlags_DisplayHex|ImGuiColorEditFlags_NoSidePreview|ImGuiColorEditFlags_NoOptions);
+                    edit.colors[i]=FuserColors::OverBlack(edit.colors[i]); // no near-black picks: the fuser would hide them
                     if(ImGui::Button("Reset this color")){edit.colors[i]=Settings{}.colors[i];changed=true;}
                     const auto pos=ImGui::GetWindowPos(),size=ImGui::GetWindowSize();
                     colorPopupBounds={LONG(pos.x),LONG(pos.y),LONG(pos.x+size.x),LONG(pos.y+size.y)};
@@ -1574,8 +1577,8 @@ int main(int argc,char** argv){
     ImGui::CreateContext();auto& io=ImGui::GetIO();io.IniFilename=nullptr;io.LogFilename=nullptr;
     ImGui::StyleColorsDark();auto& style=ImGui::GetStyle();
     style.WindowRounding=10;style.FrameRounding=4;style.WindowPadding={18,16};style.FramePadding={8,6};style.ItemSpacing={10,10};
-    style.Colors[ImGuiCol_WindowBg]={.045f,.06f,.085f,.98f};style.Colors[ImGuiCol_CheckMark]={.25f,.8f,1.f,1.f};
-    style.Colors[ImGuiCol_SliderGrab]={.25f,.8f,1.f,1.f};style.Colors[ImGuiCol_TitleBgActive]={.08f,.16f,.22f,1.f};
+    style.Colors[ImGuiCol_CheckMark]={.25f,.8f,1.f,1.f};style.Colors[ImGuiCol_SliderGrab]={.25f,.8f,1.f,1.f};
+    FuserColors::ApplyMenuStyle(style); // menu background was (11,15,22,.98): keyed out by the fuser
     wchar_t windowsDir[MAX_PATH];GetWindowsDirectoryW(windowsDir,MAX_PATH);
     auto font=std::filesystem::path(windowsDir)/L"Fonts"/L"segoeui.ttf";
     if(std::filesystem::exists(font))io.Fonts->AddFontFromFileTTF(font.string().c_str(),17.f);
@@ -1583,6 +1586,28 @@ int main(int argc,char** argv){
     ShowWindow(window,test&&!overlayTest?SW_HIDE:SW_SHOWNOACTIVATE);
     Log("Overlay running. Use borderless/windowed mode on the display containing this overlay.");
     double dirtyAt{},testStart=Seconds();int frames=0;bool captureOk=true;int backgroundMode=-1;
+    if(test){
+        // Fuser palette: nothing visible may be near-black (FuserColors.h).
+        const float level=FuserColors::MinLevel-1e-6f;
+        bool fuserOk=true;
+        for(int i=0;i<ImGuiCol_COUNT;++i){const auto c=style.Colors[i];
+            if(c.w>0.f&&FuserColors::Brightest(c)<level){fuserOk=false;Log("Fuser: style color %s is near-black",ImGui::GetStyleColorName(i));}}
+        // Fills drawn straight onto the backdrop: opaque, and channel by channel
+        // at least as bright as the radar fill the fuser was seen to keep.
+        const auto proven=FuserColors::Rgb(12,19,29);
+        auto atLeastProven=[&](ImVec4 c){return c.w>=1.f&&c.x>=proven.x-1e-6f&&c.y>=proven.y-1e-6f&&c.z>=proven.z-1e-6f;};
+        for(int i:{ImGuiCol_WindowBg,ImGuiCol_PopupBg,ImGuiCol_TitleBg,ImGuiCol_TitleBgActive,ImGuiCol_TitleBgCollapsed,ImGuiCol_MenuBarBg})
+            if(!atLeastProven(style.Colors[i])){fuserOk=false;Log("Fuser: window fill %s is not opaque fuser-safe",ImGui::GetStyleColorName(i));}
+        for(const auto& c:{FuserColors::PanelBg,FuserColors::Outline,FuserColors::TitleBg,FuserColors::TitleBgActive})if(!atLeastProven(c))fuserOk=false;
+        for(int i=0;i<ColorCount;++i){const auto c=Settings{}.colors[i],l=FuserColors::OverBlack(c);
+            if(c.x!=l.x||c.y!=l.y||c.z!=l.z){fuserOk=false;Log("Fuser: default color %s is near-black",colorLabels[i]);}}
+        // Saved pre-fix outline (E6020202 = 2,2,2 at 90%) must come out visible.
+        {const auto l=FuserColors::OverBlack(ImGui::ColorConvertU32ToFloat4(0xE6020202));
+         const auto px=ImGui::ColorConvertFloat4ToU32(l);const int a=int(px>>24);
+         for(int shift:{0,8,16})if((int((px>>shift)&0xFF)*a+254)/255<FuserColors::MinChannel){fuserOk=false;Log("Fuser: legacy outline still near-black (%08X)",px);break;}}
+        Log("%s: fuser-safe palette (brightest channel >= %d over the black backdrop)",fuserOk?"PASS":"FAIL",FuserColors::MinChannel);
+        captureOk=captureOk&&fuserOk;
+    }
     Wardogs::Frame frame; // reused across rendered frames so SampleInto/PredictInto retain vector capacity
     Wardogs::Frame rawRadar; // reused: raw radar frame with unread players restored
     FrameProfiler profiler;MotionView motionView;FreshnessTelemetry freshness;PredictionTrace predictionTrace;
