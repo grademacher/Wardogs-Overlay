@@ -178,7 +178,31 @@ class VisualMotion {
             // lone ahead update was never filtered and two outvoted four good
             // ones). A tie goes to the front line (alternate-frame staleness).
             std::array<Prediction::TimedPosition,HistoryUpdates> kept=rel;std::size_t n=count;
-            if(count>=3&&!Stepped()){
+            // Riding with us at vehicle speed: the offset from our reference
+            // barely moves, while world positions scatter by several cm (time
+            // stamps off by ~1 ms are 7 cm at 72 m/s, and a turning path
+            // curves), so the line test below finds no lines and filters
+            // nothing (live 2026-11-26: one 92 cm frame-off pilot update got
+            // through after the majority-line fix). When all but at most two
+            // offsets sit within 15 cm of their median, the rest are frame-off
+            // updates. Only above 15 m/s: on foot a player starting to move
+            // must never be held back as an outlier.
+            bool coMoving=false;
+            if(count>=4&&Prediction::Detail::Slope({fit.data(),count}).Length()>1500.){
+                std::array<double,HistoryUpdates> xs{},ys{},zs{};
+                for(std::size_t q=0;q<count;++q){xs[q]=rel[q].position.x;ys[q]=rel[q].position.y;zs[q]=rel[q].position.z;}
+                auto middle=[&](std::array<double,HistoryUpdates>& v){std::nth_element(v.begin(),v.begin()+count/2,v.begin()+count);return v[count/2];};
+                const Vector median{middle(xs),middle(ys),middle(zs)};
+                std::size_t inliers=0;for(std::size_t q=0;q<count;++q)if((rel[q].position-median).Length()<=15.)++inliers;
+                if(inliers>=3&&inliers+2>=count){
+                    coMoving=true;
+                    if(inliers<count){
+                        std::size_t m=0;for(std::size_t q=0;q<count;++q)if((rel[q].position-median).Length()<=15.)kept[m++]=rel[q];
+                        n=m;if(stale)*stale+=int(count-m);
+                    }
+                }
+            }
+            if(!coMoving&&count>=3&&!Stepped()){
                 const Vector travel=Prediction::Detail::Slope({fit.data(),count});
                 const double speed=travel.Length();
                 if(speed>100.){

@@ -490,6 +490,40 @@ inline void PredictIntoChecks() {
         }
         Check(worst<5.,"a pilot running a frame ahead on some captures was drawn off its seat");
     }
+    {   // the same pilot in a TURNING helicopter (live 2026-11-26, after the
+        // majority-line fix): the flight path curves by several cm over the
+        // fit window, so no straight pair of lines fits the world positions
+        // and a lone frame-off update got through (one 92 cm jump plus a
+        // phantom 7 m/s). Each capture's time stamp is also off by up to
+        // +-1 ms against when it was read (7 cm of travel at this speed; live
+        // steps along the path were -125/-63/-139 cm per capture), so world
+        // positions never sit within a couple of cm of a line. The pilot's
+        // offset from us shares that error and barely moves; that is what
+        // must reject it. 72 m/s on a 250 m radius, ~20 m/s^2.
+        VisualMotion m;std::mt19937 random(11);double worst=0;const double speed=7200.,radius=25000.;
+        m.SetFrameGrid(t0,.01);
+        const Vector eye{0,0,170},seat{27,-33,-53};
+        auto path=[&](double t){const double a=speed*(t-t0)/radius;return Vector{radius*std::sin(a),radius*(1-std::cos(a)),0};};
+        bool previousOff=false;
+        for(int i=0;i<=120;++i){
+            const double t=t0+i*.02; // ~50 Hz reads, stamped
+            const double read=t+(int(random()%21)-10)/10000.; // when the game state really was
+            Frame f=MovingFrame(t,true);
+            const Vector camera=path(read);
+            f.camera.location=camera;f.local.position=camera-eye;
+            const bool off=i>=8&&!previousOff&&random()%100<8;previousOff=off;
+            auto& p=f.players[0];p.position=(off?path(read+.012):camera)+seat; // a frame ahead on the curve
+            for(size_t b=0;b<22;++b)p.bones[b]=p.position+BoneOffset(b);
+            m.Push(std::move(f),t);
+            if(i<12)continue;
+            for(double hold:{.012,.03}){
+                const double target=t+hold;const Vector drawn=path(target);
+                Frame out;m.PredictInto(out,t+.002,target,&drawn);
+                worst=std::max(worst,(out.players[0].bones[5]-out.camera.location-(seat+BoneOffset(5))).Length());
+            }
+        }
+        Check(worst<8.,"a frame-off pilot update in a turning helicopter threw the pilot off its seat");
+    }
     {   // a seated passenger whose skeleton lags a frame on some captures and
         // whose pose goes unread for up to 60 ms at a time (live 2026-11-26: a
         // seat-mate drawn drifting 6.6 cm per frame toward the camera, a
