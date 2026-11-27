@@ -89,6 +89,7 @@ class VisualMotion {
     static constexpr double HoldStill=.030;
     // Newest captures whose camera-to-character offset is median-filtered.
     static constexpr std::size_t EyeSamples=7;
+    static constexpr double OnFootSpeed=800.; // our own speed (cm/s) below which players are predicted in world space
     // Distinct updates kept per point (the velocity fit uses the newest 4 of
     // the fresh ones; the stale filter judges all 6: with only 4 it misjudged
     // a helicopter passenger on ~2% of frames, live 2026-11-24).
@@ -521,7 +522,7 @@ public:
         // direction of travel (the game updates the camera after them), so the
         // true offset is the forward-most cluster along our own velocity, not
         // the majority; when we are not moving the clusters coincide.
-        Vector eye{},eyeForward{};bool fromLocal=false;double eyeTolerance=0;
+        Vector eye{},eyeForward{};bool fromLocal=false,worldSpace=false;double eyeTolerance=0;
         {
             std::array<Vector,EyeSamples> offsets{};std::array<Prediction::TimedPosition,EyeSamples> locals{};std::size_t k=0;
             for(auto it=samples_.rbegin();it!=samples_.rend()&&k<offsets.size();++it){
@@ -549,6 +550,15 @@ public:
                 const double frame=speed*(framePeriod_>.002?framePeriod_:1/60.);
                 eyeTolerance=frame>5.?std::max(5.,.3*frame):0.;
                 eyeForward=forward;
+                // On foot, players are predicted in world space. Offsets from
+                // our character exist for vehicles (a passenger beside us at
+                // 70 m/s); on foot they only add our own timing noise: our
+                // character's captured position is off by up to +-2 game frames
+                // of our travel against the camera (+-5 cm while strafing, live
+                // 2026-11-26), which moved even a player standing still. The
+                // live camera is precise, and a still player's world position
+                // is exactly still.
+                if(speed<OnFootSpeed){worldSpace=true;fromLocal=false;eyeTolerance=0;}
             }
         }
         stats.fromLocal=fromLocal;stats.eye=eye;
@@ -568,8 +578,10 @@ public:
         };
         {std::size_t k=0;for(auto it=samples_.rbegin();it!=samples_.rend()&&k<EyeSamples;++it,++k)if(!consistent(**it))++stats.inconsistent;}
         // Players are drawn at drawOrigin + predicted offset from the reference.
-        const Vector drawOrigin=fromLocal?viewCamera-eye:viewCamera;
-        auto referenceOf=[&](const Sample& sample){return fromLocal?sample.frame.local.position:sample.frame.camera.location;};
+        // World space: origin and references are zero, so "offsets" are world
+        // positions and the prediction is the player's own world path.
+        const Vector drawOrigin=worldSpace?Vector{}:fromLocal?viewCamera-eye:viewCamera;
+        auto referenceOf=[&](const Sample& sample){return worldSpace?Vector{}:fromLocal?sample.frame.local.position:sample.frame.camera.location;};
         auto predict=[&](Player& player,auto&& lookup)->bool {
             MergedFit root,pelvis;bool pelvisBroken=false;
             // posed: newest posed sample on the walk; backfill: the next older

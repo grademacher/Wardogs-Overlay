@@ -524,6 +524,36 @@ inline void PredictIntoChecks() {
         }
         Check(worst<8.,"a frame-off pilot update in a turning helicopter threw the pilot off its seat");
     }
+    {   // on foot, we strafe at 3 m/s past a player standing still (live
+        // 2026-11-26 video: the skeleton jumped within the body). Our own
+        // character's captured position is off by up to +-2 game frames of our
+        // travel against the camera (+-5 cm, trace), so placing the player
+        // relative to our character moved it with that noise. A still player
+        // must stay put: on foot, players are predicted in world space.
+        VisualMotion m;std::mt19937 random(5);double worst=0;const double speed=300.;
+        m.SetFrameGrid(t0,.01);
+        const Vector eye{0,0,160},standing{700,350,0};
+        for(int i=0;i<=80;++i){
+            const double t=t0+i*.02;
+            Frame f=MovingFrame(t,true);
+            const double off=(int(random()%5)-2)*.0105; // character read up to 2 frames off
+            const Vector camera{0,speed*(t-t0),160};
+            f.camera.location=camera;f.local.position=Vector{0,speed*(t-t0+off),0};
+            // Idle sway (aiming, breathing): never an exact repeat, so the
+            // player is predicted from its history like the live gunner.
+            const Vector sway{std::sin(t*6.)*1.,std::cos(t*5.)*1.,0};
+            auto& p=f.players[0];p.position=standing+sway;
+            for(size_t b=0;b<22;++b)p.bones[b]=p.position+BoneOffset(b);
+            m.Push(std::move(f),t);
+            if(i<10)continue;
+            for(double hold:{.012,.03}){
+                const double target=t+hold;const Vector drawn{0,speed*(target-t0),160};
+                Frame out;m.PredictInto(out,t+.002,target,&drawn);
+                worst=std::max(worst,(out.players[0].bones[5]-(standing+BoneOffset(5))).Length());
+            }
+        }
+        Check(worst<2.5,"our own movement on foot moved a player standing still");
+    }
     {   // a seated passenger whose skeleton lags a frame on some captures and
         // whose pose goes unread for up to 60 ms at a time (live 2026-11-26: a
         // seat-mate drawn drifting 6.6 cm per frame toward the camera, a
