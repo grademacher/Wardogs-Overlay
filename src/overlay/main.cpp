@@ -944,16 +944,17 @@ struct PredictionTrace {
 struct FreshnessTelemetry {
     double windowStart=0,ageSum=0;long long playerSum=0;int frames=0,capped=0,boundaries=0,cameraResets=0,cameraCapped=0,cameraAttempts=0,cameraBusy=0;
     std::vector<float> cameraSpans; // ms the camera was extrapolated, per predicted frame
-    void Add(const Wardogs::PredictStats& s){++frames;ageSum+=s.newestAgeMs;playerSum+=s.players;capped+=s.capped;boundaries+=s.boundaries;stale+=s.stale;}
+    void Add(const Wardogs::PredictStats& s){++frames;ageSum+=s.newestAgeMs;playerSum+=s.players;capped+=s.capped;boundaries+=s.boundaries;stale+=s.stale;inconsistent+=s.inconsistent;}
     long long stale=0; // updates left out as a frame behind their path (stale)
+    long long inconsistent=0; // newest captures whose camera and our character disagree (left out)
     void AddCameraSpan(double ms){if(ms>=0)cameraSpans.push_back(float(ms));}
     int liveFed=0,captureFed=0,clockStampedSeen=0,clockMismatchSeen=0;
     void Report(double now,int latencyMs,const Wardogs::Prediction::CameraPredictor& camera,int attempts,int busy,int liveSamples,int captureSamples,int clockStamped,int clockMismatch){
         if(!windowStart){windowStart=now;cameraResets=camera.resets;cameraCapped=camera.capped;cameraAttempts=attempts;cameraBusy=busy;liveFed=liveSamples;captureFed=captureSamples;clockStampedSeen=clockStamped;clockMismatchSeen=clockMismatch;return;}
         if(now-windowStart<15)return;
         const double age=frames?ageSum/frames:0;const int players=frames?int(std::lround(double(playerSum)/frames)):0;
-        Log("Freshness: comp %d ms | newest capture age %.1f ms | players %d | capped %d | boundaries %d | stale updates left out %.2f per frame | camera resets %d capped %d | camera reads %d skipped busy %d",
-            latencyMs,age,players,capped,boundaries,frames?double(stale)/frames:0.,camera.resets-cameraResets,camera.capped-cameraCapped,attempts-cameraAttempts,busy-cameraBusy);
+        Log("Freshness: comp %d ms | newest capture age %.1f ms | players %d | capped %d | boundaries %d | stale updates left out %.2f per frame | inconsistent captures %.2f of last 7 | camera resets %d capped %d | camera reads %d skipped busy %d",
+            latencyMs,age,players,capped,boundaries,frames?double(stale)/frames:0.,frames?double(inconsistent)/frames:0.,camera.resets-cameraResets,camera.capped-cameraCapped,attempts-cameraAttempts,busy-cameraBusy);
         // Camera extrapolation per frame: a large share of frames extrapolating
         // well past one game frame points at skipped reads as the drift source.
         if(!cameraSpans.empty()){
@@ -966,7 +967,7 @@ struct FreshnessTelemetry {
                 clockStamped-clockStampedSeen,clockMismatch-clockMismatchSeen);
             cameraSpans.clear();
         }
-        ageSum=0;playerSum=0;stale=0;frames=capped=boundaries=0;cameraResets=camera.resets;cameraCapped=camera.capped;cameraAttempts=attempts;cameraBusy=busy;liveFed=liveSamples;captureFed=captureSamples;clockStampedSeen=clockStamped;clockMismatchSeen=clockMismatch;windowStart=now;
+        ageSum=0;playerSum=0;stale=0;inconsistent=0;frames=capped=boundaries=0;cameraResets=camera.resets;cameraCapped=camera.capped;cameraAttempts=attempts;cameraBusy=busy;liveFed=liveSamples;captureFed=captureSamples;clockStampedSeen=clockStamped;clockMismatchSeen=clockMismatch;windowStart=now;
     }
 };
 static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,float height){

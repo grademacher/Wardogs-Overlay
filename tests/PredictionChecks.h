@@ -438,6 +438,30 @@ inline void PredictIntoChecks() {
         }
         Check(worst<1.,"majority camera lag moved the pilot off its seat");
     }
+    {   // our own character a frame AHEAD (live 2026-11-26 helicopter trace): the
+        // camera and the passenger agree, but on ~30% of captures our character
+        // already moved to the next frame (offset jumps of one frame of travel,
+        // 50-90 cm at 47-78 m/s). Such a capture must not move the passenger.
+        VisualMotion m;std::mt19937 random(91);double worst=0;int skipped=0;const double speed=7500.;
+        m.SetFrameGrid(t0,.01); // the game's 100 FPS frame grid, as the overlay learns it live
+        const Vector eye{0,0,170},seat{4,-40,-45};
+        for(int i=0;i<=60;++i){
+            const double t=t0+i*step;
+            Frame f=MovingFrame(t,true);
+            const Vector camera{speed*t,0,0};
+            f.camera.location=camera;
+            f.local.position=camera-eye+(random()%10<3?Vector{speed*.01,0,0}:Vector{}); // a frame ahead
+            auto& p=f.players[0];p.position=camera+seat;
+            for(size_t b=0;b<22;++b)p.bones[b]=p.position+BoneOffset(b);
+            m.Push(std::move(f),t);
+            if(i<8)continue;
+            const double target=t+.012;const Vector drawn{speed*target,0,0};
+            Frame out;skipped+=m.PredictInto(out,t+.002,target,&drawn).inconsistent;
+            worst=std::max(worst,(out.players[0].bones[5]-out.camera.location-(seat+BoneOffset(5))).Length());
+        }
+        Check(worst<1.,"our character a frame ahead moved the passenger off its seat");
+        Check(skipped>0,"inconsistent captures were not counted");
+    }
     {   // passenger updated only every other game frame (live 2026-11-24): on
         // odd frames it still holds the previous frame's position, one frame of
         // travel behind the helicopter. Captures land 1-3 frames apart, so some

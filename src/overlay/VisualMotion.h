@@ -19,7 +19,7 @@ namespace Wardogs {
 // player included).
 // fromLocal/eye: whether players were placed relative to our own character,
 // and the median camera-minus-character offset used.
-struct PredictStats { int players{}, capped{}, boundaries{}; double newestAgeMs{}; int walked{}; bool fromLocal{}; Vector eye; int stale{}; }; // stale: updates left out as a frame behind their path
+struct PredictStats { int players{}, capped{}, boundaries{}; double newestAgeMs{}; int walked{}; bool fromLocal{}; Vector eye; int stale{}; int inconsistent{}; }; // stale: updates left out as a frame behind their path
 // Live-test trace of one player's prediction internals (2026-11-24 helicopter
 // rubber-banding hunt). Filled only for the pawn PredictInto is asked to trace.
 struct PlayerTrace {
@@ -477,7 +477,7 @@ public:
         // direction of travel (the game updates the camera after them), so the
         // true offset is the forward-most cluster along our own velocity, not
         // the majority; when we are not moving the clusters coincide.
-        Vector eye{};bool fromLocal=false;
+        Vector eye{},eyeForward{};bool fromLocal=false;double eyeTolerance=0;
         {
             std::array<Vector,EyeSamples> offsets{};std::array<Prediction::TimedPosition,EyeSamples> locals{};std::size_t k=0;
             for(auto it=samples_.rbegin();it!=samples_.rend()&&k<offsets.size();++it){
@@ -497,9 +497,32 @@ public:
                 auto middle=[&](std::array<double,EyeSamples>& v){std::nth_element(v.begin(),v.begin()+n/2,v.begin()+n);return v[n/2];};
                 eye={middle(xs),middle(ys),middle(zs)};
                 fromLocal=true;
+                // 0.3 of a game frame of our own travel, at least 5 cm (head bob
+                // and stance changes move the eye offset by less). Well under
+                // half a frame: a newest character position a frame ahead also
+                // inflates the fitted speed this is scaled by.
+                // Below that floor a frame of travel is too small to see: off.
+                const double frame=speed*(framePeriod_>.002?framePeriod_:1/60.);
+                eyeTolerance=frame>5.?std::max(5.,.3*frame):0.;
+                eyeForward=forward;
             }
         }
         stats.fromLocal=fromLocal;stats.eye=eye;
+        // A capture whose camera-to-character offset is off the eye offset is
+        // internally inconsistent: its camera or our character is a frame off
+        // (live 2026-11-26 helicopter trace: our character a frame AHEAD of the
+        // camera and passengers on some captures, so every offset taken from it
+        // jumped by one frame of travel). Such captures are left out of the
+        // offset fits, like a missed read. Only the part along our direction
+        // of travel counts: a frame glitch lies along it, while crouching,
+        // going prone and head bob move the eye offset sideways or vertically.
+        auto consistent=[&](const Sample& sample){
+            if(!fromLocal||eyeTolerance<=0)return true;
+            const auto& f=sample.frame;
+            if(!f.local.position.Valid()||!f.camera.location.Valid())return true;
+            return std::abs((f.camera.location-f.local.position-eye).Dot(eyeForward))<=eyeTolerance;
+        };
+        {std::size_t k=0;for(auto it=samples_.rbegin();it!=samples_.rend()&&k<EyeSamples;++it,++k)if(!consistent(**it))++stats.inconsistent;}
         // Players are drawn at drawOrigin + predicted offset from the reference.
         const Vector drawOrigin=fromLocal?viewCamera-eye:viewCamera;
         auto referenceOf=[&](const Sample& sample){return fromLocal?sample.frame.local.position:sample.frame.camera.location;};
@@ -516,6 +539,7 @@ public:
                 const bool pelvisDone=pelvisBroken||pelvis.Full(sample.time)||(!pelvis.count&&!poseOpen);
                 if(root.Full(sample.time)&&pelvisDone&&(backfill||!poseOpen))break;
                 ++stats.walked;
+                if(!consistent(sample))continue;
                 bool missed=false;
                 const Player* found=lookup(sample,missed);
                 if(!found){if(missed)continue;boundary=true;break;}
