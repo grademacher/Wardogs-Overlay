@@ -304,6 +304,7 @@ public:
     // 0 while unknown) for predicting to the game frame on screen.
     void SetFrameGrid(double lastStart,double period) {frameStart_=lastStart;framePeriod_=period;}
     double FrameStartAtOrBefore(double t) const {return Prediction::FrameStartAtOrBefore(t,frameStart_,framePeriod_);}
+    void FrameGrid(double& start,double& period) const {start=frameStart_;period=framePeriod_;}
     // Newest capture and its sample time (nullptr when empty). The camera
     // block read in every capture also feeds the render-side camera predictor.
     const Frame* Newest(double& time) const {

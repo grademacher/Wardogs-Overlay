@@ -841,7 +841,8 @@ struct MotionView {
     // continuous time glided between those steps and showed as snapping when
     // panning, live 2026-11-24), up to MaxBack in the past.
     Wardogs::PredictStats Sample(const Wardogs::VisualMotion& motion,Wardogs::Frame& frame,double now,int latencyMs) {
-        const double target=motion.FrameStartAtOrBefore(now+latencyMs/1000.);
+        double gridStart{},gridPeriod{};motion.FrameGrid(gridStart,gridPeriod);
+        const double target=Wardogs::Prediction::FrameTarget(now+latencyMs/1000.,framePacer,gridStart,gridPeriod);
         trace={};lastSpanMs=-1;
         if(!hasCamera){lastStats=motion.PredictInto(frame,now,target,nullptr,tracePawn,&trace);return lastStats;}
         const auto predicted=camera.Predict(target); // fov from the latest reading
@@ -891,9 +892,11 @@ struct MotionView {
     // predictor already has (the case it exists for: ~30% of live reads skip
     // while that very capture holds the device).
     double fedCapture=0;int liveSamples=0,captureSamples=0;
+    // Game frame grid learned from the live camera reads (see FrameTarget).
+    Wardogs::Prediction::FramePacer framePacer;
     void Feed(double now,const Wardogs::Camera* live,double liveTime=0,const Wardogs::VisualMotion* motion=nullptr){
         auto add=[&](const Wardogs::Camera& c,double t){camera.Add(t,c);hasCamera=true;lastLive=std::max(lastLive,t);};
-        if(live){add(*live,liveTime);++liveSamples;}
+        if(live){add(*live,liveTime);++liveSamples;framePacer.Observe(liveTime);} // live reads are game-frame stamped
         if(motion){
             double t=0;const auto* newest=motion->Newest(t);
             if(newest&&newest->valid&&t>fedCapture){
@@ -1427,20 +1430,24 @@ static bool MotionTest(int latencyMs){
         // Camera truth checks only while the prediction span stays under MaxSpan
         // (beyond it extrapolation is capped by design) and not on the first tick
         // after reads resume (a single sample predicts no motion yet).
+        // The frame-matched target: live reads here are stamped on the render
+        // ticks, so that is the learned game frame grid.
+        double gridStart{},gridPeriod{};motion.FrameGrid(gridStart,gridPeriod);
+        const double target=Wardogs::Prediction::FrameTarget(now+latencyMs/1000.,view.framePacer,gridStart,gridPeriod);
         const double gap=now-lastLive;
         const bool fallback=gap>Wardogs::Prediction::MaxSpan+.005;
         const bool settled=gap+latencyMs/1000.<Wardogs::Prediction::MaxSpan-.002&&tick!=660;
         if(fallback){
             const auto* snapshot=motion.Latest(now);
             // No live camera: the captures' own camera readings are extrapolated.
-            if(!snapshot||std::abs(f.camera.location.y-truth(now+latencyMs/1000.))>1e-3)return false;
+            if(!snapshot||std::abs(f.camera.location.y-truth(target))>1e-3)return false;
             ++fallbacks;
         } else if(settled){
             double x{},y{};if(!Wardogs::Project(f.camera,p.position,1920,1080,x,y))return false;
             if(std::abs(x-384)>1.)return false;
             // The camera must sit on the truth at now+latency (so x is not
             // trivially 384 from two stale views).
-            if(std::abs(f.camera.location.y-truth(now+latencyMs/1000.))>1e-3)return false;
+            if(std::abs(f.camera.location.y-truth(target))>1e-3)return false;
         }
         // The first player advances every frame, except while live camera reads are missing: players are placed around
         // the camera the frame is drawn from, so once that camera's extrapolation

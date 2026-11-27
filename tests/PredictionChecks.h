@@ -112,6 +112,24 @@ inline void GameClockChecks() {
         Check(std::abs(Prediction::FrameStartAtOrBefore(last-.003,last,period)-(last-period))<1e-9,"a past target must snap to its own frame");
         Check(Prediction::FrameStartAtOrBefore(7.,0,period)==7.&&Prediction::FrameStartAtOrBefore(7.,last,0)==7.,"no grid must leave the target alone");
     }
+    {   // captures landing exactly every second frame teach the capture loop a
+        // two-frame "frame" (live 2026-11-26: 20 ms at 100 FPS, players drawn in
+        // 20 ms steps); the camera reads see every frame, and their grid wins.
+        const double frame=.01;
+        Prediction::FramePacer captures,camera;
+        for(int k=0;k<40;++k)captures.Observe(200.+2*k*frame);
+        for(int k=0;k<60;++k)if(k%5!=3)camera.Observe(200.+k*frame); // a few reads skipped
+        Check(captures.Ready()&&std::abs(captures.Period()-2*frame)<1e-6,"test premise: every-second-frame captures learn a two-frame period");
+        Check(camera.Ready()&&std::abs(camera.Period()-frame)<1e-6,"camera reads must learn the real frame");
+        int steps=0;double previous=-1;
+        for(int i=0;i<20;++i){
+            const double target=Prediction::FrameTarget(200.5+i*frame+.003,camera,captures.LastStart(),captures.Period());
+            if(previous>=0&&std::abs(target-previous-frame)<1e-6)++steps;previous=target;
+        }
+        Check(steps==19,"prediction targets must step every game frame, not every capture");
+        Prediction::FramePacer none;
+        Check(std::abs(Prediction::FrameTarget(200.503,none,captures.LastStart(),captures.Period())-200.5)<1e-6,"without camera frames the capture grid must be used");
+    }
     std::cout<<"PASS: game clock mapping (convergence, jump reset, window, invalid input, capture classification, frame pacing)\n";
 }
 inline void PredictionChecks() {

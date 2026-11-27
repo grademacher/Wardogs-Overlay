@@ -106,6 +106,14 @@ private:
     double last_{},period_{};
 };
 
+// The prediction target for time t: the start of the game frame in effect,
+// on the grid learned from the live camera reads when it is ready, else on the
+// capture loop's grid. Camera reads run at ~100+ Hz and see one-frame gaps;
+// captures landing exactly every second frame (60 Hz setting, reads fast
+// enough to always make it, live 2026-11-26) only ever show two-frame gaps,
+// so the capture loop learns a 20 ms "frame" at 100 FPS and every moving
+// player was drawn in 20 ms steps. (Defined below FrameStartAtOrBefore.)
+
 // The start of the game frame in effect at time t, on a grid of frames of
 // 'period' through 'frameStart'. The game image steps once per frame, so the
 // overlay predicts for that frame's start rather than a continuous t (gliding
@@ -114,6 +122,10 @@ private:
 inline double FrameStartAtOrBefore(double t,double frameStart,double period){
     if(!(period>.002)||!(frameStart>0)||!std::isfinite(t))return t;
     return frameStart+std::floor((t-frameStart)/period+1e-9)*period;
+}
+inline double FrameTarget(double t,const FramePacer& cameraFrames,double captureFrameStart,double capturePeriod){
+    if(cameraFrames.Ready())return FrameStartAtOrBefore(t,cameraFrames.LastStart(),cameraFrames.Period());
+    return FrameStartAtOrBefore(t,captureFrameStart,capturePeriod);
 }
 
 // Maps the game's world clock onto our steady clock (Seconds()). Each
