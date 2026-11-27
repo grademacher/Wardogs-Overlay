@@ -4,7 +4,7 @@
 #include <unordered_set>
 
 namespace MapDiagnostic {
-inline constexpr std::uint64_t ObjectsRva=0xD210660; // live-verified 2026-11-16 via --find-anchors after hotfix (was 0xD1F4660; uniform +0x1C000 data slide)
+inline constexpr std::uint64_t ObjectsRva=0xD220560; // live-verified 2026-11-26 via --find-anchors after a game update (was 0xD210660; +0xFF00 slide); 376100 objects, 371/371 sampled names
 struct Candidate {std::uint64_t address{},type{};std::uint32_t name{};std::string className;bool model{};};
 inline bool TargetClass(const std::string& name) {
     return name=="WDUITacticalMapViewModel"||name=="WDUITacticalMapWidget"||name=="WDUIMapWidget";

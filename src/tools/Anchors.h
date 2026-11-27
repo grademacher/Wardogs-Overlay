@@ -787,20 +787,24 @@ inline Result FindAnchors(Reader& reader,std::uint64_t base,std::uint64_t gnames
     }
 
     // 4. GWorld/GEngine via live instances (reflection already verified).
+    // Every World is kept: the first one in the object array is the class
+    // default object (Default__World), which no global points to (live
+    // 2026-11-26: taking only the first World found no GWorld in a match).
+    std::vector<std::uint64_t> worlds;
     reflection.ForEachObject([&](std::uint64_t object,std::uint64_t,std::uint32_t) {
-        if(result.worldInstance&&result.engineInstance) return;
         const auto className=reflection.ClassName(object);
-        if(!result.worldInstance&&className=="World") result.worldInstance=object;
+        if(className=="World"&&worlds.size()<64) worlds.push_back(object);
         if(!result.engineInstance&&className=="GameEngine") result.engineInstance=object;
     },progress);
+    if(!worlds.empty()) result.worldInstance=worlds.front();
     if(!result.worldInstance) {
         log("No live World instance found (main menu?). GWorld/GEngine scan skipped; enter a match and re-run.");
         return result;
     }
     {
         char line[160];
-        std::snprintf(line,sizeof(line),"Live instances: World 0x%llX%s",
-            static_cast<unsigned long long>(result.worldInstance),
+        std::snprintf(line,sizeof(line),"Live instances: %zu World(s), first 0x%llX%s",
+            worlds.size(),static_cast<unsigned long long>(result.worldInstance),
             result.engineInstance?"":" (no GameEngine found)");
         log(line);
     }
@@ -832,8 +836,12 @@ inline Result FindAnchors(Reader& reader,std::uint64_t base,std::uint64_t gnames
             for(auto [lo,hi]:excluded) if(va>=lo&&va<hi) return true;
             return false;
         };
-        for(auto rva:ValueScan(buffer,section.rva,result.worldInstance))
-            if(!inObjects(rva)&&ValidateWorldChain(reader,base,rva)) result.gworld.push_back(rva);
+        for(auto world:worlds)
+            for(auto rva:ValueScan(buffer,section.rva,world))
+                if(!inObjects(rva)&&ValidateWorldChain(reader,base,rva)) {
+                    if(result.gworld.empty()) result.worldInstance=world; // the World a global really points to
+                    result.gworld.push_back(rva);
+                }
         if(result.engineInstance)
             for(auto rva:ValueScan(buffer,section.rva,result.engineInstance)) {
                 if(inObjects(rva)) continue;
