@@ -133,6 +133,10 @@ public:
     static constexpr std::size_t PoseByteCap=1024*1024;
     // Captures where PoseByteCap dropped poses; the worker logs and resets it.
     int poseBudgetHits{};
+    // Pose diagnostics for the Reader log (reset by the caller): poses wanted,
+    // poses built, and wanted poses lost because the bone array's header moved
+    // (the player stays unposed for that capture while the new header is cached).
+    int posesWanted{},posesBuilt{},poseHeaderMoves{};
     MotionReader(std::uint64_t base,Reader::ReadFn read,Reader::PrefetchFn prefetch,std::function<double()> sampledAt={}):read_(std::move(read)),prefetch_(std::move(prefetch)),sampledAt_(std::move(sampledAt)),base_(base){}
     Frame Capture(const Frame& seed,const DrawPolicy& policy) {
         if(!seed.valid||!seed.local.motion||!Pointer(seed.controller)||!Pointer(seed.cameraManager)||seed.cameraOffset<0) return {};
@@ -327,6 +331,7 @@ public:
         }
         for(size_t i=0;i<frame.players.size();++i) {
             if(!plans_[i].pose)continue;
+            ++posesWanted;
             auto& p=frame.players[i];const auto& source=*p.motion;
             Array header{};
             // An unread header proves nothing about the cache: keep it.
@@ -340,6 +345,7 @@ public:
                     if(entry!=poseCache_.end())poseCache_.erase(entry);
                     continue;
                 }
+                if(entry!=poseCache_.end()&&entry->second.mesh==p.mesh)++poseHeaderMoves;
                 auto& cache=poseCache_[p.pawn];cache.mesh=p.mesh;cache.array=header;cache.poseOffset=source.poseOffset;
                 PoseIndices(source,header,cache.indices);
                 continue; // transforms for this header arrive next capture
@@ -371,7 +377,7 @@ public:
             }
             const double spine=(p.bones[0]-p.bones[5]).Length();
             p.hasBones=p.boneValid[0]&&p.boneValid[1]&&p.boneValid[2]&&p.boneValid[5]&&spine>=15&&spine<=200;
-            if(p.hasBones)poseMarks_[p.pawn]={p.position,0};
+            if(p.hasBones){poseMarks_[p.pawn]={p.position,0};++posesBuilt;}
         }
         frame.status="Wardogs motion stream";return frame;
     }

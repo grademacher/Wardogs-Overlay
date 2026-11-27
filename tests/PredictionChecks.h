@@ -462,6 +462,35 @@ inline void PredictIntoChecks() {
         Check(worst<1.,"our character a frame ahead moved the passenger off its seat");
         Check(skipped>0,"inconsistent captures were not counted");
     }
+    {   // a seated passenger whose skeleton lags a frame on some captures and
+        // whose pose goes unread for up to 60 ms at a time (live 2026-11-26: a
+        // seat-mate drawn drifting 6.6 cm per frame toward the camera, a
+        // phantom 3-6 m/s relative velocity from a short, irregular pose
+        // history with a frame-off update in it). The drawn frame may be up to
+        // 60 ms past the newest pose.
+        VisualMotion m;std::mt19937 random(23);double worst=0;const double speed=7500.;
+        m.SetFrameGrid(t0,.01);
+        const Vector eye{0,0,170},seat{-11,72,-60};
+        for(int i=0;i<=80;++i){
+            const double t=t0+i*step;
+            Frame f=MovingFrame(t,true);
+            const Vector camera{speed*t,0,0};
+            f.camera.location=camera;f.local.position=camera-eye;
+            const bool behind=i>=8&&random()%10<2,unposed=i>=8&&random()%10<3;
+            auto& p=f.players[0];p.position=camera+seat;
+            const Vector pelvisAt=p.position-(behind?Vector{speed*.01,0,0}:Vector{});
+            for(size_t b=0;b<22;++b)p.bones[b]=pelvisAt+BoneOffset(b);
+            if(unposed){p.hasBones=false;p.boneValid.fill(false);}
+            m.Push(std::move(f),t);
+            if(i<12)continue;
+            for(double hold:{.012,.04,.06}){
+                const double target=t+hold;const Vector drawn{speed*target,0,0};
+                Frame out;m.PredictInto(out,t+.002,target,&drawn);
+                worst=std::max(worst,(out.players[0].bones[5]-out.camera.location-(seat+BoneOffset(5))).Length());
+            }
+        }
+        Check(worst<10.,"a frame-late, sparsely posed passenger drifted off its seat");
+    }
     {   // passenger updated only every other game frame (live 2026-11-24): on
         // odd frames it still holds the previous frame's position, one frame of
         // travel behind the helicopter. Captures land 1-3 frames apart, so some

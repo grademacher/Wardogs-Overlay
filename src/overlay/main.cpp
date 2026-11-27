@@ -370,9 +370,9 @@ static void Worker() {
                 // Publish one immutable snapshot; the render loop copies only the pointer.
                 {std::lock_guard lock(stateMutex);history=std::make_shared<const Wardogs::VisualMotion>(motion);readHz=float(readHzEma);}
                 if(report){
-                    Log("Reader: %.1f Hz | fresh players %zu | discovery %.0f ms | scatter batches %d / descriptors %d / bytes %zu / misses %d | cycle %.0f ms / work %.0f ms | pose cap hits %d",
-                        readHzEma,count,cost,memory.batches,memory.descriptors,memory.bytes,memory.failures,cycleMsEma,workMsEma,reader.poseBudgetHits);
-                    reader.poseBudgetHits=0;
+                    Log("Reader: %.1f Hz | fresh players %zu | discovery %.0f ms | scatter batches %d / descriptors %d / bytes %zu / misses %d | cycle %.0f ms / work %.0f ms | pose cap hits %d | poses built %d of %d wanted, lost to bone-array moves %d",
+                        readHzEma,count,cost,memory.batches,memory.descriptors,memory.bytes,memory.failures,cycleMsEma,workMsEma,reader.poseBudgetHits,reader.posesBuilt,reader.posesWanted,reader.poseHeaderMoves);
+                    reader.poseBudgetHits=reader.posesBuilt=reader.posesWanted=reader.poseHeaderMoves=0;
                     if(const auto line=steps.Report();!line.empty())Log("Player steps (root): %s",line.c_str());
                     if(const auto line=pelvisSteps.Report();!line.empty())Log("Player steps (pelvis): %s",line.c_str());
                     if(const auto line=desync.Report();!line.empty())Log("Root/pose updates: %s",line.c_str());
@@ -850,13 +850,19 @@ struct MotionView {
         if(frame.valid)frame.camera=predicted;
         return stats;
     }
+    // Nearest posed player within 10 m, sticky: the current one is kept while it
+    // stays posed and in range unless another is under 60% of its distance (the
+    // nearest flipped between three helicopter passengers every few frames,
+    // live 2026-11-26, so no single player's history could be read).
     void PickTracePawn(const Wardogs::Frame& frame){
-        tracePawn=0;double best=1000.;
+        std::uint64_t nearest=0;double best=1000.,current=-1;
         for(const auto& p:frame.players){
             if(!p.hasBones||!p.boneValid[5])continue;
             const double d=(p.bones[5]-frame.camera.location).Length();
-            if(d<best){best=d;tracePawn=p.pawn;}
+            if(p.pawn==tracePawn&&d<1000.)current=d;
+            if(d<best){best=d;nearest=p.pawn;}
         }
+        if(current<0||best<current*.6)tracePawn=nearest;
     }
     // live: a real camera read completed at liveTime, or nullptr when none this
     // frame (rate-limited or failed); prediction then continues from existing
@@ -890,7 +896,7 @@ struct MotionView {
 // and pelvis), so raw_rel = raw pelvis - raw camera shows whether the game's
 // data itself jumps; pred_rel = drawn pelvis - drawn camera is what is shown.
 struct PredictionTrace {
-    std::FILE* file=nullptr;long rows=0;static constexpr long MaxRows=30000;
+    std::FILE* file=nullptr;long rows=0;static constexpr long MaxRows=120000; // ~20 min at 100 Hz
     ~PredictionTrace(){if(file)std::fclose(file);}
     void Write(const std::filesystem::path& path,double now,int latencyMs,const Wardogs::Frame& frame,const MotionView& view,
                const Wardogs::VisualMotion& motion,bool live,double liveTime,double liveGameTime){
@@ -899,7 +905,7 @@ struct PredictionTrace {
         if(!file){
             file=_wfopen(path.c_str(),L"w");
             if(!file)return;
-            std::fprintf(file,"now,comp_ms,live,live_t,live_game,"
+            std::fprintf(file,"now,pawn,cap_posed,comp_ms,live,live_t,live_game,"
                 "cam_x,cam_y,cam_z,cam_pitch,cam_yaw,cam_latest_t,cam_last_read,cam_span_ms,cam_still,cam_vx,cam_vy,cam_vz,cam_yaw_rate,"
                 "cap_t,cap_cam_x,cap_cam_y,cap_cam_z,cap_pelvis_x,cap_pelvis_y,cap_pelvis_z,"
                 "posed,anchored,boundary,pelvis_broken,untrusted,root_n,pelvis_n,root_t,root_seen,pelvis_t,pelvis_seen,"
@@ -918,14 +924,14 @@ struct PredictionTrace {
         const auto rawRel=capOk?capPelvis-capCam:Wardogs::Vector{};
         const auto rawRelLocal=capOk?capPelvis-capLocal:Wardogs::Vector{};
         const auto predRel=t.predictedPelvis-frame.camera.location;
-        std::fprintf(file,"%.6f,%d,%d,%.6f,%.6f,"
+        std::fprintf(file,"%.6f,%llx,%d,%d,%d,%.6f,%.6f,"
             "%.2f,%.2f,%.2f,%.4f,%.4f,%.6f,%.6f,%.2f,%d,%.1f,%.1f,%.1f,%.2f,"
             "%.6f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,"
             "%d,%d,%d,%d,%d,%d,%d,%.6f,%.6f,%.6f,%.6f,"
             "%.2f,%.2f,%.2f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,"
             "%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,"
             "%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%d,%.2f,%.2f,%.2f\n",
-            now,latencyMs,live?1:0,liveTime,liveGameTime,
+            now,static_cast<unsigned long long>(view.tracePawn),capOk?1:0,latencyMs,live?1:0,liveTime,liveGameTime,
             frame.camera.location.x,frame.camera.location.y,frame.camera.location.z,frame.camera.rotation.x,frame.camera.rotation.y,
             cam.LatestTime(),cam.LastRead(),cam.LastSpan()*1000.,cam.LastStill()?1:0,cam.LastVelocity().x,cam.LastVelocity().y,cam.LastVelocity().z,cam.LastAngular().y,
             capTime,capCam.x,capCam.y,capCam.z,capPelvis.x,capPelvis.y,capPelvis.z,
