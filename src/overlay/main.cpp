@@ -179,6 +179,9 @@ static void MapWorker(std::uint64_t base,std::stop_token stop){
 // (the game itself when it maps win32kbase, otherwise that session's csrss).
 // Set when the worker flips settings.esp; the render loop persists the ini.
 static std::atomic<bool> espTogglePersist{false};
+// Set by either ESP toggle (F6 or the target-PC key); the render loop then
+// logs every player near you on the radar (see LogNearbyRadar).
+static std::atomic<bool> radarDumpRequested{false};
 static void KeyWorker(DWORD gamePid,std::stop_token stop){
     Dma::transferThreadName="hotkey";
     std::uint64_t modBase=0;
@@ -226,6 +229,7 @@ static void KeyWorker(DWORD gamePid,std::stop_token stop){
                 if(down&&!held){
                     {std::lock_guard lock(stateMutex);settings.esp=!settings.esp;}
                     espTogglePersist=true;
+                    radarDumpRequested=true;
                     Log("ESP %s (target-PC key 0x%02X)",GetSettings().esp?"enabled":"disabled",vk);
                 }
                 held=down;
@@ -1144,6 +1148,51 @@ static ImVec2 RadarCenter(const Settings& opts,float width,float height,float ra
     return {24.f+radius+std::max(0.f,width-48.f-2*radius)*(opts.radarX/100.f),
             48.f+radius+std::max(0.f,height-72.f-2*radius)*(opts.radarY/100.f)};
 }
+// Radar dump on each ESP toggle (2026-12-03 stray red dot under the player
+// with no enemy in sight): every player within 25 m horizontally of you, from
+// the same frame the radar just drew. The radar is flat, so dz tells a player
+// on another floor apart from a bad entry. Flags for the bad-entry cases:
+// retained = kept from an earlier roster scan after a failed read; restored =
+// not in the newest capture, filled in from an older sample; self = shares
+// your player state or root component (you counted as a second player).
+static void LogNearbyRadar(const Wardogs::Frame* frame,const Wardogs::VisualMotion& motion,const Settings& opts){
+    if(!frame||!frame->valid||!frame->local.position.Valid()){Log("Radar dump: no radar frame");return;}
+    constexpr double Range=2500.; // cm
+    const auto& local=frame->local;
+    double newestTime=0;const auto* newest=motion.Newest(newestTime);
+    auto inNewest=[&](const Wardogs::Player& p){
+        if(!newest)return false;
+        for(const auto& q:newest->players)if(q.pawn==p.pawn&&q.state==p.state)return true;
+        return false;};
+    const auto localRoot=local.motion?local.motion->root:0;
+    int enemies=0,shown=0;
+    for(const auto& p:frame->players){
+        const bool squad=opts.squadRadar&&IsSquadMember(*frame,p);
+        if(squad?!p.dead:Wardogs::Radar::Visible(*frame,p,opts.radarDowned))++shown;
+        if(Wardogs::TeamRelation(local,p)==Wardogs::Relation::Enemy)++enemies;
+    }
+    Log("Radar dump: you at (%.0f, %.0f, %.0f) pawn %llx state %llx downed %d | players %d, enemies %d, on radar %d, range %d m%s",
+        local.position.x,local.position.y,local.position.z,static_cast<unsigned long long>(local.pawn),static_cast<unsigned long long>(local.state),
+        local.downed?1:0,int(frame->players.size()),enemies,shown,opts.radarRange,opts.radarSmoothing?" (smoothed)":" (latest)");
+    int nearby=0;
+    for(const auto& p:frame->players){
+        const auto d=p.position-local.position;
+        const double flat=std::hypot(d.x,d.y);
+        if(flat>Range)continue;
+        ++nearby;
+        const bool squad=opts.squadRadar&&IsSquadMember(*frame,p);
+        const bool drawn=squad?!p.dead:Wardogs::Radar::Visible(*frame,p,opts.radarDowned);
+        const auto rel=Wardogs::TeamRelation(local,p);
+        const bool self=(local.state&&p.state==local.state)||(localRoot&&p.motion&&p.motion->root==localRoot);
+        Log("  %s %.1f m (dx %.1f dy %.1f dz %+.1f m) | %s%s | life %d downed %d dead %d health %d | visible %d bones %d | pawn %llx state %llx faction %u team %d | retained %d restored %d self %d",
+            drawn?(squad?"SQUAD":p.downed?"DOWNED":"RED"):"hidden",flat/100.,d.x/100.,d.y/100.,d.z/100.,
+            rel==Wardogs::Relation::Enemy?"enemy":rel==Wardogs::Relation::Friendly?"friendly":"unknown",squad?" squad":"",
+            p.lifeKind,p.downed?1:0,p.dead?1:0,p.health,p.visible,p.hasBones?1:0,
+            static_cast<unsigned long long>(p.pawn),static_cast<unsigned long long>(p.state),p.factionId,p.team,
+            p.retained?1:0,inNewest(p)?0:1,self?1:0);
+    }
+    if(!nearby)Log("  nobody within %.0f m",Range/100.);
+}
 static void DrawRadar(const Wardogs::Frame* frame,const Settings& opts,float width,float height){
     if(!opts.radar)return;
     const float size=std::min(float(opts.radarSize),std::min(width-48.f,height-100.f));
@@ -1626,7 +1675,7 @@ int main(int argc,char** argv){
             // Same flag as the menu 'Enabled' checkbox, persisted via dirtyAt.
             if(f6&&!f6Held){
                 {std::lock_guard lock(stateMutex);settings.esp=!settings.esp;}
-                dirtyAt=Seconds();Log("ESP %s (F6 quick-toggle)",GetSettings().esp?"enabled":"disabled");
+                dirtyAt=Seconds();Log("ESP %s (F6 quick-toggle)",GetSettings().esp?"enabled":"disabled");radarDumpRequested=true;
             }
             deleteHeld=del;endHeld=end;f6Held=f6;
         }
@@ -1693,6 +1742,7 @@ int main(int argc,char** argv){
         if(!test&&!renderSettings.radarSmoothing)radarFrame=snapshots->LatestInto(rawRadar,renderNow)?&rawRadar:nullptr;
         stageStart=Clock::now();
         DrawRadar(radarFrame,renderSettings,io.DisplaySize.x,io.DisplaySize.y);
+        if(!test&&radarDumpRequested.exchange(false))LogNearbyRadar(radarFrame,*snapshots,renderSettings);
         DrawSquadPanel(radarFrame,renderSettings,io.DisplaySize.x,io.DisplaySize.y);
         profiler.Add(FrameProfiler::RadarStage,stageStart);
         stageStart=Clock::now();

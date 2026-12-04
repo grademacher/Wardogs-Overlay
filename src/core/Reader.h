@@ -248,6 +248,9 @@ struct Player {
     int weaponStatus{};
     double playerValue=-1;
     bool downed=false,dead=false,hasBones=false;
+    // Kept from the previous roster scan because this scan's read of the
+    // player failed (Reader::Read retain); diagnostics only.
+    bool retained=false;
     std::shared_ptr<const MotionSource> motion;
     std::uint64_t lifeAddress{};
     std::uint64_t vitality{};
@@ -589,7 +592,7 @@ public:
         std::erase_if(previousPlayers_,[&](const auto& entry){return !present.contains(entry.first)||captureStarted_-entry.second.time>5;});
         auto retain=[&](std::uint64_t state){
             auto it=previousPlayers_.find(state);
-            if(it!=previousPlayers_.end()&&it->second.player.pawn!=pawn)frame.players.push_back(it->second.player);
+            if(it!=previousPlayers_.end()&&it->second.player.pawn!=pawn){frame.players.push_back(it->second.player);frame.players.back().retained=true;}
         };
         for(auto state:states) {
             if(!Pointer(state)) continue;
