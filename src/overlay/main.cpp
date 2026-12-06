@@ -23,8 +23,8 @@
 #include "core/Console.h"
 #include "core/Dma.h"
 #include "overlay/MotionReader.h"
-#include "overlay/VisualMotion.h"
-#include "overlay/MotionDiagnostics.h"
+#include "overlay/RawMotion.h"
+#include "overlay/ReadChannel.h"
 #include "overlay/MapOverlay.h"
 #include "overlay/Radar.h"
 #include "core/ActorArray.h"
@@ -39,14 +39,12 @@ static const wchar_t* colorKeys[ColorCount]={L"Box",L"Skeleton",L"Distance",L"Na
 struct Settings {
     bool esp=true,box=true,skeleton=true,distance=true,team=true,downed=false,indicator=true,health=true,healthHideFull=false,grenades=true,grenadeRadar=true,visibilityTint=true;
     bool names=true,weapon=false,playerValue=false,blackBackground=true,map=false,compactLabels=false;
-    bool radar=true,radarSmoothing=true,radarDowned=false,snaplines=false;
+    bool radar=true,radarDowned=false,snaplines=false;
     bool skeletonArms=true,skeletonHands=true,skeletonFeet=false,skeletonHead=true;
     bool compass=true,squadPanel=true,squadEsp=true,squadRadar=true,radarDownedLock=true;
     int radarRange=200,radarSize=240,radarX=0,radarY=0,radarBlipBorder=2;
     int squadX=0,squadY=30;
     int range=1000,indicatorRange=300,mapRange=1000,snaplineFreeZone=200;
-    int motionHz=60;
-    int latencyMs=0; // <0 replays between captures; >=0 predicts camera and players this far ahead
     int espToggleKey=0x75; // VK_F6; polled on the TARGET PC via the win32kbase key-state array
     std::array<ImVec4,ColorCount> colors{{
         {.39f,.86f,1,1},{.39f,.86f,1,1},{1,1,1,1},{1,1,1,1},{.39f,.86f,1,1},{1,.72f,.25f,1},
@@ -65,16 +63,19 @@ static Wardogs::DrawPolicy MakePolicy(const Settings& s){
 static std::filesystem::path configPath;
 static std::mutex stateMutex;
 static std::atomic<bool> rescan{false},processReady{false};
-// Captures start this long after a predicted game frame start (seconds).
-static constexpr double FrameStartMargin=.0007;
-static std::shared_ptr<const Wardogs::VisualMotion> history=std::make_shared<const Wardogs::VisualMotion>();
+// One motion read per displayed frame: the render loop triggers it, the motion
+// worker reads and publishes it (ReadChannel.h).
+static Wardogs::ReadChannel readChannel;
+// Time left after the read for draw, render and present (ms): the render loop
+// waits for its frame's read until display period minus this.
+static constexpr double DrawMarginMs=3.0;
+static void PublishEmpty(){readChannel.Publish({nullptr,readChannel.Latest().frameId,Seconds(),0});}
 static Wardogs::MapOverlay::View mapView;
 static std::string mapStatus="Disabled";
 static std::atomic<bool> mapRescan{false};
 static std::shared_ptr<const Wardogs::Frame> discovery;
 static double discoveryAt{},discoveryMs{};
 static std::string status="Starting DMA...";
-static float readHz{};
 struct GrenadeBlip {Wardogs::Vector position;float fuse{};};
 static std::shared_ptr<const std::vector<GrenadeBlip>> grenadeView=std::make_shared<const std::vector<GrenadeBlip>>();
 static void GrenadeWorker(std::uint64_t base,std::stop_token stop);
@@ -92,7 +93,7 @@ static void SettingsFile(bool save) {
     boolean(L"Distance",settings.distance);boolean(L"TeamCheck",settings.team);boolean(L"ShowDowned",settings.downed);
     boolean(L"Indicator",settings.indicator);boolean(L"HealthBar",settings.health);boolean(L"HealthBarHideFull",settings.healthHideFull);boolean(L"PlayerNames",settings.names);boolean(L"CurrentWeapon",settings.weapon);boolean(L"PlayerValue",settings.playerValue);boolean(L"VisibilityTint",settings.visibilityTint);
     boolean(L"Grenades",settings.grenades);boolean(L"GrenadeRadar",settings.grenadeRadar);
-    boolean(L"Radar",settings.radar);boolean(L"RadarSmoothing",settings.radarSmoothing);boolean(L"RadarDowned",settings.radarDowned);boolean(L"CompactLabels",settings.compactLabels);boolean(L"Snaplines",settings.snaplines);
+    boolean(L"Radar",settings.radar);boolean(L"RadarDowned",settings.radarDowned);boolean(L"CompactLabels",settings.compactLabels);boolean(L"Snaplines",settings.snaplines);
     boolean(L"SkeletonArms",settings.skeletonArms);boolean(L"SkeletonHands",settings.skeletonHands);boolean(L"SkeletonFeet",settings.skeletonFeet);boolean(L"SkeletonHead",settings.skeletonHead);
     boolean(L"Compass",settings.compass);boolean(L"SquadPanel",settings.squadPanel);boolean(L"SquadEsp",settings.squadEsp);boolean(L"SquadRadar",settings.squadRadar);boolean(L"RadarDownedLock",settings.radarDownedLock);
     for(int i=0;i<ColorCount;++i){
@@ -112,12 +113,11 @@ static void SettingsFile(bool save) {
         value=std::clamp(value,lo,hi);
         if(save)WritePrivateProfileStringW(L"ESP",key,std::to_wstring(value).c_str(),configPath.c_str());
     };
-    number(L"MapRange",settings.mapRange,1,1000);number(L"PlayerRange",settings.range,1,1000);number(L"IndicatorRange",settings.indicatorRange,50,1000);number(L"SnaplineFreeZone",settings.snaplineFreeZone,0,1000);number(L"MotionHz",settings.motionHz,10,120);
+    number(L"MapRange",settings.mapRange,1,1000);number(L"PlayerRange",settings.range,1,1000);number(L"IndicatorRange",settings.indicatorRange,50,1000);number(L"SnaplineFreeZone",settings.snaplineFreeZone,0,1000);
     number(L"RadarRange",settings.radarRange,10,1000);number(L"RadarSize",settings.radarSize,160,400);number(L"RadarBlipBorder",settings.radarBlipBorder,0,6);
     number(L"RadarX",settings.radarX,0,100);number(L"RadarY",settings.radarY,0,100);
     number(L"SquadPanelX",settings.squadX,0,100);number(L"SquadPanelY",settings.squadY,0,100);
     number(L"EspToggleKey",settings.espToggleKey,0,255);
-    number(L"LatencyCompensationMs",settings.latencyMs,-40,80);
 }
 static void Discover(std::uint64_t base,std::stop_token stop) {
     Dma::transferThreadName="discovery";
@@ -249,8 +249,8 @@ static void Worker() {
         Log("SLOW non-motion execute: %.0f ms (%d pages, %s thread)",ms,pages,owner);};
     Dma::slowHoldReport=[](double ms,bool motion,const char* owner){
         Log("SLOW transfer hold: %.0f ms (%s thread, %s)",ms,owner,motion?"motion":"non-motion");};
-    // The render thread issues small live camera reads through Dma::Transfer;
-    // closing the device inside the same lock can never race one of them.
+    // Close the device inside the transfer lock so no other thread's read can
+    // race it.
     struct CloseVmm {~CloseVmm(){Dma::Transfer(true,[&]{VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;});Log("DMA handle closed.");}} close;
     Log("DMA initialized. Looking for %s...",Wardogs::ProcessName);
     while(running){
@@ -265,7 +265,7 @@ static void Worker() {
         // Write Dma::pid under the transfer lock: the render thread's camera
         // refresh reads it inside Dma::Transfer (review 2026-11-20).
         Dma::Transfer(true,[&]{Dma::pid=pid;});processReady=true;
-        {std::lock_guard lock(stateMutex);discovery.reset();history=std::make_shared<const Wardogs::VisualMotion>();discoveryAt=discoveryMs=0;readHz=0;}
+        {std::lock_guard lock(stateMutex);discovery.reset();discoveryAt=discoveryMs=0;}PublishEmpty();
         Log("Game found: PID %lu, module 0x%llX. Waiting for a readable match...",pid,static_cast<unsigned long long>(base));
         std::jthread mapThread([base](std::stop_token stop){
             try{MapWorker(base,stop);}catch(const std::exception& e){Log("Map reader stopped: %s",e.what());std::lock_guard lock(stateMutex);mapView={};mapStatus="Map reader error";}
@@ -280,15 +280,18 @@ static void Worker() {
             try{Discover(base,stop);}catch(const std::exception& e){Log("Discovery error: %s",e.what());running=false;}
         });
         {
+            // Motion worker: one read per render-frame trigger (ReadChannel).
+            // Reads are paced by the display, so there is no rate setting and
+            // no cooldown between reads.
             Dma::MotionMemory memory;
             Wardogs::MotionReader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},[&](const auto& r){memory.Prefetch(r);},[&]{return memory.sampledAt;});
-            Wardogs::StepStats steps,pelvisSteps(Wardogs::StepStats::Source::Pelvis);Wardogs::DesyncStats desync; // live-test diagnostics: how other players' root and mesh positions advance
-            Wardogs::Prediction::GameClock gameClock;Wardogs::Prediction::FramePacer pacer;double lastPushed=0;int duplicateFrames=0,cleanCaptures=0,spannedCaptures=0,unclockedCaptures=0;
-            std::vector<float> readTimeErrors; // diagnostics: old read-time stamp minus game-frame time, ms
-            Wardogs::VisualMotion motion;double last=Seconds(),lastReport=0,lastProcessCheck=last,lastRescan=0,lastGoodRead=last,lastStallReport=0,lastTlbRefresh=last;
-            int processMisses=0;std::string motionStatus;double readHzEma=0,cycleMsEma=0,workMsEma=0;
-            while(running){
-                auto start=Clock::now();auto opts=GetSettings();std::shared_ptr<const Wardogs::Frame> seed;double age{},cost{};
+            Wardogs::RawHistory motion;
+            const double started=Seconds();
+            double lastReport=started,lastProcessCheck=started,lastRescan=0,lastGoodRead=started,lastStallReport=0,lastTlbRefresh=started,lastRead=0;
+            int processMisses=0,reads=0,cleanReads=0,spannedReads=0,unclockedReads=0;std::string motionStatus;
+            Wardogs::Spread readSpread;
+            // Recovery checks between reads. False: the game process is gone.
+            auto housekeeping=[&]{
                 // Successful world/controller reads already validate the process.
                 // Expensive process refresh is a recovery check, never periodic work on healthy motion.
                 if(Seconds()-lastGoodRead>=2&&Seconds()-lastProcessCheck>=5){
@@ -300,155 +303,86 @@ static void Worker() {
                     });
                     lastProcessCheck=Seconds();
                     if(found&&observed==pid&&module==base)processMisses=0;else ++processMisses;
-                    if(processMisses>=2){Log("Game process ended or changed; releasing scatter handles and waiting to reconnect.");break;}
+                    if(processMisses>=2){Log("Game process ended or changed; releasing scatter handles and waiting to reconnect.");return false;}
                 }
+                // With VMM background refresh disabled (-norefresh) we own TLB
+                // hygiene: a cheap invalidation every 30 s, so long sessions
+                // never ride stale translations.
+                if(Seconds()-lastTlbRefresh>=30){
+                    lastTlbRefresh=Seconds();
+                    Dma::Transfer(true,[&]{VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_TLB,1);});
+                }
+                return true;
+            };
+            while(running){
+                const auto trigger=readChannel.WaitTrigger(.1);
+                if(!trigger){if(!housekeeping())break;continue;}
+                const auto opts=GetSettings();
+                if(!opts.esp&&!opts.radar&&!opts.squadPanel){
+                    motion.Clear();readChannel.Publish({nullptr,*trigger,Seconds(),0});
+                    if(!housekeeping())break;
+                    continue;
+                }
+                std::shared_ptr<const Wardogs::Frame> seed;double age{},cost{};
                 {std::lock_guard lock(stateMutex);seed=discovery;age=Seconds()-discoveryAt;cost=discoveryMs;}
-                if(!opts.esp&&!opts.radar&&!opts.squadPanel){motion.Clear();readHzEma=0;{std::lock_guard lock(stateMutex);history=std::make_shared<const Wardogs::VisualMotion>();readHz=0;}Pause(std::chrono::milliseconds(100));continue;}
                 memory.Clear();Wardogs::Frame frame;
-                // Game clock read just before and after the capture's scatter.
+                // Game clock read just before and after the scatter: did the read
+                // cross a game frame change? Informational only.
                 memory.clockAddress=seed&&seed->valid&&Wardogs::Pointer(seed->world)?seed->world+Wardogs::Offsets::WorldClock:0;
                 // A roster is metadata, not a positional sample. MotionReader checks
-                // current world, pawn identities, life tags and positions each capture.
-                // An overdue metadata scan must not discard fresh motion.
+                // current world, pawn identities, life tags and positions each read.
                 const bool rosterOverdue=seed&&seed->valid&&age>=Wardogs::DiscoveryBudgetMs(cost)/1000.;
+                const auto readStart=Clock::now();
                 if(seed&&seed->valid)frame=reader.Capture(*seed,MakePolicy(opts));
-                const auto now=Seconds();const double sampleGap=now-last;
+                const double readMs=std::chrono::duration<double,std::milli>(Clock::now()-readStart).count();
+                const auto now=Seconds();
                 if(seed&&seed->valid&&motionStatus!=frame.status){motionStatus=frame.status;Log("Motion: %s",motionStatus.c_str());}
                 if((rosterOverdue||frame.resetVisual||frame.identityRejects||frame.lifeRejects)&&now-lastRescan>=2){rescan=true;lastRescan=now;}
                 const auto count=frame.players.size();const bool fresh=frame.valid;
-                if(fresh)lastGoodRead=now;
-                const bool report=now-lastReport>=15;
-                const auto namedCount=report?std::count_if(frame.players.begin(),frame.players.end(),[](const auto& p){return !p.name.empty();}):0;
-                const auto healthCount=report?std::count_if(frame.players.begin(),frame.players.end(),[](const auto& p){return p.health>=0;}):0;
-                const auto boneCount=report?std::count_if(frame.players.begin(),frame.players.end(),[](const auto& p){return p.boneValid[0];}):0;
-                // Full-skeleton coverage: the head-only metric passes even when
-                // limbs map wrong (both families share core indices), so count
-                // players with most of the 22 slots valid as the limb-health signal.
-                const auto fullBoneCount=report?std::count_if(frame.players.begin(),frame.players.end(),[](const auto& p){
-                    return std::count(p.boneValid.begin(),p.boneValid.end(),true)>=18;}):0;
-                const auto enemyCount=report?std::count_if(frame.players.begin(),frame.players.end(),[&](const auto& p){return Wardogs::TeamRelation(frame.local,p)==Wardogs::Relation::Enemy;}):0;
-                const auto friendlyCount=report?std::count_if(frame.players.begin(),frame.players.end(),[&](const auto& p){return Wardogs::TeamRelation(frame.local,p)==Wardogs::Relation::Friendly;}):0;
-                // Stamp the sample with the game frame it belongs to: the world
-                // clock read in the same capture, mapped onto our clock. Read-time
-                // stamps were off by up to a game frame, alternating from capture
-                // to capture (game ~100 FPS vs ~57 Hz captures), which showed as
-                // rubber-banding at vehicle speed (live 2026-11-24, video).
-                // Fallback until the mapping is established: the scatter midpoint.
-                // The clock is read just before and after the scatter: only a
-                // capture that stayed inside one game frame has a single right
-                // timestamp. One that spanned a frame change can mix two frames
-                // (stamping it with the in-batch clock was off by a whole frame,
-                // 1-2 m at helicopter speed, live 2026-11-24 video), so it is
-                // left out of prediction entirely.
-                double sampledAt=frame.captureTime>0?frame.captureTime:now;
-                const auto timing=Wardogs::Prediction::ClassifyCapture(memory.clockBefore,memory.clockAfter);
-                bool spanned=false;
                 if(fresh){
-                    double game=0,observedAt=0;
-                    if(timing==Wardogs::Prediction::FrameTiming::Clean){game=memory.clockBefore;observedAt=memory.clockReadAt;++cleanCaptures;}
-                    else if(timing==Wardogs::Prediction::FrameTiming::Spanned){
-                        spanned=true;++spannedCaptures;
-                        gameClock.Observe(memory.clockAfter,memory.clockReadAt); // still a valid mapping observation
-                    } else {++unclockedCaptures;if(frame.gameTime>0){game=frame.gameTime;observedAt=memory.finishedAt>0?memory.finishedAt:now;}}
-                    if(game>0){
-                        gameClock.Observe(game,observedAt);
-                        if(gameClock.Valid()){
-                            const double mapped=gameClock.ToLocal(game);
-                            readTimeErrors.push_back(float((sampledAt-mapped)*1000.));
-                            sampledAt=mapped;
-                        }
+                    lastGoodRead=now;++reads;readSpread.Add(readMs);
+                    switch(Wardogs::ClassifyCapture(memory.clockBefore,memory.clockAfter)){
+                        case Wardogs::FrameTiming::Clean:++cleanReads;break;
+                        case Wardogs::FrameTiming::Spanned:++spannedReads;break;
+                        default:++unclockedReads;break;
                     }
-                    // Frame starts for pacing the next capture (any frame the
-                    // clock showed, spanned captures included).
-                    const double seenFrame=timing==Wardogs::Prediction::FrameTiming::Spanned?memory.clockAfter:game;
-                    if(seenFrame>0&&gameClock.Valid())pacer.Observe(gameClock.ToLocal(seenFrame));
                 }
-                // The same game frame captured twice (or the switch from read-time
-                // to game-time stamps) is not a new sample.
-                const bool duplicate=fresh&&!spanned&&sampledAt<=lastPushed;
-                if(duplicate)++duplicateFrames;
-                const bool skip=duplicate||spanned;
-                if(fresh&&!skip){steps.Add(frame,sampledAt);pelvisSteps.Add(frame,sampledAt);desync.Add(frame,sampledAt);lastPushed=sampledAt;}
-                if(!skip)motion.Push(std::move(frame),sampledAt);
-                motion.SetClockOffset(gameClock.Valid()?gameClock.Offset():std::numeric_limits<double>::quiet_NaN());
-                motion.SetFrameGrid(pacer.Ready()?pacer.LastStart():0.,pacer.Ready()?pacer.Period():0.);
-                // Publish a smoothed successful-capture rate: one failed frame
-                // must not zero the display, and cycle time includes cooldown.
-                if(fresh){const double inst=std::min(120.,1/std::max(.001,now-last));readHzEma=readHzEma>0?readHzEma*.8+inst*.2:inst;}
-                // Publish one immutable snapshot; the render loop copies only the pointer.
-                {std::lock_guard lock(stateMutex);history=std::make_shared<const Wardogs::VisualMotion>(motion);readHz=float(readHzEma);}
-                if(report){
-                    Log("Reader: %.1f Hz | fresh players %zu | discovery %.0f ms | scatter batches %d / descriptors %d / bytes %zu / misses %d | cycle %.0f ms / work %.0f ms | pose cap hits %d | poses built %d of %d wanted, lost to bone-array moves %d | radar-only player reads %d, skipped %d",
-                        readHzEma,count,cost,memory.batches,memory.descriptors,memory.bytes,memory.failures,cycleMsEma,workMsEma,reader.poseBudgetHits,reader.posesBuilt,reader.posesWanted,reader.poseHeaderMoves,reader.radarOnlyRead,reader.radarOnlySkipped);
-                    reader.poseBudgetHits=reader.posesBuilt=reader.posesWanted=reader.poseHeaderMoves=reader.radarOnlyRead=reader.radarOnlySkipped=0;
-                    if(const auto line=steps.Report();!line.empty())Log("Player steps (root): %s",line.c_str());
-                    if(const auto line=pelvisSteps.Report();!line.empty())Log("Player steps (pelvis): %s",line.c_str());
-                    if(const auto line=desync.Report();!line.empty())Log("Root/pose updates: %s",line.c_str());
-                    // How far the old read-time stamps were from the game frame
-                    // times now used: a wide p10..p90 spread is the timing noise
-                    // removed (positions moved v x spread back and forth).
-                    if(!readTimeErrors.empty()){
-                        std::sort(readTimeErrors.begin(),readTimeErrors.end());
-                        auto at=[&](double q){return readTimeErrors[std::min(readTimeErrors.size()-1,std::size_t(q*readTimeErrors.size()))];};
-                        Log("Game clock: offset %.4f s | read-time stamp minus game frame p10 %.1f p50 %.1f p90 %.1f ms (spread %.1f ms) | duplicate frames %d",
-                            gameClock.Offset(),at(.1),at(.5),at(.9),at(.9)-at(.1),duplicateFrames);
-                        readTimeErrors.clear();duplicateFrames=0;
-                    } else Log("Game clock: not established (world clock %s)",gameClock.Valid()?"valid":"unread or settling");
-                    const int timed=cleanCaptures+spannedCaptures+unclockedCaptures;
-                    if(timed)Log("Capture timing: within one game frame %d (%.0f%%) | spanned a frame change %d (%.0f%%, left out) | clock unread %d",
-                        cleanCaptures,100.*cleanCaptures/timed,spannedCaptures,100.*spannedCaptures/timed,unclockedCaptures);
-                    cleanCaptures=spannedCaptures=unclockedCaptures=0;
-                    // Squad visibility metric: Guid matches and member-array
-                    // hits are counted separately so a matchmade squad that
-                    // only satisfies one signal is identifiable from the log.
-                    const auto squadGuidCount=report?std::count_if(frame.players.begin(),frame.players.end(),[&](const auto& p){const std::array<std::uint32_t,4> zero{};return frame.local.squad!=zero&&p.squad==frame.local.squad;}):0;
-                    const auto squadArrayCount=report?std::count_if(frame.players.begin(),frame.players.end(),[&](const auto& p){return std::find(frame.squadMemberStates.begin(),frame.squadMemberStates.end(),p.state)!=frame.squadMemberStates.end();}):0;
-                    Log("Metadata: names %zu/%zu | verified health %zu/%zu | skeletons %zu/%zu (full %zu) | enemies %zu friendlies %zu | squad %zu (guid %zu / array %zu, members %zu)",std::size_t(namedCount),count,std::size_t(healthCount),count,std::size_t(boneCount),count,std::size_t(fullBoneCount),std::size_t(enemyCount),std::size_t(friendlyCount),std::size_t(squadGuidCount+squadArrayCount),std::size_t(squadGuidCount),std::size_t(squadArrayCount),frame.squadMemberStates.size());
-                    lastReport=now;
-                }
-                last=now;
-                const auto elapsed=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
-                // Waiting behind discovery already gives the device a motion idle gap.
-                // Partial actor reads must not slow all otherwise valid players.
-                const double activeMs=std::max(0.,elapsed-memory.waitMs);
-                // Cycle/work telemetry for the 15 s Reader line: workMs near
-                // half of cycleMs means the 50% duty-cycle cooldown — not the
-                // slider — is capping the effective capture rate.
-                cycleMsEma=cycleMsEma>0?cycleMsEma*.8+elapsed*.2:elapsed;
-                workMsEma=workMsEma>0?workMsEma*.8+activeMs*.2:activeMs;
-                const bool transportHealthy=fresh&&memory.transferFailures==0;
-                const double cooldown=std::max(0.,Wardogs::MotionCooldownMs(activeMs,transportHealthy)-memory.waitMs);
-                if((elapsed>150||sampleGap>0.25||memory.transferFailures)&&now-lastStallReport>=5){
-                    Log("Motion stall: cycle %.0f ms | transfer wait %.0f ms | DMA %.0f ms | transport errors %d | field misses %d | players %zu | descriptors %d | bytes %zu",
-                        elapsed,memory.waitMs,memory.transferMs,memory.transferFailures,memory.failures,count,memory.descriptors,memory.bytes);
+                if((readMs>150||(lastRead>0&&now-lastRead>.25)||memory.transferFailures)&&now-lastStallReport>=5){
+                    Log("Motion stall: read %.0f ms | gap %.0f ms | transfer wait %.0f ms | DMA %.0f ms | transport errors %d | field misses %d | players %zu | descriptors %d | bytes %zu",
+                        readMs,lastRead>0?(now-lastRead)*1000.:0.,memory.waitMs,memory.transferMs,memory.transferFailures,memory.failures,count,memory.descriptors,memory.bytes);
                     lastStallReport=now;
                 }
-                // With VMM background refresh disabled (-norefresh) we own TLB
-                // hygiene: a cheap invalidation every 30 s at a moment of our
-                // choosing, so long sessions never ride stale translations
-                // (freed pages re-used by the game would otherwise misread
-                // forever). No device sweep — subsequent reads simply re-walk.
-                if(now-lastTlbRefresh>=30){
-                    lastTlbRefresh=now;
-                    Dma::Transfer(true,[&]{VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_TLB,1);});
+                lastRead=now;
+                if(now-lastReport>=15){
+                    const double window=now-lastReport;
+                    auto countIf=[&](auto pred){return std::size_t(std::count_if(frame.players.begin(),frame.players.end(),pred));};
+                    const auto namedCount=countIf([](const auto& p){return !p.name.empty();});
+                    const auto healthCount=countIf([](const auto& p){return p.health>=0;});
+                    const auto boneCount=countIf([](const auto& p){return p.boneValid[0];});
+                    // Full-skeleton coverage: most of the 22 slots valid (the
+                    // head-only metric passes even when limbs map wrong).
+                    const auto fullBoneCount=countIf([](const auto& p){return std::count(p.boneValid.begin(),p.boneValid.end(),true)>=18;});
+                    const auto enemyCount=countIf([&](const auto& p){return Wardogs::TeamRelation(frame.local,p)==Wardogs::Relation::Enemy;});
+                    const auto friendlyCount=countIf([&](const auto& p){return Wardogs::TeamRelation(frame.local,p)==Wardogs::Relation::Friendly;});
+                    const auto squadGuidCount=countIf([&](const auto& p){const std::array<std::uint32_t,4> zero{};return frame.local.squad!=zero&&p.squad==frame.local.squad;});
+                    const auto squadArrayCount=countIf([&](const auto& p){return std::find(frame.squadMemberStates.begin(),frame.squadMemberStates.end(),p.state)!=frame.squadMemberStates.end();});
+                    Log("Reader: %d reads (%.0f/s) | read %s | fresh players %zu | discovery %.0f ms | scatter batches %d / descriptors %d / bytes %zu / misses %d | pose cap hits %d | poses built %d of %d wanted, lost to bone-array moves %d | radar-only reads %d (light %d, full %d), skipped %d",
+                        reads,reads/window,readSpread.Text("ms").c_str(),count,cost,memory.batches,memory.descriptors,memory.bytes,memory.failures,reader.poseBudgetHits,reader.posesBuilt,reader.posesWanted,reader.poseHeaderMoves,reader.radarOnlyRead,reader.radarOnlyLight,reader.radarOnlyFull,reader.radarOnlySkipped);
+                    reader.poseBudgetHits=reader.posesBuilt=reader.posesWanted=reader.poseHeaderMoves=reader.radarOnlyRead=reader.radarOnlyLight=reader.radarOnlyFull=reader.radarOnlySkipped=0;
+                    const int timed=cleanReads+spannedReads+unclockedReads;
+                    if(timed)Log("Read timing: crossed a game frame %.0f%% (within one frame %d, crossed %d, clock unread %d; nothing is dropped)",
+                        100.*spannedReads/std::max(1,cleanReads+spannedReads),cleanReads,spannedReads,unclockedReads);
+                    Log("Metadata: names %zu/%zu | verified health %zu/%zu | skeletons %zu/%zu (full %zu) | enemies %zu friendlies %zu | squad %zu (guid %zu / array %zu, members %zu)",namedCount,count,healthCount,count,boneCount,count,fullBoneCount,enemyCount,friendlyCount,squadGuidCount+squadArrayCount,squadGuidCount,squadArrayCount,frame.squadMemberStates.size());
+                    reads=cleanReads=spannedReads=unclockedReads=0;readSpread.Clear();lastReport=now;
                 }
-                const auto idle=std::chrono::duration<double,std::milli>(std::max(1000./std::clamp(opts.motionHz,10,120)-elapsed,cooldown));
-                auto deadline=Clock::now()+idle;
-                // Start the next capture just after a game frame begins so its
-                // scatter finishes inside that frame (unaligned, half of all
-                // captures spanned a frame change and were left out on a full
-                // server). Only ever waits later, by at most about a frame.
-                if(pacer.Ready()){
-                    const double earliest=Seconds()+std::chrono::duration<double>(idle).count();
-                    const double aligned=pacer.NextStart(earliest,FrameStartMargin);
-                    if(aligned>earliest&&aligned-earliest<1.5*pacer.Period())
-                        deadline+=std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(aligned-earliest));
-                }
-                while(running&&Clock::now()<deadline)std::this_thread::sleep_until(std::min(deadline,Clock::now()+std::chrono::duration<double,std::milli>(5)));
+                const double completedAt=memory.finishedAt>0?memory.finishedAt:now;
+                motion.Push(std::move(frame),completedAt);
+                readChannel.Publish({std::make_shared<const Wardogs::RawHistory>(motion),*trigger,completedAt,readMs});
+                if(!housekeeping())break;
             }
         }
         processReady=false;mapThread.request_stop();slow.request_stop();mapThread.join();slow.join();
-        {std::lock_guard lock(stateMutex);discovery.reset();history=std::make_shared<const Wardogs::VisualMotion>();readHz=0;}
+        {std::lock_guard lock(stateMutex);discovery.reset();}PublishEmpty();
         Dma::Transfer(true,[&]{Dma::pid=0;});
     }
 }
@@ -795,8 +729,8 @@ static bool DrawMap(const Wardogs::Frame& frame,const Settings& opts,float width
 // dips can be attributed to CPU (draw/radar/menu) vs composition (present).
 // Render thread only; overhead is a few clock reads and vector pushes per frame.
 struct FrameProfiler {
-    enum Stage { DrawStage, RadarStage, MenuStage, RenderStage, PresentStage, CameraStage, WaitStage, StageCount };
-    static constexpr const char* names[StageCount]={"draw","radar","menu","render","present","camera","wait"};
+    enum Stage { DrawStage, RadarStage, MenuStage, RenderStage, PresentStage, ReadStage, WaitStage, StageCount };
+    static constexpr const char* names[StageCount]={"draw","radar","menu","render","present","read","wait"};
     std::array<std::vector<float>,StageCount> samples{};
     double windowStart=0;
     void Add(Stage stage,Clock::time_point begin){
@@ -821,182 +755,6 @@ struct FrameProfiler {
             Log("refresh %.3f Hz",double(timing.rateRefresh.uiNumerator)/timing.rateRefresh.uiDenominator);
         for(auto& v:samples)v.clear();
         windowStart=now;
-    }
-};
-// Latency compensation slider, shared by the render loop and MotionTest.
-// Below 0: replay between real captures at now+latency, projected with the
-// live camera read. 0 and above: predict players and camera to now+latency.
-struct MotionView {
-    Wardogs::Prediction::CameraPredictor camera;
-    bool hasCamera=false;double lastLive=0;
-    double lastSpanMs=-1; // diagnostics: camera extrapolation this frame, -1 when not predicted
-    std::pair<std::uint64_t,std::uint64_t> identity{};
-    // Camera history from another world or local pawn must not steer prediction.
-    void Follow(std::pair<std::uint64_t,std::uint64_t> current){
-        if(current!=identity){camera.Reset();hasCamera=false;identity=current;}
-    }
-    // Live-test trace (2026-11-24): the nearest drawn skeleton within 10 m,
-    // chosen from the previous frame, has its prediction internals recorded.
-    std::uint64_t tracePawn=0;mutable Wardogs::PlayerTrace trace;Wardogs::PredictStats lastStats;
-    // Order per frame: Feed the camera readings, then Sample. The camera is
-    // predicted first and players are placed relative to it (live 2026-11-24
-    // trace: predicting player and camera separately let two noisy speed
-    // estimates disagree by 30 cm-1.5 m in a helicopter). One path for every
-    // compensation value: the target is the start of the game frame in effect
-    // at now+compensation (the game image steps once per frame; predicting a
-    // continuous time glided between those steps and showed as snapping when
-    // panning, live 2026-11-24), up to MaxBack in the past.
-    Wardogs::PredictStats Sample(const Wardogs::VisualMotion& motion,Wardogs::Frame& frame,double now,int latencyMs) {
-        double gridStart{},gridPeriod{};motion.FrameGrid(gridStart,gridPeriod);
-        const double target=Wardogs::Prediction::FrameTarget(now+latencyMs/1000.,framePacer,gridStart,gridPeriod);
-        trace={};lastSpanMs=-1;
-        if(!hasCamera){lastStats=motion.PredictInto(frame,now,target,nullptr,tracePawn,&trace);return lastStats;}
-        const auto predicted=camera.Predict(target); // fov from the latest reading
-        lastSpanMs=camera.LastSpan()*1000.;
-        const auto stats=lastStats=motion.PredictInto(frame,now,target,&predicted.location,tracePawn,&trace);
-        if(frame.valid)frame.camera=predicted;
-        return stats;
-    }
-    // Nearest posed player within 10 m, sticky: the current one is kept while it
-    // stays posed and in range unless another is under 60% of its distance (the
-    // nearest flipped between three helicopter passengers every few frames,
-    // live 2026-11-26, so no single player's history could be read).
-    // Before that: the posed player nearest the crosshair (pelvis within 12% of
-    // the screen height of its centre, any distance), so aiming at a
-    // misbehaving skeleton traces it (live 2026-11-26: the players worth tracing
-    // were 60-145 m away). Kept while within twice that radius unless another
-    // is under half its distance from the centre.
-    void PickTracePawn(const Wardogs::Frame& frame,double width,double height){
-        const double radius=.12*height,cx=width/2,cy=height/2;
-        std::uint64_t aimed=0,nearest=0;double aimBest=radius,best=1000.,currentAim=-1,current=-1;
-        for(const auto& p:frame.players){
-            if(!p.hasBones||!p.boneValid[5])continue;
-            double x{},y{};
-            if(Wardogs::Project(frame.camera,p.bones[5],width,height,x,y)){
-                const double s=std::hypot(x-cx,y-cy);
-                if(p.pawn==tracePawn&&s<2*radius)currentAim=s;
-                if(s<aimBest){aimBest=s;aimed=p.pawn;}
-            }
-            const double d=(p.bones[5]-frame.camera.location).Length();
-            if(p.pawn==tracePawn&&d<1000.)current=d;
-            if(d<best){best=d;nearest=p.pawn;}
-        }
-        if(currentAim>=0){if(aimed&&aimBest<currentAim*.5)tracePawn=aimed;return;}
-        if(aimed){tracePawn=aimed;return;}
-        if(current<0||best<current*.6)tracePawn=nearest;
-    }
-    // live: a real camera read completed at liveTime, or nullptr when none this
-    // frame (rate-limited or failed); prediction then continues from existing
-    // history. Once no live read has arrived for MaxSpan, the history is dropped
-    // and the streamed snapshot camera is used until reads resume.
-    // motion: the newest capture also carries a camera reading (every capture
-    // reads the camera block), but its timestamp is the middle of a ~5 ms
-    // transfer, so it can be off by a few ms against our precisely timed live
-    // reads; mixing the two made the turn-rate fit zig-zag (a wiggle on distant
-    // skeletons during slow pans, live 2026-11-24). It is used only when the
-    // live read was skipped this frame and it is newer than anything the
-    // predictor already has (the case it exists for: ~30% of live reads skip
-    // while that very capture holds the device).
-    double fedCapture=0;int liveSamples=0,captureSamples=0;
-    // Game frame grid learned from the live camera reads (see FrameTarget).
-    Wardogs::Prediction::FramePacer framePacer;
-    void Feed(double now,const Wardogs::Camera* live,double liveTime=0,const Wardogs::VisualMotion* motion=nullptr){
-        auto add=[&](const Wardogs::Camera& c,double t){camera.Add(t,c);hasCamera=true;lastLive=std::max(lastLive,t);};
-        if(live){add(*live,liveTime);++liveSamples;framePacer.Observe(liveTime);} // live reads are game-frame stamped
-        if(motion){
-            double t=0;const auto* newest=motion->Newest(t);
-            if(newest&&newest->valid&&t>fedCapture){
-                fedCapture=t;
-                if(!live&&t>camera.LastRead()+.001){add(newest->camera,t);++captureSamples;}
-            }
-        }
-        if(hasCamera&&now-lastLive>Wardogs::Prediction::MaxSpan){camera.Reset();hasCamera=false;}
-    }
-};
-// Per-frame prediction trace (2026-11-24 helicopter rubber-banding hunt): one
-// CSV row per drawn frame for the traced player, next to the executable.
-// "raw" columns come from the newest capture alone (that capture's own camera
-// and pelvis), so raw_rel = raw pelvis - raw camera shows whether the game's
-// data itself jumps; pred_rel = drawn pelvis - drawn camera is what is shown.
-struct PredictionTrace {
-    std::FILE* file=nullptr;long rows=0;static constexpr long MaxRows=120000; // ~20 min at 100 Hz
-    ~PredictionTrace(){if(file)std::fclose(file);}
-    void Write(const std::filesystem::path& path,double now,int latencyMs,const Wardogs::Frame& frame,const MotionView& view,
-               const Wardogs::VisualMotion& motion,bool live,double liveTime,double liveGameTime){
-        const auto& t=view.trace;
-        if(!t.found||rows>=MaxRows)return;
-        if(!file){
-            file=_wfopen(path.c_str(),L"w");
-            if(!file)return;
-            std::fprintf(file,"now,pawn,cap_posed,downed,dead,posed_t,backfill_t,comp_ms,live,live_t,live_game,"
-                "cam_x,cam_y,cam_z,cam_pitch,cam_yaw,cam_latest_t,cam_last_read,cam_span_ms,cam_still,cam_vx,cam_vy,cam_vz,cam_yaw_rate,"
-                "cap_t,cap_cam_x,cap_cam_y,cap_cam_z,cap_pelvis_x,cap_pelvis_y,cap_pelvis_z,"
-                "posed,anchored,boundary,pelvis_broken,untrusted,root_n,pelvis_n,root_t,root_seen,pelvis_t,pelvis_seen,"
-                "raw_pelvis_x,raw_pelvis_y,raw_pelvis_z,pelvis_vx,pelvis_vy,pelvis_vz,pelvis_slope_x,pelvis_slope_y,pelvis_slope_z,"
-                "pred_pelvis_x,pred_pelvis_y,pred_pelvis_z,raw_rel_x,raw_rel_y,raw_rel_z,pred_rel_x,pred_rel_y,pred_rel_z,"
-                "cap_local_x,cap_local_y,cap_local_z,raw_rel_local_x,raw_rel_local_y,raw_rel_local_z,from_local,eye_x,eye_y,eye_z\n");
-            Log("Trace: writing %ls",path.c_str());
-        }
-        double capTime=0;const auto* newest=motion.Newest(capTime);
-        Wardogs::Vector capCam,capPelvis,capLocal;bool capOk=false;
-        if(newest){
-            capCam=newest->camera.location;capLocal=newest->local.position;
-            for(const auto& p:newest->players)if(p.pawn==view.tracePawn&&p.hasBones&&p.boneValid[5]){capPelvis=p.bones[5];capOk=true;break;}
-        }
-        const auto& cam=view.camera;
-        const auto rawRel=capOk?capPelvis-capCam:Wardogs::Vector{};
-        const auto rawRelLocal=capOk?capPelvis-capLocal:Wardogs::Vector{};
-        const auto predRel=t.predictedPelvis-frame.camera.location;
-        std::fprintf(file,"%.6f,%llx,%d,%d,%d,%.6f,%.6f,%d,%d,%.6f,%.6f,"
-            "%.2f,%.2f,%.2f,%.4f,%.4f,%.6f,%.6f,%.2f,%d,%.1f,%.1f,%.1f,%.2f,"
-            "%.6f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,"
-            "%d,%d,%d,%d,%d,%d,%d,%.6f,%.6f,%.6f,%.6f,"
-            "%.2f,%.2f,%.2f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,"
-            "%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,"
-            "%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%d,%.2f,%.2f,%.2f\n",
-            now,static_cast<unsigned long long>(view.tracePawn),capOk?1:0,t.downed?1:0,t.dead?1:0,t.posedTime,t.backfillTime,latencyMs,live?1:0,liveTime,liveGameTime,
-            frame.camera.location.x,frame.camera.location.y,frame.camera.location.z,frame.camera.rotation.x,frame.camera.rotation.y,
-            cam.LatestTime(),cam.LastRead(),cam.LastSpan()*1000.,cam.LastStill()?1:0,cam.LastVelocity().x,cam.LastVelocity().y,cam.LastVelocity().z,cam.LastAngular().y,
-            capTime,capCam.x,capCam.y,capCam.z,capPelvis.x,capPelvis.y,capPelvis.z,
-            t.posed,t.anchored,t.boundary,t.pelvisBroken,t.untrusted,t.rootUpdates,t.pelvisUpdates,t.rootTime,t.rootSeen,t.pelvisTime,t.pelvisSeen,
-            t.rawPelvis.x,t.rawPelvis.y,t.rawPelvis.z,t.pelvisVelocity.x,t.pelvisVelocity.y,t.pelvisVelocity.z,t.pelvisSlope.x,t.pelvisSlope.y,t.pelvisSlope.z,
-            t.predictedPelvis.x,t.predictedPelvis.y,t.predictedPelvis.z,rawRel.x,rawRel.y,rawRel.z,predRel.x,predRel.y,predRel.z,
-            capLocal.x,capLocal.y,capLocal.z,rawRelLocal.x,rawRelLocal.y,rawRelLocal.z,view.lastStats.fromLocal?1:0,view.lastStats.eye.x,view.lastStats.eye.y,view.lastStats.eye.z);
-        if(++rows%500==0)std::fflush(file);
-        if(rows==MaxRows){std::fflush(file);Log("Trace: %ld rows written, stopped.",rows);}
-    }
-};
-// Freshness telemetry, logged every 15 s: averages over frames that predicted,
-// sums of capped/boundary players, and camera predictor deltas for the window.
-// Camera reads: live-camera device attempts and how many were skipped because
-// the device was busy (TryTransfer); the camera stage p95 is in the Frame line.
-struct FreshnessTelemetry {
-    double windowStart=0,ageSum=0;long long playerSum=0;int frames=0,capped=0,boundaries=0,cameraResets=0,cameraCapped=0,cameraAttempts=0,cameraBusy=0;
-    std::vector<float> cameraSpans; // ms the camera was extrapolated, per predicted frame
-    void Add(const Wardogs::PredictStats& s){++frames;ageSum+=s.newestAgeMs;playerSum+=s.players;capped+=s.capped;boundaries+=s.boundaries;stale+=s.stale;inconsistent+=s.inconsistent;}
-    long long stale=0; // updates left out as a frame behind their path (stale)
-    long long inconsistent=0; // newest captures whose camera and our character disagree (left out)
-    void AddCameraSpan(double ms){if(ms>=0)cameraSpans.push_back(float(ms));}
-    int liveFed=0,captureFed=0,clockStampedSeen=0,clockMismatchSeen=0;
-    void Report(double now,int latencyMs,const Wardogs::Prediction::CameraPredictor& camera,int attempts,int busy,int liveSamples,int captureSamples,int clockStamped,int clockMismatch){
-        if(!windowStart){windowStart=now;cameraResets=camera.resets;cameraCapped=camera.capped;cameraAttempts=attempts;cameraBusy=busy;liveFed=liveSamples;captureFed=captureSamples;clockStampedSeen=clockStamped;clockMismatchSeen=clockMismatch;return;}
-        if(now-windowStart<15)return;
-        const double age=frames?ageSum/frames:0;const int players=frames?int(std::lround(double(playerSum)/frames)):0;
-        Log("Freshness: comp %d ms | newest capture age %.1f ms | players %d | capped %d | boundaries %d | stale updates left out %.2f per frame | inconsistent captures %.2f of last 7 | camera resets %d capped %d | camera reads %d skipped busy %d",
-            latencyMs,age,players,capped,boundaries,frames?double(stale)/frames:0.,frames?double(inconsistent)/frames:0.,camera.resets-cameraResets,camera.capped-cameraCapped,attempts-cameraAttempts,busy-cameraBusy);
-        // Camera extrapolation per frame: a large share of frames extrapolating
-        // well past one game frame points at skipped reads as the drift source.
-        if(!cameraSpans.empty()){
-            std::sort(cameraSpans.begin(),cameraSpans.end());
-            const double mean=std::accumulate(cameraSpans.begin(),cameraSpans.end(),0.)/cameraSpans.size();
-            const auto over=std::count_if(cameraSpans.begin(),cameraSpans.end(),[](float v){return v>8.f;});
-            Log("Camera prediction: extrapolated avg %.1f ms p95 %.1f ms max %.1f ms | frames over 8 ms %.1f%% | game frame ~%.1f ms (~%.0f FPS) | samples live %d capture %d | live reads game-timed %d frame changed mid-read %d",
-                mean,cameraSpans[std::min(cameraSpans.size()-1,std::size_t(cameraSpans.size()*.95))],cameraSpans.back(),
-                100.*over/cameraSpans.size(),camera.FramePeriod()*1000.,1./camera.FramePeriod(),liveSamples-liveFed,captureSamples-captureFed,
-                clockStamped-clockStampedSeen,clockMismatch-clockMismatchSeen);
-            cameraSpans.clear();
-        }
-        ageSum=0;playerSum=0;stale=0;inconsistent=0;frames=capped=boundaries=0;cameraResets=camera.resets;cameraCapped=camera.capped;cameraAttempts=attempts;cameraBusy=busy;liveFed=liveSamples;captureFed=captureSamples;clockStampedSeen=clockStamped;clockMismatchSeen=clockMismatch;windowStart=now;
     }
 };
 static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,float height){
@@ -1155,7 +913,7 @@ static ImVec2 RadarCenter(const Settings& opts,float width,float height,float ra
 // retained = kept from an earlier roster scan after a failed read; restored =
 // not in the newest capture, filled in from an older sample; self = shares
 // your player state or root component (you counted as a second player).
-static void LogNearbyRadar(const Wardogs::Frame* frame,const Wardogs::VisualMotion& motion,const Settings& opts){
+static void LogNearbyRadar(const Wardogs::Frame* frame,const Wardogs::RawHistory& motion,const Settings& opts){
     if(!frame||!frame->valid||!frame->local.position.Valid()){Log("Radar dump: no radar frame");return;}
     constexpr double Range=2500.; // cm
     const auto& local=frame->local;
@@ -1173,7 +931,7 @@ static void LogNearbyRadar(const Wardogs::Frame* frame,const Wardogs::VisualMoti
     }
     Log("Radar dump: you at (%.0f, %.0f, %.0f) pawn %llx state %llx downed %d | players %d, enemies %d, on radar %d, range %d m%s",
         local.position.x,local.position.y,local.position.z,static_cast<unsigned long long>(local.pawn),static_cast<unsigned long long>(local.state),
-        local.downed?1:0,int(frame->players.size()),enemies,shown,opts.radarRange,opts.radarSmoothing?" (smoothed)":" (latest)");
+        local.downed?1:0,int(frame->players.size()),enemies,shown,opts.radarRange," (raw)");
     int nearby=0;
     for(const auto& p:frame->players){
         const auto d=p.position-local.position;
@@ -1264,7 +1022,7 @@ static void DrawRadar(const Wardogs::Frame* frame,const Settings& opts,float wid
         draw->AddTriangleFilled({center.x,center.y-8},{center.x-5,center.y+5},{center.x+5,center.y+5},IM_COL32(105,220,255,255));
     }
     char label[64];
-    if(ready)std::snprintf(label,sizeof(label),"%d m / %s",opts.radarRange,opts.radarSmoothing?"Smoothed":"Latest");
+    if(ready)std::snprintf(label,sizeof(label),"%d m",opts.radarRange);
     else std::snprintf(label,sizeof(label),"Waiting for position");
     draw->AddText({center.x-radius,center.y+radius+8},IM_COL32(225,235,245,255),label);
 }
@@ -1309,7 +1067,7 @@ static void DrawSquadPanel(const Wardogs::Frame* frame,const Settings& opts,floa
         }
     }
 }
-static bool Menu(const std::string& message,float hz){
+static bool Menu(const std::string& message,double readMs,double ageMs){
     if(!menu)return false;bool changed=false;Settings edit=GetSettings();
     ImGui::SetNextWindowSizeConstraints({430,0},{430,std::max(300.f,ImGui::GetIO().DisplaySize.y-60)});
     ImGui::SetNextWindowSize({430,0},ImGuiCond_Always);
@@ -1343,10 +1101,6 @@ static bool Menu(const std::string& message,float hz){
     changed|=ImGui::Checkbox("Distance",&edit.distance);ImGui::SameLine(215);changed|=ImGui::Checkbox("Team check",&edit.team);
     changed|=ImGui::Checkbox("Player names",&edit.names);
     changed|=ImGui::Checkbox("Compact labels (faster)",&edit.compactLabels);
-    changed|=ImGui::SliderInt("Motion update rate",&edit.motionHz,10,120,"%d Hz",ImGuiSliderFlags_AlwaysClamp);
-    if(ImGui::IsItemHovered())ImGui::SetTooltip("Player position read rate. Higher = smoother motion, more DMA load. Default 60.");
-    changed|=ImGui::SliderInt("Latency compensation",&edit.latencyMs,-40,80,"%d ms",ImGuiSliderFlags_AlwaysClamp);
-    if(ImGui::IsItemHovered())ImGui::SetTooltip("Draws players and camera this far ahead to match the fused game picture. Each frame is matched to the game frame on screen at that time; below 0 looks back (up to 50 ms). Tune while flicking the camera.");
     changed|=ImGui::Checkbox("Current weapon",&edit.weapon);
     changed|=ImGui::Checkbox("M map markers (experimental)",&edit.map);
     if(edit.map){
@@ -1380,8 +1134,6 @@ static bool Menu(const std::string& message,float hz){
     }
     if(ImGui::BeginTabItem("Radar")){
         changed|=ImGui::Checkbox("Enable radar",&edit.radar);
-        changed|=ImGui::Checkbox("Smooth radar movement",&edit.radarSmoothing);
-        ImGui::TextWrapped(edit.radarSmoothing?"Smooth movement follows the latency compensation setting (no extra delay at 0 ms and above).":"Latest readings respond sooner but may look stepped.");
         changed|=ImGui::SliderInt("Radar range",&edit.radarRange,10,1000,"%d m",ImGuiSliderFlags_AlwaysClamp);
         changed|=ImGui::SliderInt("Radar size",&edit.radarSize,160,400,"%d px",ImGuiSliderFlags_AlwaysClamp);
         changed|=ImGui::SliderInt("Blip border size",&edit.radarBlipBorder,0,6,"%d px",ImGuiSliderFlags_AlwaysClamp);
@@ -1439,7 +1191,7 @@ static bool Menu(const std::string& message,float hz){
     ImGui::EndTabBar();
     }
     ImGui::SeparatorText("Connection & performance");ImGui::PushTextWrapPos(400);ImGui::TextUnformatted(message.c_str());ImGui::PopTextWrapPos();
-    ImGui::Text("Draw %.0f FPS | Read %.1f Hz | Comp %d ms",ImGui::GetIO().Framerate,hz,edit.latencyMs);
+    ImGui::Text("Draw %.0f FPS | Read %.1f ms | Age %.1f ms",ImGui::GetIO().Framerate,readMs,ageMs);
     ImGui::TextDisabled("DELETE: show / hide menu    END: exit");
     if(ImGui::Button("Exit application",{ -1,32 }))running=false;
     const auto position=ImGui::GetWindowPos(),size=ImGui::GetWindowSize();
@@ -1457,60 +1209,6 @@ static Wardogs::Frame TestFrame(double time){
         for(int b=0;b<22;++b)p.bones[b]=p.position+pose[b];f.players.push_back(std::move(p));
     }return f;
 }
-// Drives the latency slider path with 60 Hz synthetic captures of 100 players
-// and a camera moving together at 100 units/s along y (projected x stays 384).
-// Every compensation value takes the one prediction path: a 120 Hz live camera
-// feeds the predictor and players must track the constant-velocity truth at
-// now+compensation (negative values look back, up to MaxBack). Captures are stamped half a
-// render tick before arrival so no render target lands exactly on a capture.
-// Live reads stop for ticks 600..659: prediction continues for
-// up to MaxSpan, then the streamed snapshot camera must be used until reads resume.
-static bool MotionTest(int latencyMs){
-    Wardogs::VisualMotion motion;MotionView view;Wardogs::Frame f;double previous{},lastLive{};bool started=false,previousStepping=false;int advances=0,fallbacks=0;
-    auto truth=[](double t){return (t-30)*100;};
-    for(int tick=0;tick<960;++tick){
-        const double now=30+tick/120.;
-        if(tick%2==0){const double captured=now-1/240.;auto c=TestFrame(0);double y=truth(captured);c.camera.location.y=y;c.local.position={0,y,-170}; /* our character rides with the camera */for(auto& p:c.players){p.position.y+=y;for(auto& b:p.bones)b.y+=y;}motion.Push(std::move(c),captured);}
-        view.Follow(motion.Identity());
-        const bool dropped=tick>=600&&tick<660;
-        Wardogs::Camera live{};live.fov=90;live.location.y=truth(now);
-        const bool liveRead=!dropped;if(liveRead)lastLive=now;
-        view.Feed(now,liveRead?&live:nullptr,now);
-        view.Sample(motion,f,now,latencyMs);
-        if(tick<240)continue;if(!f.valid||f.players.size()!=100)return false;
-        const auto& p=f.players[0];
-        // Camera truth checks only while the prediction span stays under MaxSpan
-        // (beyond it extrapolation is capped by design) and not on the first tick
-        // after reads resume (a single sample predicts no motion yet).
-        // The frame-matched target: live reads here are stamped on the render
-        // ticks, so that is the learned game frame grid.
-        double gridStart{},gridPeriod{};motion.FrameGrid(gridStart,gridPeriod);
-        const double target=Wardogs::Prediction::FrameTarget(now+latencyMs/1000.,view.framePacer,gridStart,gridPeriod);
-        const double gap=now-lastLive;
-        const bool fallback=gap>Wardogs::Prediction::MaxSpan+.005;
-        const bool settled=gap+latencyMs/1000.<Wardogs::Prediction::MaxSpan-.002&&tick!=660;
-        if(fallback){
-            const auto* snapshot=motion.Latest(now);
-            // No live camera: the captures' own camera readings are extrapolated.
-            if(!snapshot||std::abs(f.camera.location.y-truth(target))>1e-3)return false;
-            ++fallbacks;
-        } else if(settled){
-            double x{},y{};if(!Wardogs::Project(f.camera,p.position,1920,1080,x,y))return false;
-            if(std::abs(x-384)>1.)return false;
-            // The camera must sit on the truth at now+latency (so x is not
-            // trivially 384 from two stale views).
-            if(std::abs(f.camera.location.y-truth(target))>1e-3)return false;
-        }
-        // The first player advances every frame, except while live camera reads are missing: players are placed around
-        // the camera the frame is drawn from, so once that camera's extrapolation
-        // hits MaxSpan (unsettled) or falls back to the newest capture's camera,
-        // they step with it. The screen stays right: frame and players share it.
-        const double moved=p.position.y;
-        const bool stepping=!settled||fallback||previousStepping;previousStepping=!settled||fallback;
-        if(started&&!stepping){double delta=moved-previous;if(delta<=.01||delta>=2)return false;++advances;}previous=moved;started=true;
-    }return advances>=650&&fallbacks>=40;
-}
-static bool MotionTest(){return MotionTest(-25)&&MotionTest(20);}
 static bool CapturePng(const std::filesystem::path& path,bool opaque=false){
     ComPtr<ID3D11Texture2D> back,stage;if(FAILED(swap->GetBuffer(0,IID_PPV_ARGS(&back))))return false;
     D3D11_TEXTURE2D_DESC desc;back->GetDesc(&desc);desc.Usage=D3D11_USAGE_STAGING;desc.BindFlags=0;desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;desc.MiscFlags=0;
@@ -1527,57 +1225,13 @@ static bool CapturePng(const std::filesystem::path& path,bool opaque=false){
     auto format=GUID_WICPixelFormat32bppBGRA;if(FAILED(frame->SetPixelFormat(&format)))return false;
     return SUCCEEDED(frame->WritePixels(desc.Height,desc.Width*4,UINT(pixels.size()),pixels.data()))&&SUCCEEDED(frame->Commit())&&SUCCEEDED(encoder->Commit());
 }
-// Live camera refresh for the render thread. The motion stream captures the
-// camera at ~30 Hz and smoothing delays it further, so ESP trails fast flicks
-// even though player world positions barely move during that window. Re-read
-// just the camera block right before drawing and project with the freshest
-// view; player interpolation is untouched. Any failure keeps the streamed
-// camera for this frame. Returns true only for a real, valid read (into
-// 'camera', with 'readTime' = when the transfer completed); rate-limited skips,
-// busy-device skips and failures return false. The device lock is only tried,
-// never waited on: blocking behind the motion scatter (several ms) can push
-// the frame past vsync, while a skipped read is harmless (the camera predictor
-// continues and falls back to the streamed camera after MaxSpan).
-// Device attempts and busy-device skips are counted for the Freshness log.
-// gameTime: the game world clock read just before and just after the camera;
-// when both agree the camera belongs to that game frame (0 otherwise: a new
-// frame landed mid-read, or the clock is unreadable). Counted for the log.
-static int cameraReadAttempts=0,cameraBusySkips=0,cameraClockStamped=0,cameraClockMismatch=0;
-static bool RefreshCamera(const Wardogs::Frame& frame,Wardogs::Camera& camera,double& readTime,double& gameTime) {
-    gameTime=0;
-    if(!frame.valid||!processReady.load()||!Wardogs::Pointer(frame.cameraManager)||frame.cameraOffset<0)return false;
-    static double lastRefresh=0;const double now=Seconds();
-    if(now-lastRefresh<0.005)return false; // never let the GUI loop outpace the device
-    std::array<std::uint8_t,0x60> data{};DWORD got{};bool ok=false;
-    double clockBefore=0,clockAfter=0;
-    ++cameraReadAttempts;
-    if(!Dma::TryTransfer([&]{
-        if(!Dma::vmm||!Dma::pid)return;
-        auto clock=[&](double& value){
-            DWORD n{};if(!Wardogs::Pointer(frame.world)||!VMMDLL_MemReadEx(Dma::vmm,Dma::pid,frame.world+Wardogs::Offsets::WorldClock,reinterpret_cast<PBYTE>(&value),sizeof(value),&n,VMMDLL_FLAG_NOCACHE)||n!=sizeof(value))value=0;};
-        clock(clockBefore);
-        ok=VMMDLL_MemReadEx(Dma::vmm,Dma::pid,frame.cameraManager+frame.cameraOffset,data.data(),DWORD(data.size()),&got,VMMDLL_FLAG_NOCACHE)&&got==DWORD(data.size());
-        if(ok)clock(clockAfter);
-    })){++cameraBusySkips;return false;}
-    if(ok&&std::isfinite(clockBefore)&&clockBefore>0&&clockBefore==clockAfter){gameTime=clockBefore;++cameraClockStamped;}
-    else if(ok)++cameraClockMismatch;
-    const double completed=Seconds();
-    if(!ok)return false;
-    lastRefresh=now;
-    Wardogs::Camera read{};
-    std::memcpy(&read.location,data.data()+0x10,24);
-    std::memcpy(&read.rotation,data.data()+0x28,24);
-    std::memcpy(&read.fov,data.data()+0x40,4);
-    if(!read.location.Valid()||!read.rotation.Valid(361)||std::abs(read.rotation.x)>90||!std::isfinite(read.fov)||read.fov<=1||read.fov>=160)return false;
-    camera=read;readTime=completed;return true;
-}
 int main(int argc,char** argv){
     // Linker dependent-load flags protect startup imports before main runs.
     // This policy covers subsequent bare-name library loads, including ImGui.
     if(!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)){
         Log("SECURITY ERROR: DLL search restriction failed (%lu).",GetLastError());return 1;
     }
-    Dma::transferThreadName="render"; // GUI thread; RefreshCamera transfers report under this name
+    Dma::transferThreadName="render"; // GUI thread
     if(argc>1&&std::string_view(argv[1])=="--verify-runtime")return Runtime(true)?0:1;
     const bool radarTest=argc>1&&std::string_view(argv[1])=="--radar-test";
     const bool blackTest=argc>1&&std::string_view(argv[1])=="--black-overlay-test";
@@ -1594,7 +1248,6 @@ int main(int argc,char** argv){
     if(!test)PrepareConsole(L"Wardogs Lite - startup and diagnostics");
     if(test){settings.blackBackground=blackTest;settings.radar=radarTest;}
     if(radarTest){settings.esp=false;menu=false;}
-    if(test&&!MotionTest()){std::puts("Motion self-test failed");return 1;}
     wchar_t exe[MAX_PATH];GetModuleFileNameW(nullptr,exe,MAX_PATH);configPath=std::filesystem::path(exe).parent_path()/L"WardogsLite.ini";
     if(!test){SettingsFile(false);Log("Settings loaded. Connecting DMA and game before creating the overlay...");}
     std::thread worker;
@@ -1606,7 +1259,7 @@ int main(int argc,char** argv){
         }
         if(!running){worker.join();return 1;}
     }
-    struct JoinWorker {std::thread& thread;~JoinWorker(){running=false;if(thread.joinable())thread.join();}} joinWorker{worker};
+    struct JoinWorker {std::thread& thread;~JoinWorker(){running=false;readChannel.Stop();if(thread.joinable())thread.join();}} joinWorker{worker};
     CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);timeBeginPeriod(1);ImGui_ImplWin32_EnableDpiAwareness();
     WNDCLASSW wc{};wc.lpfnWndProc=WindowProc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"WardogsLiteOverlay";wc.hCursor=LoadCursor(nullptr,IDC_ARROW);RegisterClassW(&wc);
     int width=test?1280:GetSystemMetrics(SM_CXSCREEN),height=test?900:GetSystemMetrics(SM_CYSCREEN);
@@ -1657,12 +1310,26 @@ int main(int argc,char** argv){
         Log("%s: fuser-safe palette (brightest channel >= %d over the black backdrop)",fuserOk?"PASS":"FAIL",FuserColors::MinChannel);
         captureOk=captureOk&&fuserOk;
     }
-    Wardogs::Frame frame; // reused across rendered frames so SampleInto/PredictInto retain vector capacity
-    Wardogs::Frame rawRadar; // reused: raw radar frame with unread players restored
-    FrameProfiler profiler;MotionView motionView;FreshnessTelemetry freshness;PredictionTrace predictionTrace;
+    Wardogs::Frame frame; // reused across rendered frames so ComposeInto keeps vector capacity
+    FrameProfiler profiler;
+    // Each frame waits for its own read until the display period minus the
+    // time draw, render and present need (DrawMarginMs); a later read is drawn
+    // on the next frame and this one draws the previous read.
+    double displayPeriod=1/60.;
+    {DWM_TIMING_INFO timing{};timing.cbSize=sizeof(timing);
+     if(SUCCEEDED(DwmGetCompositionTimingInfo(nullptr,&timing))&&timing.rateRefresh.uiNumerator&&timing.rateRefresh.uiDenominator)
+         displayPeriod=double(timing.rateRefresh.uiDenominator)/timing.rateRefresh.uiNumerator;}
+    const auto readBudget=std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(std::max(.001,displayPeriod-DrawMarginMs/1000.)));
+    if(!test)Log("Raw reads: display %.1f Hz, each frame waits for its read up to %.1f ms (margin %.1f ms)",1/displayPeriod,std::chrono::duration<double,std::milli>(readBudget).count(),DrawMarginMs);
+    std::uint64_t frameId=0;double lastDrawnRead=0,lastReadMs=0,lastAgeMs=0,windowStart=Seconds();
+    int windowFrames=0,windowMisses=0,windowFallbacks=0,windowHidden=0;Wardogs::Spread ageSpread;
     while(running){
         auto start=Clock::now();
         if(frameLatencyWait){WaitForSingleObjectEx(frameLatencyWait,100,TRUE);profiler.Add(FrameProfiler::WaitStage,start);}
+        // The read for this frame starts now and runs while input and the
+        // ImGui frame are prepared.
+        const auto frameStart=Clock::now();
+        if(!test)readChannel.Trigger(++frameId);
         MSG msg;while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageW(&msg);if(msg.message==WM_QUIT)running=false;}
         static bool deleteHeld=false,endHeld=false,f6Held=false;
         if(!test){
@@ -1691,39 +1358,19 @@ int main(int argc,char** argv){
         UpdateMousePassthrough(window);
         if(!running||!target)break;
         ImGui_ImplDX11_NewFrame();ImGui_ImplWin32_NewFrame();ImGui::NewFrame();
-        std::shared_ptr<const Wardogs::VisualMotion> snapshots;std::string message;float hz{};
-        {std::lock_guard lock(stateMutex);snapshots=history;message=status;hz=readHz;}
+        std::string message;{std::lock_guard lock(stateMutex);message=status;}
         const auto renderSettings=GetSettings();
-        const double renderNow=Seconds();
-        if(test){frame=TestFrame(Seconds()-testStart);message="Self-test: 100 synthetic players";hz=3.33f;}
+        Wardogs::Published published;
+        if(test){frame=TestFrame(Seconds()-testStart);message="Self-test: 100 synthetic players";}
         else {
-            frame.valid=false; // SampleInto/PredictInto overwrite fully; keep capacity when idle
-            const int latencyMs=renderSettings.latencyMs;
-            motionView.Follow(snapshots->Identity());
-            // Camera first (players are placed relative to the predicted camera).
-            // The live read uses the newest capture's camera manager and world.
-            const auto cameraStart=Clock::now();
-            Wardogs::Camera live{};double liveTime{},liveGameTime{},newestTime{};bool fresh=false;
-            if(const auto* newest=snapshots->Newest(newestTime))fresh=RefreshCamera(*newest,live,liveTime,liveGameTime);
-            // Same time base as the players: the camera's game frame mapped with
-            // the motion thread's clock offset. While that mapping is live, a
-            // read whose frame could not be pinned down is left out rather than
-            // mixed in with a different kind of timestamp.
-            if(const double offset=snapshots->ClockOffset();fresh&&std::isfinite(offset)){
-                if(liveGameTime>0)liveTime=liveGameTime+offset;else fresh=false;
-            }
-            motionView.Feed(renderNow,fresh?&live:nullptr,liveTime,snapshots.get());
-            profiler.Add(FrameProfiler::CameraStage,cameraStart);
-            if(renderSettings.esp||(renderSettings.radar&&renderSettings.radarSmoothing)||renderSettings.squadPanel){
-                const auto stats=motionView.Sample(*snapshots,frame,renderNow,latencyMs);
-                if(frame.valid)freshness.Add(stats);
-            }
-            freshness.AddCameraSpan(motionView.lastSpanMs);
-            if(frame.valid){
-                predictionTrace.Write(configPath.parent_path()/L"WardogsLite-trace.csv",renderNow,latencyMs,frame,motionView,*snapshots,fresh,liveTime,liveGameTime);
-                motionView.PickTracePawn(frame,io.DisplaySize.x,io.DisplaySize.y);
-            }
-            freshness.Report(renderNow,latencyMs,motionView.camera,cameraReadAttempts,cameraBusySkips,motionView.liveSamples,motionView.captureSamples,cameraClockStamped,cameraClockMismatch);
+            const auto readStart=Clock::now();
+            if(!readChannel.WaitFor(frameId,frameStart+readBudget))++windowMisses;
+            ++windowFrames;
+            profiler.Add(FrameProfiler::ReadStage,readStart);
+            published=readChannel.Latest();
+            Wardogs::ComposeStats compose;
+            published.history->ComposeInto(frame,Seconds(),&compose);
+            windowFallbacks+=compose.fallbacks;windowHidden+=compose.hidden;
         }
         if(radarTest){
             frame.players.resize(8);frame.camera.rotation.y=45.;
@@ -1736,17 +1383,14 @@ int main(int argc,char** argv){
         auto stageStart=Clock::now();
         Draw(frame,renderSettings,io.DisplaySize.x,io.DisplaySize.y);
         profiler.Add(FrameProfiler::DrawStage,stageStart);
-        // Raw radar: the newest capture plus radar-only players between their
-        // every-3rd-capture reads (they would blink otherwise).
-        const Wardogs::Frame* radarFrame=&frame;
-        if(!test&&!renderSettings.radarSmoothing)radarFrame=snapshots->LatestInto(rawRadar,renderNow)?&rawRadar:nullptr;
+        // Radar and squad panel draw the same read as the ESP.
         stageStart=Clock::now();
-        DrawRadar(radarFrame,renderSettings,io.DisplaySize.x,io.DisplaySize.y);
-        if(!test&&radarDumpRequested.exchange(false))LogNearbyRadar(radarFrame,*snapshots,renderSettings);
-        DrawSquadPanel(radarFrame,renderSettings,io.DisplaySize.x,io.DisplaySize.y);
+        DrawRadar(&frame,renderSettings,io.DisplaySize.x,io.DisplaySize.y);
+        if(!test&&radarDumpRequested.exchange(false))LogNearbyRadar(&frame,*published.history,renderSettings);
+        DrawSquadPanel(&frame,renderSettings,io.DisplaySize.x,io.DisplaySize.y);
         profiler.Add(FrameProfiler::RadarStage,stageStart);
         stageStart=Clock::now();
-        const bool menuChanged=Menu(message,hz);
+        const bool menuChanged=Menu(message,lastReadMs,lastAgeMs);
         profiler.Add(FrameProfiler::MenuStage,stageStart);
         if(menuChanged&&!test)dirtyAt=Seconds();
         if(espTogglePersist.exchange(false))dirtyAt=Seconds();
@@ -1763,6 +1407,19 @@ int main(int argc,char** argv){
         if(GraphicsError(swap->Present(1,0),"Present")){captureOk=false;running=false;}
         profiler.Add(FrameProfiler::PresentStage,stageStart);
         profiler.Report(Seconds());
+        if(!test){
+            // Data age at present: from the end of the drawn read to after Present.
+            double drawnRead=0;
+            if(published.history&&published.history->Newest(drawnRead)&&drawnRead!=lastDrawnRead){
+                lastDrawnRead=drawnRead;lastAgeMs=(Seconds()-drawnRead)*1000.;ageSpread.Add(lastAgeMs);
+            }
+            lastReadMs=published.readMs;
+            if(Seconds()-windowStart>=15){
+                Log("Frames: age at present %s | deadline misses %d of %d | coalesced triggers %d | unposed fallbacks %d | skeletons hidden %d",
+                    ageSpread.Count()?ageSpread.Text("ms").c_str():"n/a",windowMisses,windowFrames,readChannel.TakeCoalesced(),windowFallbacks,windowHidden);
+                ageSpread.Clear();windowFrames=windowMisses=windowFallbacks=windowHidden=0;windowStart=Seconds();
+            }
+        }
         if(overlayTest&&(frames==19||frames==39||frames==59)){
             DwmFlush();HDC screen=GetDC(nullptr);
             auto outside=GetPixel(screen,10,10),inside=GetPixel(screen,60,150);ReleaseDC(nullptr,screen);
@@ -1795,10 +1452,10 @@ int main(int argc,char** argv){
         if(test&&++frames>=60)running=false;
         if(!frameLatencyWait)std::this_thread::sleep_until(start+std::chrono::duration<double>(1./120));
     }
-    running=false;if(worker.joinable())worker.join();if(!test)SettingsFile(true);
+    running=false;readChannel.Stop();if(worker.joinable())worker.join();if(!test)SettingsFile(true);
     ImGui_ImplDX11_Shutdown();ImGui_ImplWin32_Shutdown();ImGui::DestroyContext();target.Reset();dcompVisual.Reset();dcompTarget.Reset();dcompDevice.Reset();if(frameLatencyWait){CloseHandle(frameLatencyWait);frameLatencyWait=nullptr;}swap.Reset();context.Reset();device.Reset();DestroyWindow(window);UnregisterClassW(wc.lpszClassName,wc.hInstance);timeEndPeriod(1);CoUninitialize();
     if(backdrop){DestroyWindow(backdrop);UnregisterClassW(L"LiteTestBackdrop",wc.hInstance);DeleteObject(backdropBrush);}
-    if(test)std::puts(captureOk?"PASS: 100-player motion at -25 and +20 ms compensation; UI/D3D capture; no DMA or settings files opened.":"UI capture failed");
+    if(test)std::puts(captureOk?"PASS: 100 synthetic players; UI/D3D capture; no DMA or settings files opened.":"UI capture failed");
     Log("Shutdown complete.");
     return captureOk?0:1;
 }
