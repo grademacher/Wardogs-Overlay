@@ -1226,6 +1226,11 @@ static bool CapturePng(const std::filesystem::path& path,bool opaque=false){
     return SUCCEEDED(frame->WritePixels(desc.Height,desc.Width*4,UINT(pixels.size()),pixels.data()))&&SUCCEEDED(frame->Commit())&&SUCCEEDED(encoder->Commit());
 }
 int main(int argc,char** argv){
+    // This build sits next to WardogsLite.exe: settings and console log are
+    // named after the executable so the two never share files.
+    wchar_t exe[MAX_PATH];GetModuleFileNameW(nullptr,exe,MAX_PATH);
+    const auto exeStem=std::filesystem::path(exe).stem();
+    logFileName=exeStem.string()+"-console.log";
     // Linker dependent-load flags protect startup imports before main runs.
     // This policy covers subsequent bare-name library loads, including ImGui.
     if(!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)){
@@ -1238,17 +1243,17 @@ int main(int argc,char** argv){
     const bool overlayTest=blackTest||(argc>1&&std::string_view(argv[1])=="--overlay-test");
     expandColorsTest=argc>1&&std::string_view(argv[1])=="--colors-test";
     const bool test=radarTest||overlayTest||expandColorsTest||(argc>1&&std::string_view(argv[1])=="--self-test");
-    Log("Wardogs Lite starting. DELETE: menu | END: exit. Console output is also saved to WardogsLite-console.log.");
+    Log("Wardogs Lite (raw reads) starting. DELETE: menu | END: exit. Console output is also saved to %s.",logFileName.c_str());
     const bool check=argc>1&&std::string_view(argv[1])=="--check-runtime";
     if(!test&&!Runtime()){
         if(!check)MessageBoxW(nullptr,L"A runtime library could not be loaded. See the console for the filename and Windows error.",L"Wardogs Lite",MB_ICONERROR);
         return 1;
     }
     if(check){Log("Runtime passed; DMA not opened.");return 0;}
-    if(!test)PrepareConsole(L"Wardogs Lite - startup and diagnostics");
+    if(!test)PrepareConsole(L"Wardogs Lite (raw reads) - startup and diagnostics");
     if(test){settings.blackBackground=blackTest;settings.radar=radarTest;}
     if(radarTest){settings.esp=false;menu=false;}
-    wchar_t exe[MAX_PATH];GetModuleFileNameW(nullptr,exe,MAX_PATH);configPath=std::filesystem::path(exe).parent_path()/L"WardogsLite.ini";
+    configPath=std::filesystem::path(exe).parent_path()/(exeStem.wstring()+L".ini");
     if(!test){SettingsFile(false);Log("Settings loaded. Connecting DMA and game before creating the overlay...");}
     std::thread worker;
     if(!test){
@@ -1270,7 +1275,7 @@ int main(int argc,char** argv){
         backdrop=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,bg.lpszClassName,L"Overlay test backdrop",WS_POPUP,0,0,width,height,nullptr,nullptr,bg.hInstance,nullptr);
         ShowWindow(backdrop,SW_SHOWNOACTIVATE);UpdateWindow(backdrop);
     }
-    HWND window=CreateWindowExW(OverlayStyle|WS_EX_TRANSPARENT,wc.lpszClassName,L"Wardogs Lite",WS_POPUP,0,0,width,height,nullptr,nullptr,wc.hInstance,nullptr);
+    HWND window=CreateWindowExW(OverlayStyle|WS_EX_TRANSPARENT,wc.lpszClassName,L"Wardogs Lite (raw reads)",WS_POPUP,0,0,width,height,nullptr,nullptr,wc.hInstance,nullptr);
     if(!window){Log("ERROR: overlay window creation failed, Windows error %lu",GetLastError());timeEndPeriod(1);CoUninitialize();return 1;}
     if(!CreateGraphics(window,width,height)||!CreateTarget()){
         MessageBoxW(window,L"Graphics initialization failed. See the console for details.",L"Wardogs Lite",MB_ICONERROR);

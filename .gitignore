@@ -2,6 +2,9 @@
 /bin/WardogsLite.exe
 /bin/WardogsTools.exe
 /bin/WardogsLite.ini
+/bin/WardogsLite-Raw.exe
+/bin/WardogsLite-Raw.ini
+/WardogsLite-Raw-console.log
 /bin/*.pdb
 /bin/*.ilk
 /.vs/

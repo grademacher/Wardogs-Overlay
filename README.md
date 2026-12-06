@@ -1,5 +1,9 @@
 # Wardogs Lite — development copy
 
+## `raw-reads` branch
+
+This branch builds `bin/WardogsLite-Raw.exe`, an overlay without prediction: every displayed frame reads the camera and the drawn players in one scatter and draws exactly what was read. It exists to compare raw reads against the prediction build from `main` by eye. It keeps its own settings (`WardogsLite-Raw.ini`, starting from defaults; copying `WardogsLite.ini` over works) and its own log (`WardogsLite-Raw-console.log`). Never run it at the same time as `WardogsLite.exe` (one DMA session at a time).
+
 The original unsigned executable is deliberately excluded. Build this copy to produce its own `bin/WardogsLite.exe`. Bundled dependency DLLs and `info.db` are copied unchanged; rebuilding the application does not independently authenticate those dependencies.
 
 ## Build
