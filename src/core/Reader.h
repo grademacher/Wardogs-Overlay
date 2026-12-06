@@ -343,6 +343,7 @@ struct Frame {
 // players that would be filtered out anyway.
 struct DrawPolicy {
     bool bones=false;double boneDistance=0;bool teamCheck=true,squadOnEsp=true,showDowned=false,healthBars=false,squadPanel=false;
+    bool espDrawn=false; // ESP draws players at all (boxes, labels), not only skeleton/health
 };
 // Squad membership: shared Guid (pre-made squads, verified 2026-11-15) or
 // presence in the local squad component's member-state array (matchmade

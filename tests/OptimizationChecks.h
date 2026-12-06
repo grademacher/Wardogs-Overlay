@@ -383,6 +383,13 @@ inline void SinglePhaseChecks(){
         const auto drawn=CompatibilityPolicy(true);
         for(int c=0;c<3;++c){const auto f=rig.Capture(rig.seed,drawn);Check(f.valid&&f.players.size()==12&&f.unreadPlayers.empty(),"drawn players must be read every capture");}
     }
+    // Players the ESP draws (boxes) are never tiered, even with skeleton and
+    // health bars off.
+    {
+        MotionRig rig(12,base);rig.reader.radarOnlyTiering=true;
+        DrawPolicy boxes=CompatibilityPolicy(false);boxes.healthBars=false;boxes.espDrawn=true;
+        for(int c=0;c<4;++c){const auto f=rig.Capture(rig.seed,boxes);Check(f.valid&&f.players.size()==12&&f.unreadPlayers.empty(),"ESP-drawn players must be read every capture");}
+    }
     // Light radar-only reads: a tiered read queues only the position and the
     // root-component pointer; every LightFullEvery-th tiered read is a full
     // identity and life check.

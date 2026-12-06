@@ -74,6 +74,18 @@ inline void RawHistoryChecks(){
         double t{};Expect(h.Newest(t)&&t==11.02&&h.Identity().first==1,"ExpiryAndReset: newest/identity wrong");
         ComposeStats stats;Expect(h.ComposeInto(out,11.021,&stats)&&stats.fallbacks==0,"ExpiryAndReset: world change kept old samples");
     }
+    {   // RestoredUnreadDropsOldSkeleton: a drawn player missing its reads is
+        // restored at its last position, but a skeleton older than FallbackAge is not drawn.
+        RawHistory h;Frame out;
+        h.Push(Read({Posed(100,{100,0,0}),Posed(101,{500,0,0})}),10);
+        h.Push(Read({Posed(100,{110,0,0})},{Posed(101,{500,0,0})}),10.02);
+        Expect(h.ComposeInto(out,10.021)&&Find(out,101)&&Find(out,101)->hasBones,"RestoredUnreadDropsOldSkeleton: recent restored skeleton dropped");
+        for(int i=2;i<=6;++i)h.Push(Read({Posed(100,{110.+i,0,0})},{Posed(101,{500,0,0})}),10+i*.02);
+        Expect(h.ComposeInto(out,10.121),"RestoredUnreadDropsOldSkeleton: compose failed");
+        const auto* p=Find(out,101);
+        Expect(p&&Same(p->position,{500,0,0}),"RestoredUnreadDropsOldSkeleton: player not restored");
+        Expect(!p->hasBones&&std::none_of(p->boneValid.begin(),p->boneValid.end(),[](bool b){return b;}),"RestoredUnreadDropsOldSkeleton: skeleton older than 50 ms drawn");
+    }
     {   // ClassifyCapture
         Expect(ClassifyCapture(5,5)==FrameTiming::Clean&&ClassifyCapture(5,5.01)==FrameTiming::Spanned&&ClassifyCapture(0,5)==FrameTiming::Unknown,"ClassifyCapture differs");
     }
@@ -108,6 +120,16 @@ inline void ReadChannelChecks(){
         const auto stopAt=steady_clock::now();c.Stop();worker.join();
         Expect(woke&&steady_clock::now()-stopAt<milliseconds(50),"StopWakes: worker not woken by Stop");
         Expect(!c.WaitTrigger(1),"StopWakes: trigger wait after Stop must return at once");
+    }
+    {   // FramePeriodTracksCadence
+        FrameCadence cadence;
+        Expect(cadence.Period(1/60.)==1/60.,"FramePeriodTracksCadence: empty cadence must use the fallback");
+        for(int i=0;i<40;++i)cadence.Observe(i%10==0?2/144.:1/144.);
+        Expect(std::abs(cadence.Period(1/60.)-1/144.)<1e-9,"FramePeriodTracksCadence: faster monitor than DWM rate not followed");
+        FrameCadence slow;for(int i=0;i<40;++i)slow.Observe(1/30.);
+        Expect(slow.Period(1/60.)==1/60.,"FramePeriodTracksCadence: period must not exceed the DWM rate");
+        FrameCadence junk;for(int i=0;i<40;++i)junk.Observe(i%2?.5:-1.);
+        Expect(junk.Period(1/60.)==1/60.,"FramePeriodTracksCadence: stalls and bad deltas must be ignored");
     }
     {   // SpreadText
         Spread s;for(int i=1;i<=100;++i)s.Add(i);

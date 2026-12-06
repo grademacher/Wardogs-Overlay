@@ -193,9 +193,10 @@ public:
                 const Seen original{p.position,p.dead,p.downed};
                 if(auto seen=lastSeen_.find(p.pawn);seen!=lastSeen_.end()){p.position=seen->second.position;p.dead=seen->second.dead;p.downed=seen->second.downed;}
                 wantHealth=WantsHealth(frame,p,policy);wantPose=WantsPose(frame,p,policy);
+                const bool espDrawn=policy.espDrawn&&PolicyDrawable(frame,p,policy);
                 const Vector judged=p.position;
                 p.position=original.position;p.dead=original.dead;p.downed=original.downed;
-                if(radarOnlyTiering&&!wantHealth&&!wantPose&&lastSeen_.contains(p.pawn)){
+                if(radarOnlyTiering&&!wantHealth&&!wantPose&&!espDrawn&&lastSeen_.contains(p.pawn)){
                     if((captureIndex_+(p.pawn>>4))%RadarOnlyEvery!=0){plans_[i].skip=true;++radarOnlySkipped;continue;}
                     ++radarOnlyRead;
                     if(++lightCount_[p.pawn]%LightFullEvery!=0){

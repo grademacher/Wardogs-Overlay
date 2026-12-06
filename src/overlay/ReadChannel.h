@@ -6,6 +6,7 @@
 // next frame; the frame that missed it draws the previous read.
 #include "overlay/RawMotion.h"
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -60,6 +61,24 @@ public:
         triggered_.notify_all();published_.notify_all();
     }
     int TakeCoalesced(){std::lock_guard lock(mutex_);const int n=coalesced_;coalesced_=0;return n;}
+};
+// The display period the overlay actually runs at, from the gaps between
+// swap-chain waits: the median of the last 32 (stalls and missed vsyncs are
+// outliers), never longer than the DWM rate given as fallback. DWM reports one
+// global rate, which can be slower than the overlay's own monitor; a deadline
+// from it would then hold frames past vsync.
+class FrameCadence {
+    std::array<double,32> gaps_{};std::size_t next_{},count_{};
+public:
+    void Observe(double gap){
+        if(!(gap>.002&&gap<=.1))return;
+        gaps_[next_]=gap;next_=(next_+1)%gaps_.size();count_=std::min(count_+1,gaps_.size());
+    }
+    double Period(double fallback) const {
+        if(count_<8)return fallback;
+        auto sorted=gaps_;std::sort(sorted.begin(),sorted.begin()+count_);
+        return std::min(sorted[count_/2],fallback);
+    }
 };
 // Summary of a sample window for the 15 s log lines.
 class Spread {

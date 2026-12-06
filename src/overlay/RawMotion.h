@@ -26,6 +26,8 @@ inline FrameTiming ClassifyCapture(double before,double after){
 }
 // Per composed frame: unposed players drawn with the previous read's pose, and
 // players drawn without a skeleton although they were posed recently.
+// Restored unread players keep their old position (radar) but lose a skeleton
+// older than FallbackAge.
 struct ComposeStats { int fallbacks{}, hidden{}; };
 
 class RawHistory {
@@ -104,7 +106,12 @@ public:
                 if(newest.time-(*i)->time>Window)break;
                 if(auto found=(*i)->index.find(missing.pawn);found!=(*i)->index.end()){
                     const auto& old=(*i)->frame.players[found->second];
-                    if(Same(old,missing)&&SameSource(old.motion,missing.motion))out.players.push_back(old);
+                    if(Same(old,missing)&&SameSource(old.motion,missing.motion)){
+                        out.players.push_back(old);
+                        // Position may be kept for the radar, but a skeleton
+                        // older than FallbackAge is not drawn.
+                        if(newest.time-(*i)->time>FallbackAge){auto& p=out.players.back();p.hasBones=false;p.boneValid={};p.bones={};}
+                    }
                     break;
                 }
                 if(std::none_of((*i)->frame.unreadPlayers.begin(),(*i)->frame.unreadPlayers.end(),[&](const Player& p){return p.pawn==missing.pawn&&p.state==missing.state&&p.mesh==missing.mesh;}))break;

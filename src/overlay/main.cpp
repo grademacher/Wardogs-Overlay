@@ -58,7 +58,7 @@ using Wardogs::IsSquadMember;
 // What the readers may skip: poses and health only for players the ESP draws.
 static Wardogs::DrawPolicy MakePolicy(const Settings& s){
     Wardogs::DrawPolicy p;p.bones=s.esp&&s.skeleton;p.boneDistance=s.range;p.teamCheck=s.team;p.squadOnEsp=s.squadEsp;
-    p.showDowned=s.downed;p.healthBars=s.esp&&s.health;p.squadPanel=s.squadPanel;return p;
+    p.showDowned=s.downed;p.healthBars=s.esp&&s.health;p.squadPanel=s.squadPanel;p.espDrawn=s.esp;return p;
 }
 static std::filesystem::path configPath;
 static std::mutex stateMutex;
@@ -1320,13 +1320,17 @@ int main(int argc,char** argv){
     // Each frame waits for its own read until the display period minus the
     // time draw, render and present need (DrawMarginMs); a later read is drawn
     // on the next frame and this one draws the previous read.
-    double displayPeriod=1/60.;
+    // The period is the overlay's own measured frame cadence, capped at the
+    // DWM rate (which is global and can be slower than this monitor).
+    double dwmPeriod=1/60.;
     {DWM_TIMING_INFO timing{};timing.cbSize=sizeof(timing);
      if(SUCCEEDED(DwmGetCompositionTimingInfo(nullptr,&timing))&&timing.rateRefresh.uiNumerator&&timing.rateRefresh.uiDenominator)
-         displayPeriod=double(timing.rateRefresh.uiDenominator)/timing.rateRefresh.uiNumerator;}
-    const auto readBudget=std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(std::max(.001,displayPeriod-DrawMarginMs/1000.)));
-    if(!test)Log("Raw reads: display %.1f Hz, each frame waits for its read up to %.1f ms (margin %.1f ms)",1/displayPeriod,std::chrono::duration<double,std::milli>(readBudget).count(),DrawMarginMs);
-    std::uint64_t frameId=0;double lastDrawnRead=0,lastReadMs=0,lastAgeMs=0,windowStart=Seconds();
+         dwmPeriod=double(timing.rateRefresh.uiDenominator)/timing.rateRefresh.uiNumerator;}
+    Wardogs::FrameCadence cadence;Clock::time_point lastFrameStart{};
+    auto readBudget=[&]{
+        return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(std::max(.001,cadence.Period(dwmPeriod)-DrawMarginMs/1000.)));};
+    if(!test)Log("Raw reads: DWM %.1f Hz; each frame waits for its read until the measured frame period minus %.1f ms",1/dwmPeriod,DrawMarginMs);
+    std::uint64_t frameId=0;double lastReadMs=0,lastAgeMs=0,windowStart=Seconds();
     int windowFrames=0,windowMisses=0,windowFallbacks=0,windowHidden=0;Wardogs::Spread ageSpread;
     while(running){
         auto start=Clock::now();
@@ -1334,6 +1338,8 @@ int main(int argc,char** argv){
         // The read for this frame starts now and runs while input and the
         // ImGui frame are prepared.
         const auto frameStart=Clock::now();
+        if(lastFrameStart.time_since_epoch().count())cadence.Observe(std::chrono::duration<double>(frameStart-lastFrameStart).count());
+        lastFrameStart=frameStart;
         if(!test)readChannel.Trigger(++frameId);
         MSG msg;while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageW(&msg);if(msg.message==WM_QUIT)running=false;}
         static bool deleteHeld=false,endHeld=false,f6Held=false;
@@ -1369,7 +1375,7 @@ int main(int argc,char** argv){
         if(test){frame=TestFrame(Seconds()-testStart);message="Self-test: 100 synthetic players";}
         else {
             const auto readStart=Clock::now();
-            if(!readChannel.WaitFor(frameId,frameStart+readBudget))++windowMisses;
+            if(!readChannel.WaitFor(frameId,frameStart+readBudget()))++windowMisses;
             ++windowFrames;
             profiler.Add(FrameProfiler::ReadStage,readStart);
             published=readChannel.Latest();
@@ -1413,15 +1419,14 @@ int main(int argc,char** argv){
         profiler.Add(FrameProfiler::PresentStage,stageStart);
         profiler.Report(Seconds());
         if(!test){
-            // Data age at present: from the end of the drawn read to after Present.
+            // Data age at present, every presented frame: from the end of the
+            // drawn read to after Present (a frame redrawing an older read counts).
             double drawnRead=0;
-            if(published.history&&published.history->Newest(drawnRead)&&drawnRead!=lastDrawnRead){
-                lastDrawnRead=drawnRead;lastAgeMs=(Seconds()-drawnRead)*1000.;ageSpread.Add(lastAgeMs);
-            }
+            if(published.history&&published.history->Newest(drawnRead)){lastAgeMs=(Seconds()-drawnRead)*1000.;ageSpread.Add(lastAgeMs);}
             lastReadMs=published.readMs;
             if(Seconds()-windowStart>=15){
-                Log("Frames: age at present %s | deadline misses %d of %d | coalesced triggers %d | unposed fallbacks %d | skeletons hidden %d",
-                    ageSpread.Count()?ageSpread.Text("ms").c_str():"n/a",windowMisses,windowFrames,readChannel.TakeCoalesced(),windowFallbacks,windowHidden);
+                Log("Frames: age at present %s | deadline misses %d of %d | coalesced triggers %d | unposed fallbacks %d | skeletons hidden %d | frame period %.2f ms",
+                    ageSpread.Count()?ageSpread.Text("ms").c_str():"n/a",windowMisses,windowFrames,readChannel.TakeCoalesced(),windowFallbacks,windowHidden,cadence.Period(dwmPeriod)*1000.);
                 ageSpread.Clear();windowFrames=windowMisses=windowFallbacks=windowHidden=0;windowStart=Seconds();
             }
         }
