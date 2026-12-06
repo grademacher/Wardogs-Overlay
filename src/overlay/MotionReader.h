@@ -35,10 +35,12 @@ class MotionReader {
     // seed can be 10-25 s old; the seed is the fallback for unseen pawns.
     struct Seen {Vector position{};bool dead{},downed{};};
     std::unordered_map<std::uint64_t,Seen> lastSeen_;
+    // Tiered radar-only reads per pawn, for the light/full rotation.
+    std::unordered_map<std::uint64_t,std::uint32_t> lightCount_;
     Vector lastLocal_{};bool hasLastLocal_{};
     // Per frame.players entry: what this capture queued. Kept aligned with
     // frame.players through every removal.
-    struct Plan {bool health{},pose{},cached{},skip{};}; // skip: radar-only, not read this capture
+    struct Plan {bool health{},pose{},cached{},skip{},light{};}; // skip: radar-only, not read this capture; light: radar-only position + root pointer only
     std::vector<Plan> plans_;
     // Owned by this reader's worker, never published in a Frame. Keep capacity
     // across captures.
@@ -142,22 +144,29 @@ public:
     // team-checked friendlies) only feed the radar, which smooths between
     // readings; they are read on every RadarOnlyEvery-th capture, staggered
     // per player. Their 7 descriptors each were most of a full-server read
-    // (live 2026-11-26: ~60-70 radar-only of ~85 players, 5-8 ms reads).
+    // (live 2026-11-26: ~60-70 radar-only of ~85 players, 5-8 ms reads), so
+    // most tiered reads are light (2 descriptors, see LightFullEvery).
     // A skipped player is listed as unread, so prediction and the radar keep
     // its last reading. Counters for the Reader log (reset by the caller).
     static constexpr std::uint64_t RadarOnlyEvery=3;
     bool radarOnlyTiering=true; // off only for parity tests against the baseline reader
     int radarOnlyRead{},radarOnlySkipped{};
+    // Tiered radar-only reads are light (position + root-component pointer, 2
+    // descriptors instead of 7); every LightFullEvery-th of a player's tiered
+    // reads is a full identity and life check. Counters reset by the caller.
+    static constexpr std::uint32_t LightFullEvery=3;
+    int radarOnlyLight{},radarOnlyFull{};
     MotionReader(std::uint64_t base,Reader::ReadFn read,Reader::PrefetchFn prefetch,std::function<double()> sampledAt={}):read_(std::move(read)),prefetch_(std::move(prefetch)),sampledAt_(std::move(sampledAt)),base_(base){}
     Frame Capture(const Frame& seed,const DrawPolicy& policy) {
         if(!seed.valid||!seed.local.motion||!Pointer(seed.controller)||!Pointer(seed.cameraManager)||seed.cameraOffset<0) return {};
-        if(world_!=seed.world){lastLife_.clear();poseMarks_.clear();poseCache_.clear();lastSeen_.clear();hasLastLocal_=false;world_=seed.world;}
+        if(world_!=seed.world){lastLife_.clear();poseMarks_.clear();poseCache_.clear();lastSeen_.clear();lightCount_.clear();hasLastLocal_=false;world_=seed.world;}
         std::unordered_set<std::uint64_t> roster;
         for(const auto& p:seed.players)roster.insert(p.pawn);
         std::erase_if(lastLife_,[&](const auto& pair){return !roster.contains(pair.first);});
         std::erase_if(poseMarks_,[&](const auto& pair){return !roster.contains(pair.first);});
         std::erase_if(poseCache_,[&](const auto& pair){return !roster.contains(pair.first);});
         std::erase_if(lastSeen_,[&](const auto& pair){return !roster.contains(pair.first);});
+        std::erase_if(lightCount_,[&](const auto& pair){return !roster.contains(pair.first);});
         ++captureIndex_;
         Frame frame=seed;
         frame.unreadPlayers.clear();frame.identityRejects=frame.lifeRejects=0;frame.captureTime=0;
@@ -189,6 +198,13 @@ public:
                 if(radarOnlyTiering&&!wantHealth&&!wantPose&&lastSeen_.contains(p.pawn)){
                     if((captureIndex_+(p.pawn>>4))%RadarOnlyEvery!=0){plans_[i].skip=true;++radarOnlySkipped;continue;}
                     ++radarOnlyRead;
+                    if(++lightCount_[p.pawn]%LightFullEvery!=0){
+                        plans_[i].light=true;++radarOnlyLight;
+                        ranges.push_back({p.pawn+Offsets::ActorRootComponent,8});
+                        PositionRange(ranges,source);
+                        continue;
+                    }
+                    ++radarOnlyFull;
                 }
                 IdentityRanges(ranges,p);
                 PositionRange(ranges,source);
@@ -279,7 +295,17 @@ public:
         if(localIdentity!=IdentityResult::Match)return failed(localIdentity==IdentityResult::Changed?"Local identity changed":"Local identity read failed",localIdentity==IdentityResult::Changed);
         // Radar-only players not read this capture: unread, not removed.
         {std::size_t at=0;Remove(frame.players,[&](Player& p){if(!plans_[at++].skip)return false;frame.unreadPlayers.push_back(p);return true;});}
+        std::size_t planAt=0;
         Remove(frame.players,[&](Player& p){
+            if(plans_[planAt++].light) {
+                // Light read: only the root pointer proves identity; life
+                // stays as the last full check saw it.
+                std::uint64_t root{};
+                if(!Read(p.pawn+Offsets::ActorRootComponent,root)){frame.unreadPlayers.push_back(p);return true;}
+                if(root!=p.motion->root){++frame.identityRejects;poseCache_.erase(p.pawn);return true;}
+                RestoreLife(p);
+                return false;
+            }
             const auto identity=Identity(p);
             if(identity!=IdentityResult::Match) {
                 if(identity==IdentityResult::Missing)frame.unreadPlayers.push_back(p);
@@ -307,6 +333,7 @@ public:
         for(std::size_t i=0;i<frame.players.size();++i) {
             auto& p=frame.players[i];
             p.hasBones=false;p.boneValid={};p.bones={};
+            if(plans_[i].light){p.health=-1;p.rawHealth=p.rawMaxHealth=0;p.healthSource=0;continue;}
             struct Health {float current,max;} health{};
             auto valid=[](Health h){return std::isfinite(h.current)&&std::isfinite(h.max)&&h.max>0&&h.max<1e6&&h.current>=0&&h.current<=h.max*2;};
             const bool wanted=plans_[i].health;

@@ -383,6 +383,62 @@ inline void SinglePhaseChecks(){
         const auto drawn=CompatibilityPolicy(true);
         for(int c=0;c<3;++c){const auto f=rig.Capture(rig.seed,drawn);Check(f.valid&&f.players.size()==12&&f.unreadPlayers.empty(),"drawn players must be read every capture");}
     }
+    // Light radar-only reads: a tiered read queues only the position and the
+    // root-component pointer; every LightFullEvery-th tiered read is a full
+    // identity and life check.
+    {
+        MotionRig rig(12,base);rig.reader.radarOnlyTiering=true;
+        DrawPolicy radarOnly=CompatibilityPolicy(false);radarOnly.healthBars=false;
+        rig.Capture(rig.seed,radarOnly);
+        std::map<std::uint64_t,int> full,light;
+        for(int c=0;c<9;++c){
+            const auto f=rig.Capture(rig.seed,radarOnly);
+            Check(f.valid,"light capture failed");
+            for(const auto& p:f.players){
+                Check(rig.Queued(p.pawn+Offsets::ActorRootComponent),"light reads queue 2 fields: root pointer missing");
+                if(rig.Queued(p.pawn+Offsets::UObjectClass)){++full[p.pawn];continue;}
+                ++light[p.pawn];
+                Check(!rig.Queued(p.state+Offsets::PlayerStatePawn)&&!rig.Queued(p.pawn+Offsets::BleedoutState)&&!rig.Queued(p.pawn+Offsets::MoverMesh),"light reads queue 2 fields: identity field queued");
+            }
+        }
+        for(const auto& p:rig.seed.players)Check(full[p.pawn]==1&&light[p.pawn]==2,"light reads queue 2 fields: each player needs 1 full and 2 light reads in 9 captures");
+        Check(rig.reader.radarOnlyLight>0&&rig.reader.radarOnlyFull>0,"light/full counters not kept");
+    }
+    {
+        MotionRig rig(6,base);rig.reader.radarOnlyTiering=true;
+        DrawPolicy radarOnly=CompatibilityPolicy(false);radarOnly.healthBars=false;
+        rig.Capture(rig.seed,radarOnly);
+        const auto& target=rig.seed.players[2];
+        rig.memory.Put(target.pawn+Offsets::ActorRootComponent,std::uint64_t{0x7A000000});
+        bool rejected=false;
+        for(int c=0;c<3&&!rejected;++c){
+            const auto f=rig.Capture(rig.seed,radarOnly);
+            const bool listed=std::any_of(f.players.begin(),f.players.end(),[&](const Player& p){return p.pawn==target.pawn;})||
+                std::any_of(f.unreadPlayers.begin(),f.unreadPlayers.end(),[&](const Player& p){return p.pawn==target.pawn;});
+            if(!listed){Check(f.identityRejects>=1,"light read catches changed root: no identity reject counted");rejected=true;}
+        }
+        Check(rejected,"light read catches changed root: player still listed");
+    }
+    {
+        MotionRig rig(6,base);rig.reader.radarOnlyTiering=true;
+        DrawPolicy radarOnly=CompatibilityPolicy(false);radarOnly.healthBars=false;
+        constexpr std::uint32_t alive=0x111,downed=0x222;
+        rig.seed.lifeTags={alive,downed};
+        auto& target=rig.seed.players[3];target.lifeAddress=target.state+0x900;target.lifeId=downed;target.lifeKind=-1;
+        rig.memory.Put(target.lifeAddress,downed);
+        const auto first=rig.Capture(rig.seed,radarOnly);
+        const auto found=[&](const Frame& f)->const Player*{for(const auto& p:f.players)if(p.pawn==target.pawn)return &p;return nullptr;};
+        Check(found(first)&&found(first)->downed,"life fixture: full read must mark the player downed");
+        rig.memory.Put(target.lifeAddress,alive);
+        bool sawLight=false;
+        for(int c=0;c<9;++c){
+            const auto f=rig.Capture(rig.seed,radarOnly);
+            const auto* p=found(f);if(!p)continue;
+            if(rig.Queued(target.pawn+Offsets::UObjectClass))break; // the next full read may revive it
+            sawLight=true;Check(p->downed,"light read keeps life: downed state lost on a light read");
+        }
+        Check(sawLight,"light read keeps life: no light read observed");
+    }
     std::cout<<"PASS: single-scatter captures ("<<compared<<" match baseline incl. partial failures, disabled bones and world resets; "<<rosterCompared
         <<" exact + rest bone-less across roster changes; no read outside the batch; header, identity, mesh and bone-map changes revalidate the pose cache; eligibility follows fresh position and life)\n";
 }
