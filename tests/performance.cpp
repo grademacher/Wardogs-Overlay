@@ -11,6 +11,7 @@
 #include "AnchorsChecks.h"
 #include "BoneChecks.h"
 #include "PredictionChecks.h"
+#include "RawChecks.h"
 
 using namespace Wardogs;
 static void Require(bool ok,const char* message){if(!ok)throw std::runtime_error(message);}
@@ -225,6 +226,7 @@ int main(){
         OptimizationTests::DumpTests::DumperChecks();
         OptimizationTests::AnchorsTests::AnchorsChecks();
         OptimizationTests::BoneTests::BoneChecks();
+        OptimizationTests::RawTests::RawHistoryChecks();
         OptimizationTests::PredictionTests::PredictionChecks();
         OptimizationTests::PredictionTests::PredictIntoChecks();
         ReuseChecks();ReuseBenchmark();
