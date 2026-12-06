@@ -226,7 +226,7 @@ int main(){
         OptimizationTests::DumpTests::DumperChecks();
         OptimizationTests::AnchorsTests::AnchorsChecks();
         OptimizationTests::BoneTests::BoneChecks();
-        OptimizationTests::RawTests::RawHistoryChecks();
+        OptimizationTests::RawTests::RawHistoryChecks();OptimizationTests::RawTests::ReadChannelChecks();
         OptimizationTests::PredictionTests::PredictionChecks();
         OptimizationTests::PredictionTests::PredictIntoChecks();
         ReuseChecks();ReuseBenchmark();

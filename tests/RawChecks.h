@@ -1,6 +1,8 @@
 #pragma once
 // Raw-reads overlay: what gets drawn (RawHistory).
 #include "../src/overlay/RawMotion.h"
+#include "../src/overlay/ReadChannel.h"
+#include <thread>
 #include <iostream>
 #include <stdexcept>
 
@@ -76,5 +78,43 @@ inline void RawHistoryChecks(){
         Expect(ClassifyCapture(5,5)==FrameTiming::Clean&&ClassifyCapture(5,5.01)==FrameTiming::Spanned&&ClassifyCapture(0,5)==FrameTiming::Unknown,"ClassifyCapture differs");
     }
     std::cout<<"PASS: raw history draws the newest read, restores unread players, falls back one read for unposed skeletons, expires and resets\n";
+}
+inline void ReadChannelChecks(){
+    using namespace std::chrono;
+    auto history=std::make_shared<const RawHistory>();
+    {   // TriggersCoalesce
+        ReadChannel c;c.Trigger(1);c.Trigger(2);c.Trigger(3);
+        const auto first=c.WaitTrigger(0);
+        Expect(first&&*first==3,"TriggersCoalesce: newest trigger not taken");
+        Expect(!c.WaitTrigger(0),"TriggersCoalesce: triggers queued instead of coalesced");
+        Expect(c.TakeCoalesced()==2&&c.TakeCoalesced()==0,"TriggersCoalesce: coalesced count wrong");
+    }
+    {   // LateReadDrawsPrevious
+        ReadChannel c;c.Publish({history,1,10,3});c.Trigger(2);
+        Expect(!c.WaitFor(2,steady_clock::now()+milliseconds(5))&&c.Latest().frameId==1,"LateReadDrawsPrevious: missed deadline did not keep the previous read");
+        std::thread worker([&]{std::this_thread::sleep_for(milliseconds(20));c.Publish({history,2,11,3});});
+        Expect(c.WaitFor(2,steady_clock::now()+milliseconds(500))&&c.Latest().frameId==2,"LateReadDrawsPrevious: late read not delivered");
+        worker.join();
+        Expect(c.WaitFor(1,steady_clock::now()),"LateReadDrawsPrevious: an older frame id must count as delivered");
+    }
+    {   // OlderPublishIgnored
+        ReadChannel c;c.Publish({history,5,10,1});c.Publish({history,4,11,1});
+        Expect(c.Latest().frameId==5,"OlderPublishIgnored: older read replaced a newer one");
+    }
+    {   // StopWakes
+        ReadChannel c;bool woke=false;
+        std::thread worker([&]{woke=!c.WaitTrigger(10).has_value();});
+        std::this_thread::sleep_for(milliseconds(10));
+        const auto stopAt=steady_clock::now();c.Stop();worker.join();
+        Expect(woke&&steady_clock::now()-stopAt<milliseconds(50),"StopWakes: worker not woken by Stop");
+        Expect(!c.WaitTrigger(1),"StopWakes: trigger wait after Stop must return at once");
+    }
+    {   // SpreadText
+        Spread s;for(int i=1;i<=100;++i)s.Add(i);
+        const auto text=s.Text("ms");
+        Expect(text.find("avg 50.5")!=std::string::npos&&text.find("p95 96.0")!=std::string::npos&&text.find("max 100.0")!=std::string::npos,"SpreadText: wrong summary");
+        s.Clear();Expect(s.Text("ms").empty()&&s.Count()==0,"SpreadText: clear failed");
+    }
+    std::cout<<"PASS: read channel coalesces triggers, draws the previous read on a missed deadline, ignores older reads, stops cleanly\n";
 }
 }
