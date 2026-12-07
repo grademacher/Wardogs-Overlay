@@ -5,6 +5,7 @@
 #include "../src/overlay/EspBox.h"
 #include "../src/overlay/ScreenJumps.h"
 #include "../src/overlay/Smoothing.h"
+#include "../src/overlay/WorldJumps.h"
 #include <thread>
 #include <iostream>
 #include <stdexcept>
@@ -206,6 +207,46 @@ inline void ScreenJumpsChecks(){
         j.Clear();Expect(j.bands[0][0].px.Count()==0,"ScreenJumps: clear kept samples");
     }
     std::cout<<"PASS: screen jump meter measures off-path jumps by distance from center, still vs turning"<<std::endl;
+}
+inline void WorldJumpsChecks(){
+    // One player along x, camera at the origin, a displayed frame every 10 ms.
+    auto run=[](WorldJumps& w,const std::vector<double>& xs,double offset,std::uint64_t first=1){
+        for(std::size_t i=0;i<xs.size();++i){
+            Frame f=Read({Posed(100,{offset+xs[i],0,0})});
+            w.Observe(first+i,f,10+i*.01);
+        }
+    };
+    {   // SteadySprintNoJumps: 650 cm/s at 10 m, moving time in the 0-25 m band
+        WorldJumps w;std::vector<double> xs;for(int i=0;i<101;++i)xs.push_back(6.5*i);
+        run(w,xs,1000);
+        Expect(w.bands[0].events==0,"WorldJumps: a steady sprint counted big jumps");
+        Expect(w.bands[0].jump.Count()>90,"WorldJumps: steady sprint jumps not measured");
+        Expect(std::abs(w.bands[0].moving-.99)<.02,"WorldJumps: moving time wrong");
+        for(int b=1;b<WorldJumps::Bands;++b)Expect(w.bands[b].jump.Count()==0,"WorldJumps: wrong distance band");
+    }
+    {   // PeriodicSnaps: at 120 m, a 30 cm snap every 100 ms is one event each
+        // (not two), 100 ms apart, in the 100+ m band
+        WorldJumps w;std::vector<double> xs;double offset=0;
+        for(int i=0;i<201;++i){if(i%10==5)offset+=30;xs.push_back(6.5*i+offset);}
+        run(w,xs,12000);
+        const auto& b=w.bands[3];
+        Expect(b.events==20,"WorldJumps: snaps not counted once each");
+        Expect(b.apart.size()==19,"WorldJumps: intervals not counted");
+        for(double ms:b.apart)Expect(std::abs(ms-100)<.5,"WorldJumps: interval not 100 ms");
+        Expect(w.Text().find("100+ m")!=std::string::npos,"WorldJumps: text lacks the band");
+    }
+    {   // GapsAndTeleportsIgnored; standing is not moving
+        WorldJumps w;std::vector<double> xs;for(int i=0;i<20;++i)xs.push_back(6.5*i);
+        run(w,xs,1000);
+        run(w,{200,206.5,213},1000,30);             // displayed-frame gap: restart
+        Frame t=Read({Posed(100,{1000+5000,0,0})});w.Observe(33,t,11);
+        Frame u=Read({Posed(100,{1000+5006.5,0,0})});w.Observe(34,u,11.01);
+        Expect(w.bands[0].events==0,"WorldJumps: a gap or teleport counted as a jump");
+        WorldJumps still;run(still,std::vector<double>(50,0.),1000);
+        Expect(still.bands[0].moving==0&&still.bands[0].jump.Count()==0,"WorldJumps: a standing player counted as moving");
+        w.Clear();Expect(w.bands[0].jump.Count()==0&&w.bands[0].moving==0,"WorldJumps: not cleared");
+    }
+    std::cout<<"PASS: world jumps measure moving players by distance, count each snap once with its spacing, skip gaps, teleports and standing players"<<std::endl;
 }
 inline void SmoothingChecks(){
     // One player along x, a displayed frame every 10 ms; returns the drawn x

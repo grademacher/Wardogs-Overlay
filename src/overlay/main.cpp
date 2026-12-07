@@ -27,6 +27,7 @@
 #include "overlay/ReadChannel.h"
 #include "overlay/EspBox.h"
 #include "overlay/ScreenJumps.h"
+#include "overlay/WorldJumps.h"
 #include "overlay/Smoothing.h"
 #include <cfloat>
 #include "overlay/MapOverlay.h"
@@ -1396,7 +1397,7 @@ int main(int argc,char** argv){
         return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(std::max(.001,cadence.Period(dwmPeriod)-DrawMarginMs/1000.)));};
     if(!test)Log("Raw reads: DWM %.1f Hz; each frame waits for its read until the measured frame period minus %.1f ms",1/dwmPeriod,DrawMarginMs);
     std::uint64_t frameId=0;double lastReadMs=0,lastAgeMs=0,windowStart=Seconds();
-    int windowFrames=0,windowMisses=0,windowFallbacks=0,windowHidden=0,windowFilled=0,windowCapped=0;double windowCorrection=0;Wardogs::MotionSmoother smoother;Wardogs::ScreenJumps screenJumps;std::uint64_t screenFrame=0;Wardogs::Spread ageSpread,presentSpread,gameStepSpread;
+    int windowFrames=0,windowMisses=0,windowFallbacks=0,windowHidden=0,windowFilled=0,windowCapped=0;double windowCorrection=0;Wardogs::MotionSmoother smoother;Wardogs::ScreenJumps screenJumps;Wardogs::WorldJumps worldJumps;std::uint64_t screenFrame=0,worldFrame=0;Wardogs::Spread ageSpread,presentSpread,gameStepSpread;
     // On-screen age: a presented frame reaches the screen at the next refresh
     // at the earliest. Vblank phase and period come from DWM, re-sampled each
     // second and extrapolated with QPC in between.
@@ -1457,6 +1458,7 @@ int main(int argc,char** argv){
             published=readChannel.Latest();
             Wardogs::ComposeStats compose;
             published.history->ComposeInto(frame,Seconds(),&compose);
+            if(reading&&!test)worldJumps.Observe(++worldFrame,frame,Seconds()); // before smoothing: the game's own movement
             Wardogs::MotionSmoother::Stats smooth;
             if(renderSettings.smoothing)smoother.Apply(frame,Seconds(),&smooth);else smoother.Clear();
             if(reading){windowFallbacks+=compose.fallbacks;windowHidden+=compose.hidden;windowFilled+=smooth.smoothed;windowCapped+=smooth.capped;windowCorrection+=smooth.correction;}
@@ -1538,8 +1540,9 @@ int main(int argc,char** argv){
                     Log("Skeleton screen jumps, position point (px off a steady path per displayed frame, by angle from screen center): %s",screenJumps.Text().c_str());
                     Log("Skeleton screen jumps, pelvis bone (the drawn skeleton): %s",screenJumps.PelvisText().c_str());
                     Log("Skeleton drift from the position point (change of the pelvis's horizontal gap): %s",screenJumps.DriftText().c_str());
+                    Log("World jumps before smoothing (moving players, cm off a steady path per displayed frame, by distance; big jumps and the time between one player's big jumps): %s",worldJumps.Text().c_str());
                 }
-                screenJumps.Clear();
+                screenJumps.Clear();worldJumps.Clear();
                 ageSpread.Clear();presentSpread.Clear();gameStepSpread.Clear();gameSteps.ClearCounts();
                 windowFrames=windowMisses=windowFallbacks=windowHidden=windowFilled=windowCapped=0;windowCorrection=0;windowStart=Seconds();
             }
