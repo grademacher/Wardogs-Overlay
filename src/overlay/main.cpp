@@ -1401,7 +1401,7 @@ int main(int argc,char** argv){
         return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(std::max(.001,cadence.Period(dwmPeriod)-DrawMarginMs/1000.)));};
     if(!test)Log("Raw reads: DWM %.1f Hz; each frame waits for its read until the measured frame period minus %.1f ms",1/dwmPeriod,DrawMarginMs);
     std::uint64_t frameId=0;double lastReadMs=0,lastAgeMs=0,windowStart=Seconds();
-    int windowFrames=0,windowMisses=0,windowFallbacks=0,windowHidden=0,windowFilled=0,windowCapped=0;double windowCorrection=0;Wardogs::MotionSmoother smoother;Wardogs::ScreenJumps screenJumps;Wardogs::WorldJumps worldJumps;Wardogs::StepFill stepFill;int windowFillFrames=0,windowFillStops=0;double windowFillShift=0;std::uint64_t screenFrame=0,worldFrame=0;Wardogs::Spread ageSpread,presentSpread,gameStepSpread;
+    int windowFrames=0,windowMisses=0,windowFallbacks=0,windowHidden=0,windowFilled=0,windowCapped=0;double windowCorrection=0;Wardogs::MotionSmoother smoother;Wardogs::ScreenJumps screenJumps;Wardogs::WorldJumps worldJumps;Wardogs::StepFill stepFill;int windowFillFrames=0,windowFillHolds=0,windowFillStops=0;double windowFillShift=0;Wardogs::StepFill::Angle windowFillAngles[Wardogs::StepFill::Angles]{};std::uint64_t screenFrame=0,worldFrame=0;Wardogs::Spread ageSpread,presentSpread,gameStepSpread;
     // On-screen age: a presented frame reaches the screen at the next refresh
     // at the earliest. Vblank phase and period come from DWM, re-sampled each
     // second and extrapolated with QPC in between.
@@ -1467,7 +1467,7 @@ int main(int argc,char** argv){
             if(renderSettings.stepFill)stepFill.Apply(frame,Seconds(),&fill);else stepFill.Clear();
             Wardogs::MotionSmoother::Stats smooth;
             if(renderSettings.smoothing)smoother.Apply(frame,Seconds(),&smooth);else smoother.Clear();
-            if(reading){windowFallbacks+=compose.fallbacks;windowHidden+=compose.hidden;windowFilled+=smooth.smoothed;windowCapped+=smooth.capped;windowCorrection+=smooth.correction;windowFillFrames+=fill.filled;windowFillStops+=fill.stops;windowFillShift+=fill.shift;}
+            if(reading){windowFallbacks+=compose.fallbacks;windowHidden+=compose.hidden;windowFilled+=smooth.smoothed;windowCapped+=smooth.capped;windowCorrection+=smooth.correction;windowFillFrames+=fill.filled;windowFillHolds+=fill.holds;windowFillStops+=fill.stops;windowFillShift+=fill.shift;for(int a=0;a<Wardogs::StepFill::Angles;++a){windowFillAngles[a].frames+=fill.angles[a].frames;windowFillAngles[a].filled+=fill.angles[a].filled;windowFillAngles[a].shift+=fill.angles[a].shift;}}
             if(test){
                 message="Self-test: 100 synthetic players";
                 if(frames==59){
@@ -1536,8 +1536,8 @@ int main(int argc,char** argv){
             lastReadMs=published.readMs;
             if(Seconds()-windowStart>=15){
                 if(windowFrames){
-                    Log("Frames: age on screen (next refresh, at least) %s | read to present %s | deadline misses %d of %d | coalesced triggers %d | unposed fallbacks %d | skeletons hidden %d | step fill %s: player frames filled %d, stops eased %d, avg %.1f cm off the read | smoothing %s: players moved %d, avg %.1f cm, at the cap %d | frame period %.2f ms",
-                        ageSpread.Count()?ageSpread.Text("ms").c_str():"n/a",presentSpread.Count()?presentSpread.Text("ms").c_str():"n/a",windowMisses,windowFrames,readChannel.TakeCoalesced(),windowFallbacks,windowHidden,renderSettings.stepFill?"on":"off",windowFillFrames,windowFillStops,windowFillFrames?windowFillShift/windowFillFrames:0.,renderSettings.smoothing?"on":"off",windowFilled,windowFilled?windowCorrection/windowFilled:0.,windowCapped,cadence.Period(dwmPeriod)*1000.);
+                    Log("Frames: age on screen (next refresh, at least) %s | read to present %s | deadline misses %d of %d | coalesced triggers %d | unposed fallbacks %d | skeletons hidden %d | step fill %s: player frames filled %d, late updates waited for %d, stops eased %d, avg %.1f cm off the read | smoothing %s: players moved %d, avg %.1f cm, at the cap %d | frame period %.2f ms",
+                        ageSpread.Count()?ageSpread.Text("ms").c_str():"n/a",presentSpread.Count()?presentSpread.Text("ms").c_str():"n/a",windowMisses,windowFrames,readChannel.TakeCoalesced(),windowFallbacks,windowHidden,renderSettings.stepFill?"on":"off",windowFillFrames,windowFillHolds,windowFillStops,windowFillFrames?windowFillShift/windowFillFrames:0.,renderSettings.smoothing?"on":"off",windowFilled,windowFilled?windowCorrection/windowFilled:0.,windowCapped,cadence.Period(dwmPeriod)*1000.);
                     const double gameFrame=gameSteps.FramePeriod();
                     Log("Game frames per displayed frame: same again %d, next %d, skipped ahead %d, clock unread %d | game frame ~%.1f ms (~%.0f fps) | game time per displayed frame %s",
                         gameSteps.repeats,gameSteps.steps,gameSteps.skips,gameSteps.unknown,gameFrame*1000.,gameFrame>0?1/gameFrame:0.,gameStepSpread.Count()?gameStepSpread.Text("ms").c_str():"n/a");
@@ -1546,12 +1546,21 @@ int main(int argc,char** argv){
                     Log("Skeleton screen jumps, position point (px off a steady path per displayed frame, by angle from screen center): %s",screenJumps.Text().c_str());
                     Log("Skeleton screen jumps, pelvis bone (the drawn skeleton): %s",screenJumps.PelvisText().c_str());
                     Log("Skeleton drift from the position point (change of the pelvis's horizontal gap): %s",screenJumps.DriftText().c_str());
+                    {
+                        std::string angles;
+                        for(int a=0;a<Wardogs::StepFill::Angles;++a){
+                            const auto& w=windowFillAngles[a];char one[128];
+                            std::snprintf(one,sizeof(one),"%s%d%s deg: filled %d of %d posed player frames, avg %.2f cm off the read",a?" | ":"",a*15,a==Wardogs::StepFill::Angles-1?"+":("-"+std::to_string((a+1)*15)).c_str(),w.filled,w.frames,w.frames?w.shift/w.frames:0.);
+                            angles+=one;
+                        }
+                        Log("Step fill by angle from the view axis (%s): %s",renderSettings.stepFill?"on":"off",angles.c_str());
+                    }
                     Log("World jumps before step fill and smoothing (posed moving players by angle from the view axis and distance: held = position unchanged from the frame before; jump = cm off a steady path per displayed frame; big jumps and the time between one player's big jumps):");
                     for(int row=0;row<Wardogs::WorldJumps::Angles;++row)Log("  %s",worldJumps.RowText(row).c_str());
                 }
                 screenJumps.Clear();worldJumps.Clear();
                 ageSpread.Clear();presentSpread.Clear();gameStepSpread.Clear();gameSteps.ClearCounts();
-                windowFrames=windowMisses=windowFallbacks=windowHidden=windowFilled=windowCapped=0;windowCorrection=0;windowFillFrames=windowFillStops=0;windowFillShift=0;windowStart=Seconds();
+                windowFrames=windowMisses=windowFallbacks=windowHidden=windowFilled=windowCapped=0;windowCorrection=0;windowFillFrames=windowFillHolds=windowFillStops=0;windowFillShift=0;for(auto& a:windowFillAngles)a={};windowStart=Seconds();
             }
         }
         if(overlayTest&&(frames==19||frames==39||frames==59)){

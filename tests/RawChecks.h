@@ -305,14 +305,44 @@ inline void StepFillChecks(){
         Expect(total.filled>100&&total.shift>0,"StepFill: stats not counted");
         Expect(Near(drawn.back().bones[0],drawn.back().position+Vector{0,0,90}),"StepFill: skeleton not moved with the player");
     }
-    {   // StopEases: after a stop the overshoot is at most one leap, then eases
-        // back onto the player without a snap
+    {   // StopEases: after a stop the overshoot is at most one leap and the
+        // slack, the skeleton waits, then eases back onto the player without a snap
         StepFill s;auto xs=stairs(80,8,650);for(int i=0;i<60;++i)xs.push_back(xs.back());
         StepFill::Stats total;const auto out=run(s,xs,&total);
-        for(std::size_t i=0;i<xs.size();++i)Expect(out[i]-xs[i]<=60,"StepFill: stop overshoot above one leap");
+        for(std::size_t i=0;i<xs.size();++i)Expect(out[i]-xs[i]<=650*(.08+StepFill::Slack)+.5,"StepFill: stop overshoot above one leap");
+        for(std::size_t i=83;i<=87;++i)Expect(out[i]>=out[i-1]-1e-9,"StepFill: eased back before the stop was sure");
         for(std::size_t i=81;i<xs.size();++i)Expect(std::abs(out[i]-out[i-1])<=20,"StepFill: snapped back after a stop");
         Expect(std::abs(out.back()-xs.back())<.5,"StepFill: did not settle after a stop");
         Expect(total.stops>=1,"StepFill: stop not counted");
+    }
+    {   // LateUpdateHolds: leaps every 12 frames, one arriving 4 frames late:
+        // the skeleton waits for it and never moves backward; no stop counted
+        StepFill s;std::vector<double> xs;double x=100;int next=12;
+        for(int i=0;i<160;++i){if(i==next){x=100+6.5*i;next+=(next==60?16:12);}xs.push_back(x);}
+        StepFill::Stats total;const auto out=run(s,xs,&total);
+        for(int i=30;i<160;++i)Expect(out[i]>=out[i-1]-1e-9,"StepFill: rubber-banded on a late update");
+        Expect(total.stops==0,"StepFill: a late update counted as a stop");
+    }
+    {   // GameClockBeats: display frames every 10 ms, the game's clock with
+        // a repeated and a skipped game frame now and then; the game moves the
+        // player every 8 game frames: steps stay even (within 4 cm).
+        StepFill s;std::vector<double> out;double game=100;
+        for(int i=0;i<200;++i){
+            game+=(i%17==5)?0:(i%17==6)?.02:.01;
+            const int gameFrame=int(std::lround((game-100)/.01));
+            Frame f=Read({Posed(100,{100+6.5*(gameFrame/8*8),0,0})});f.gameTime=game;
+            s.Apply(f,10+i*.01);out.push_back(f.players[0].position.x);
+        }
+        for(int i=40;i<200;++i)Expect(std::abs(out[i]-out[i-1]-6.5)<=4.,"StepFill: uneven steps when the game clock repeats and skips frames");
+    }
+    {   // UnposedAndAngleStats: a player without a skeleton (radar-only) is
+        // drawn as read; stats split by angle from the view axis
+        StepFill s;StepFill::Stats total;
+        for(int i=0;i<40;++i){Frame f=Read({Posed(100,{100+6.5*(i/8*8),0,0},false)});s.Apply(f,10+i*.01,&total);
+            Expect(f.players[0].position.x==100+6.5*(i/8*8),"StepFill: an unposed player was filled");}
+        StepFill a;StepFill::Stats angled;const double side=1000*std::tan(50*3.14159265358979323846/180);
+        for(int i=0;i<80;++i){Frame f=Read({Posed(100,{1000,side+6.5*(i/8*8),0})});a.Apply(f,10+i*.01,&angled);}
+        Expect(angled.angles[3].frames==80&&angled.angles[3].filled>40&&angled.angles[0].frames==0,"StepFill: angle stats wrong");
     }
     {   // TeleportGapDeathReset: drawn as read
         StepFill s;auto xs=stairs(40,4,650);xs.push_back(xs.back());xs.push_back(9000);
