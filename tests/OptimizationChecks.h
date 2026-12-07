@@ -258,6 +258,31 @@ inline void SinglePhaseChecks(){
         Check(posed(rebuilt)==12,"header change must re-pose on the next capture");
         Check(rebuilt.players[4].bones[0].z==95.&&rebuilt.players[3].bones[0].z==90.,"bones must come from the new pose array");
     }
+    // Implausible header: a transient bad read keeps the cached array, so the
+    // player is unposed for that capture only and posed again on the next one
+    // (no re-cache capture). Recorded with its values for the log.
+    {
+        MotionRig rig(12,base);
+        rig.Capture(rig.seed,policy);
+        Check(posed(rig.Capture(rig.seed,policy))==12,"BadHeader: warm pose cache must pose everyone");
+        const auto& bad=rig.seed.players[4];
+        const auto at=bad.mesh+bad.motion->poseOffset;
+        Array good{};rig.memory.Read(at,&good,sizeof(good));
+        rig.memory.Put(at,Array{0,0,0});
+        rig.reader.poseFailures={};rig.reader.badHeaders={};
+        const auto broken=rig.Capture(rig.seed,policy);
+        Check(posed(broken)==11&&!broken.players[4].hasBones&&rig.reader.poseFailures.headerInvalid==1,"BadHeader: an implausible header must unpose only that player");
+        Check(rig.reader.badHeaders.withCache==1&&rig.reader.badHeaders.samples.size()==1&&rig.reader.badHeaders.samples[0].cachedData==good.data&&rig.reader.badHeaders.samples[0].count==0,"BadHeader: the implausible header must be recorded with the cached values");
+        rig.memory.Put(at,good);
+        rig.reader.poseFailures={};
+        const auto back=rig.Capture(rig.seed,policy);
+        Check(posed(back)==12&&rig.reader.poseFailures.Total()==0,"BadHeader: a header back to the cached one must pose on the next capture without re-caching");
+        Check(rig.reader.badHeaders.recovered==1,"BadHeader: a header back to the cached one must count as recovered");
+        // Without a cache entry it is still counted (no cache to keep).
+        MotionRig cold(12,base);cold.memory.Put(cold.seed.players[4].mesh+cold.seed.players[4].motion->poseOffset,Array{0,0,0});
+        cold.Capture(cold.seed,policy);
+        Check(cold.reader.badHeaders.noCache==1&&cold.reader.badHeaders.withCache==0,"BadHeader: an implausible header without a cache entry must count as no-cache");
+    }
     // Game clock: read in the same single batch and carried on the frame
     // (game-frame step diagnostics); 0 when unreadable or implausible.
     {

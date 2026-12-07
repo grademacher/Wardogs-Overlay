@@ -376,6 +376,19 @@ static void Worker() {
                     {const auto& f=reader.poseFailures;
                      if(f.Total())Log("Skeleton reads not built: %d (header unread %d, header implausible %d, new header %d, no longer wanted %d, component transform %d, too few bones %d)",
                         f.Total(),f.headerUnread,f.headerInvalid,f.headerNew,f.notWanted,f.component,f.bones);}
+                    {const auto& b=reader.badHeaders;
+                     if(b.withCache||b.noCache){
+                        std::string text;
+                        for(const auto& s:b.samples){
+                            char one[128];
+                            std::snprintf(one,sizeof(one)," [data %llx count %d capacity %d | cached %llx count %d]",
+                                (unsigned long long)s.data,s.count,s.capacity,(unsigned long long)s.cachedData,s.cachedCount);
+                            text+=one;
+                        }
+                        Log("Implausible skeleton headers: %d with a cached array (kept), %d without | next header back to the cached array %d, different %d | first%s",
+                            b.withCache,b.noCache,b.recovered,b.changed,text.c_str());
+                     }}
+                    reader.badHeaders={};
                     reader.poseFailures={};
                     reader.poseBudgetHits=reader.posesBuilt=reader.posesWanted=reader.poseHeaderMoves=reader.radarOnlyRead=reader.radarOnlyLight=reader.radarOnlyFull=reader.radarOnlySkipped=0;
                     if(reader.pageCaptures){

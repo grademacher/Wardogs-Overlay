@@ -28,6 +28,9 @@ class MotionReader {
     // bones, ancestors) still implies exactly the cached indices.
     struct PoseCache { std::uint64_t mesh{}; Array array{}; std::vector<int> indices; int poseOffset=-1; };
     std::unordered_map<std::uint64_t,PoseCache> poseCache_;
+    // Pawns whose last header read was implausible while cached: their next
+    // plausible header counts as recovered (back to the cache) or changed.
+    std::unordered_map<std::uint64_t,bool> badPending_;
     std::vector<int> indexScratch_;
     std::uint64_t captureIndex_{};
     // This reader's own last fresh observation per pawn (and of the local
@@ -196,6 +199,16 @@ public:
         int headerUnread{},headerInvalid{},headerNew{},notWanted{},component{},bones{};
         int Total() const {return headerUnread+headerInvalid+headerNew+notWanted+component+bones;}
     } poseFailures;
+    // Implausible pose headers (reset by the caller): with or without a cache
+    // entry (the cache is kept: a transient bad read must not cost a re-cache
+    // capture), how many came back to the cached array on the pawn's next
+    // header read, and the first few header values per log window.
+    struct BadHeader {std::uint64_t data{},cachedData{};std::int32_t count{},capacity{},cachedCount{};};
+    struct BadHeaders {
+        int withCache{},noCache{},recovered{},changed{};
+        std::vector<BadHeader> samples;
+        static constexpr std::size_t MaxSamples=4;
+    } badHeaders;
     // Players nothing draws in detail (no pose, no health: outside ESP range,
     // team-checked friendlies) only feed the radar, which smooths between
     // readings; they are read on every RadarOnlyEvery-th capture, staggered
@@ -232,12 +245,13 @@ public:
     MotionReader(std::uint64_t base,Reader::ReadFn read,Reader::PrefetchFn prefetch,std::function<double()> sampledAt={}):read_(std::move(read)),prefetch_(std::move(prefetch)),sampledAt_(std::move(sampledAt)),base_(base){}
     Frame Capture(const Frame& seed,const DrawPolicy& policy) {
         if(!seed.valid||!seed.local.motion||!Pointer(seed.controller)||!Pointer(seed.cameraManager)||seed.cameraOffset<0) return {};
-        if(world_!=seed.world){lastLife_.clear();poseMarks_.clear();poseCache_.clear();lastSeen_.clear();lightCount_.clear();hasLastLocal_=false;hasLastCamera_=false;world_=seed.world;}
+        if(world_!=seed.world){lastLife_.clear();poseMarks_.clear();poseCache_.clear();badPending_.clear();lastSeen_.clear();lightCount_.clear();hasLastLocal_=false;hasLastCamera_=false;world_=seed.world;}
         std::unordered_set<std::uint64_t> roster;
         for(const auto& p:seed.players)roster.insert(p.pawn);
         std::erase_if(lastLife_,[&](const auto& pair){return !roster.contains(pair.first);});
         std::erase_if(poseMarks_,[&](const auto& pair){return !roster.contains(pair.first);});
         std::erase_if(poseCache_,[&](const auto& pair){return !roster.contains(pair.first);});
+        std::erase_if(badPending_,[&](const auto& pair){return !roster.contains(pair.first);});
         std::erase_if(lastSeen_,[&](const auto& pair){return !roster.contains(pair.first);});
         std::erase_if(lightCount_,[&](const auto& pair){return !roster.contains(pair.first);});
         ++captureIndex_;
@@ -487,16 +501,24 @@ public:
                 header.data==entry->second.array.data&&header.count==entry->second.array.count;
             if(!hit) {
                 // Relaxed limits: count up to 2048, removed redundant capacity>4096 check.
+                // Implausible: keep the cache. Live (2026-12-06) these were
+                // mostly followed by the same array again; erasing cost a
+                // second unposed capture to re-cache it.
                 if(!Pointer(header.data)||header.count<10||header.count>2048||header.capacity<header.count) {
-                    if(entry!=poseCache_.end())poseCache_.erase(entry);
+                    const bool kept=entry!=poseCache_.end()&&entry->second.mesh==p.mesh;
+                    if(kept){++badHeaders.withCache;badPending_[p.pawn]=true;}else ++badHeaders.noCache;
+                    if(badHeaders.samples.size()<BadHeaders::MaxSamples)
+                        badHeaders.samples.push_back({header.data,kept?entry->second.array.data:0,header.count,header.capacity,kept?entry->second.array.count:0});
                     ++poseFailures.headerInvalid;continue;
                 }
+                if(badPending_.erase(p.pawn))++badHeaders.changed;
                 if(entry!=poseCache_.end()&&entry->second.mesh==p.mesh)++poseHeaderMoves;
                 auto& cache=poseCache_[p.pawn];cache.mesh=p.mesh;cache.array=header;cache.poseOffset=source.poseOffset;
                 PoseIndices(source,header,cache.indices);
                 ++poseFailures.headerNew;
                 continue; // transforms for this header arrive next capture
             }
+            if(badPending_.erase(p.pawn))++badHeaders.recovered;
             const auto& cache=entry->second;
             // Fresh position and life: a player that died or left range this
             // capture is not posed from transforms queued on the seed.
