@@ -385,8 +385,8 @@ static void Worker() {
                                 (unsigned long long)s.data,s.count,s.capacity,(unsigned long long)s.cachedData,s.cachedCount);
                             text+=one;
                         }
-                        Log("Implausible skeleton headers: %d with a cached array (kept), %d without | next header back to the cached array %d, different %d | first%s",
-                            b.withCache,b.noCache,b.recovered,b.changed,text.c_str());
+                        Log("Implausible skeleton headers: %d with a cached array (kept; all-zero, posed from the cached array %d), %d without | next header back to the cached array %d, different %d | first%s",
+                            b.withCache,b.blankBuilt,b.noCache,b.recovered,b.changed,text.c_str());
                      }}
                     reader.badHeaders={};
                     reader.poseFailures={};
@@ -1391,7 +1391,7 @@ int main(int argc,char** argv){
         return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(std::max(.001,cadence.Period(dwmPeriod)-DrawMarginMs/1000.)));};
     if(!test)Log("Raw reads: DWM %.1f Hz; each frame waits for its read until the measured frame period minus %.1f ms",1/dwmPeriod,DrawMarginMs);
     std::uint64_t frameId=0;double lastReadMs=0,lastAgeMs=0,windowStart=Seconds();
-    int windowFrames=0,windowMisses=0,windowFallbacks=0,windowHidden=0;Wardogs::Spread ageSpread,presentSpread,gameStepSpread;
+    int windowFrames=0,windowMisses=0,windowFallbacks=0,windowHidden=0,windowFilled=0;Wardogs::Spread ageSpread,presentSpread,gameStepSpread;
     // On-screen age: a presented frame reaches the screen at the next refresh
     // at the earliest. Vblank phase and period come from DWM, re-sampled each
     // second and extrapolated with QPC in between.
@@ -1452,7 +1452,7 @@ int main(int argc,char** argv){
             published=readChannel.Latest();
             Wardogs::ComposeStats compose;
             published.history->ComposeInto(frame,Seconds(),&compose);
-            if(reading){windowFallbacks+=compose.fallbacks;windowHidden+=compose.hidden;}
+            if(reading){windowFallbacks+=compose.fallbacks;windowHidden+=compose.hidden;windowFilled+=compose.filled;}
             if(test){
                 message="Self-test: 100 synthetic players";
                 if(frames==59){
@@ -1518,14 +1518,14 @@ int main(int argc,char** argv){
             lastReadMs=published.readMs;
             if(Seconds()-windowStart>=15){
                 if(windowFrames){
-                    Log("Frames: age on screen (next refresh, at least) %s | read to present %s | deadline misses %d of %d | coalesced triggers %d | unposed fallbacks %d | skeletons hidden %d | frame period %.2f ms",
-                        ageSpread.Count()?ageSpread.Text("ms").c_str():"n/a",presentSpread.Count()?presentSpread.Text("ms").c_str():"n/a",windowMisses,windowFrames,readChannel.TakeCoalesced(),windowFallbacks,windowHidden,cadence.Period(dwmPeriod)*1000.);
+                    Log("Frames: age on screen (next refresh, at least) %s | read to present %s | deadline misses %d of %d | coalesced triggers %d | unposed fallbacks %d | skeletons hidden %d | repeated game frames filled %d (players) | frame period %.2f ms",
+                        ageSpread.Count()?ageSpread.Text("ms").c_str():"n/a",presentSpread.Count()?presentSpread.Text("ms").c_str():"n/a",windowMisses,windowFrames,readChannel.TakeCoalesced(),windowFallbacks,windowHidden,windowFilled,cadence.Period(dwmPeriod)*1000.);
                     const double gameFrame=gameSteps.FramePeriod();
                     Log("Game frames per displayed frame: same again %d, next %d, skipped ahead %d, clock unread %d | game frame ~%.1f ms (~%.0f fps) | game time per displayed frame %s",
                         gameSteps.repeats,gameSteps.steps,gameSteps.skips,gameSteps.unknown,gameFrame*1000.,gameFrame>0?1/gameFrame:0.,gameStepSpread.Count()?gameStepSpread.Text("ms").c_str():"n/a");
                 }
                 ageSpread.Clear();presentSpread.Clear();gameStepSpread.Clear();gameSteps.ClearCounts();
-                windowFrames=windowMisses=windowFallbacks=windowHidden=0;windowStart=Seconds();
+                windowFrames=windowMisses=windowFallbacks=windowHidden=windowFilled=0;windowStart=Seconds();
             }
         }
         if(overlayTest&&(frames==19||frames==39||frames==59)){

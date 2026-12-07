@@ -11,6 +11,7 @@ namespace OptimizationTests::RawTests {
 using namespace Wardogs;
 inline void Expect(bool ok,const char* message){if(!ok)throw std::runtime_error(message);}
 inline bool Same(Vector a,Vector b){return a.x==b.x&&a.y==b.y&&a.z==b.z;}
+inline bool Near(Vector a,Vector b){return (a-b).Length()<.001;}
 inline Player Posed(std::uint64_t pawn,Vector position,bool bones=true){
     Player p;p.pawn=pawn;p.state=pawn+200;p.mesh=pawn+400;p.position=position;p.poseWanted=true;
     if(bones){p.hasBones=true;p.boneValid.fill(true);for(size_t b=0;b<22;++b)p.bones[b]=position+Vector{0,0,90.-b*4};}
@@ -114,10 +115,46 @@ inline void RawHistoryChecks(){
         Expect(h.ComposeInto(out,10.011,&stats)&&!Find(out,100)->hasBones,"UnwantedPoseNoFallback: unwanted skeleton drawn by the fallback");
         Expect(stats.fallbacks==0&&stats.hidden==0,"UnwantedPoseNoFallback: unwanted skeleton counted");
     }
+    {   // RepeatFilled: a read of the same game frame as the read before moves
+        // each player on by its last game step, scaled to the display step;
+        // never twice in a row, not without a clock, not for a teleport.
+        auto at=[](std::vector<Player> players,double game){auto f=Read(std::move(players));f.gameTime=game;return f;};
+        {
+            RawHistory h;Frame out;ComposeStats stats;
+            h.Push(at({Posed(100,{100,0,0}),Posed(101,{500,0,0})},1.00),10);
+            h.Push(at({Posed(100,{110,0,0}),Posed(101,{500,0,0})},1.01),10.01);
+            h.Push(at({Posed(100,{110,0,0}),Posed(101,{500,0,0})},1.01),10.02);
+            Expect(h.ComposeInto(out,10.021,&stats),"RepeatFilled: compose failed");
+            const auto* p=Find(out,100);
+            Expect(p&&Near(p->position,{120,0,0})&&Near(p->bones[0],Vector{120,0,90}),"RepeatFilled: repeated frame not moved on by one game step");
+            Expect(Same(Find(out,101)->position,{500,0,0}),"RepeatFilled: still player moved");
+            Expect(stats.filled==1,"RepeatFilled: fills not counted (one moving player)");
+            h.Push(at({Posed(100,{110,0,0})},1.01),10.03);
+            Expect(h.ComposeInto(out,10.031,&stats)&&Same(Find(out,100)->position,{110,0,0})&&stats.filled==0,"RepeatFilled: second repeat in a row filled");
+        }
+        {   // scaled: a 20 ms game step over a 10 ms display step moves half of it
+            RawHistory h;Frame out;
+            h.Push(at({Posed(100,{100,0,0})},1.00),10);
+            h.Push(at({Posed(100,{120,0,0})},1.02),10.01);
+            h.Push(at({Posed(100,{120,0,0})},1.02),10.02);
+            Expect(h.ComposeInto(out,10.021)&&Near(Find(out,100)->position,{130,0,0}),"RepeatFilled: fill not scaled to the display step");
+        }
+        {   // no clock, a normal step, or a teleport: drawn as read
+            RawHistory h;Frame out;ComposeStats stats;
+            h.Push(at({Posed(100,{100,0,0})},0),10);h.Push(at({Posed(100,{110,0,0})},0),10.01);h.Push(at({Posed(100,{110,0,0})},0),10.02);
+            Expect(h.ComposeInto(out,10.021,&stats)&&Same(Find(out,100)->position,{110,0,0})&&stats.filled==0,"RepeatFilled: filled without a game clock");
+            RawHistory s;
+            s.Push(at({Posed(100,{100,0,0})},1.00),10);s.Push(at({Posed(100,{110,0,0})},1.01),10.01);s.Push(at({Posed(100,{120,0,0})},1.02),10.02);
+            Expect(s.ComposeInto(out,10.021,&stats)&&Same(Find(out,100)->position,{120,0,0})&&stats.filled==0,"RepeatFilled: a new game frame was changed");
+            RawHistory t;
+            t.Push(at({Posed(100,{100,0,0})},1.00),10);t.Push(at({Posed(100,{900,0,0})},1.01),10.01);t.Push(at({Posed(100,{900,0,0})},1.01),10.02);
+            Expect(t.ComposeInto(out,10.021,&stats)&&Same(Find(out,100)->position,{900,0,0})&&stats.filled==0,"RepeatFilled: a teleport was filled");
+        }
+    }
     {   // ClassifyCapture
         Expect(ClassifyCapture(5,5)==FrameTiming::Clean&&ClassifyCapture(5,5.01)==FrameTiming::Spanned&&ClassifyCapture(0,5)==FrameTiming::Unknown,"ClassifyCapture differs");
     }
-    std::cout<<"PASS: raw history draws the newest read, restores unread players, falls back one read for unposed skeletons, expires and resets\n";
+    std::cout<<"PASS: raw history draws the newest read, restores unread players, falls back one read for unposed skeletons, fills the first repeated game frame, expires and resets\n";
 }
 inline void ReadChannelChecks(){
     using namespace std::chrono;

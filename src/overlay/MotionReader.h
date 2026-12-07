@@ -205,7 +205,7 @@ public:
     // header read, and the first few header values per log window.
     struct BadHeader {std::uint64_t data{},cachedData{};std::int32_t count{},capacity{},cachedCount{};};
     struct BadHeaders {
-        int withCache{},noCache{},recovered{},changed{};
+        int withCache{},noCache{},recovered{},changed{},blankBuilt{};
         std::vector<BadHeader> samples;
         static constexpr std::size_t MaxSamples=4;
     } badHeaders;
@@ -497,9 +497,19 @@ public:
             // An unread header proves nothing about the cache: keep it.
             if(!Read(p.mesh+source.poseOffset,header)){++poseFailures.headerUnread;continue;}
             auto entry=poseCache_.find(p.pawn);
-            const bool hit=plans_[i].cached&&entry!=poseCache_.end()&&entry->second.mesh==p.mesh&&
-                header.data==entry->second.array.data&&header.count==entry->second.array.count;
-            if(!hit) {
+            const bool cachedArray=plans_[i].cached&&entry!=poseCache_.end()&&entry->second.mesh==p.mesh;
+            const bool hit=cachedArray&&header.data==entry->second.array.data&&header.count==entry->second.array.count;
+            // All-zero header: live (2026-12-06) every implausible header was
+            // all zero and the next read had the cached array again. The cached
+            // array's transforms are already in this batch: build from them
+            // (the component and per-bone distance checks still apply).
+            const bool blank=cachedArray&&!header.data&&!header.count&&!header.capacity;
+            if(blank){
+                ++badHeaders.withCache;++badHeaders.blankBuilt;badPending_[p.pawn]=true;
+                if(badHeaders.samples.size()<BadHeaders::MaxSamples)
+                    badHeaders.samples.push_back({0,entry->second.array.data,0,0,entry->second.array.count});
+            }
+            if(!hit&&!blank) {
                 // Relaxed limits: count up to 2048, removed redundant capacity>4096 check.
                 // Implausible: keep the cache. Live (2026-12-06) these were
                 // mostly followed by the same array again; erasing cost a
@@ -518,7 +528,7 @@ public:
                 ++poseFailures.headerNew;
                 continue; // transforms for this header arrive next capture
             }
-            if(badPending_.erase(p.pawn))++badHeaders.recovered;
+            if(!blank&&badPending_.erase(p.pawn))++badHeaders.recovered;
             const auto& cache=entry->second;
             // Fresh position and life: a player that died or left range this
             // capture is not posed from transforms queued on the seed.

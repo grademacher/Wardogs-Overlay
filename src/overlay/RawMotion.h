@@ -8,6 +8,11 @@
 //   caches the new array and reads its bones next time); it gets the previous
 //   read's pose, shifted by how far it moved since. Never chained: only the
 //   read immediately before counts, and only if it is at most FallbackAge old.
+// One fill, not prediction: a read that returns the same game frame as the
+// read before (the game and display rates beat) moves each player on by its
+// last game step, scaled to the time between the two reads. Without it a
+// moving player stalls for a displayed frame and then jumps two. Only the first
+// repeat in a row is filled, and only from the step just before it.
 #include "core/Reader.h"
 #include <algorithm>
 #include <cmath>
@@ -24,12 +29,13 @@ inline FrameTiming ClassifyCapture(double before,double after){
     if(!(std::isfinite(before)&&std::isfinite(after))||before<=0||after<=0)return FrameTiming::Unknown;
     return before==after?FrameTiming::Clean:FrameTiming::Spanned;
 }
-// Per composed frame: unposed players drawn with the previous read's pose, and
+// Per composed frame: repeated game frames filled (per player), unposed
+// players drawn with the previous read's pose, and
 // players drawn without a skeleton although they were drawn with one a read or
 // two ago.
 // Restored unread players keep their old position (radar) but lose a skeleton
 // older than FallbackAge.
-struct ComposeStats { int fallbacks{}, hidden{}; };
+struct ComposeStats { int fallbacks{}, hidden{}, filled{}; };
 
 class RawHistory {
     struct Sample {
@@ -54,6 +60,9 @@ public:
     // History kept behind the newest read; a read older than Expiry is not drawn;
     // the unposed fallback uses a preceding read at most FallbackAge older.
     static constexpr double Window=.75,Expiry=.20,FallbackAge=.050;
+    // Longest game step a fill extrapolates from, and the largest fill (cm):
+    // farther is a teleport or respawn, not movement.
+    static constexpr double FillStepMax=.10,FillMax=100.;
     void Clear(){samples_.clear();}
     // completedAt: when the read finished (steady clock seconds).
     void Push(Frame frame,double completedAt){
@@ -105,6 +114,22 @@ public:
                 const std::size_t n=samples_.size();
                 for(std::size_t back=2;back<=3&&back<=n;++back)
                     if(const auto* p=samples_[n-back]->Find(player);p&&p->hasBones){++stats->hidden;break;}
+            }
+        }
+        if(samples_.size()>=3){
+            const Sample& before=*samples_[samples_.size()-2];const Sample& older=*samples_[samples_.size()-3];
+            const double game=newest.frame.gameTime,step=before.frame.gameTime-older.frame.gameTime,shown=newest.time-before.time;
+            if(std::isfinite(game)&&game>0&&game==before.frame.gameTime&&older.frame.gameTime>0&&step>0&&step<=FillStepMax&&shown>0&&shown<=FallbackAge){
+                const double scale=std::min(1.,shown/step);
+                for(auto& player:out.players){
+                    const Player* a=before.Find(player);const Player* b=a?older.Find(player):nullptr;
+                    if(!b||player.dead||player.position.x!=a->position.x||player.position.y!=a->position.y||player.position.z!=a->position.z)continue;
+                    const Vector shift=(a->position-b->position)*scale;
+                    if(shift.Length()>FillMax||shift.Length()==0)continue;
+                    player.position=player.position+shift;
+                    for(size_t bone=0;bone<22;++bone)if(player.boneValid[bone])player.bones[bone]=player.bones[bone]+shift;
+                    if(stats)++stats->filled;
+                }
             }
         }
         // Players listed as unread (radar-only tiering, read misses) come back

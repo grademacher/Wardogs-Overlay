@@ -268,16 +268,26 @@ inline void SinglePhaseChecks(){
         const auto& bad=rig.seed.players[4];
         const auto at=bad.mesh+bad.motion->poseOffset;
         Array good{};rig.memory.Read(at,&good,sizeof(good));
-        rig.memory.Put(at,Array{0,0,0});
+        rig.memory.Put(at,Array{good.data,3,good.capacity});
         rig.reader.poseFailures={};rig.reader.badHeaders={};
         const auto broken=rig.Capture(rig.seed,policy);
         Check(posed(broken)==11&&!broken.players[4].hasBones&&rig.reader.poseFailures.headerInvalid==1,"BadHeader: an implausible header must unpose only that player");
-        Check(rig.reader.badHeaders.withCache==1&&rig.reader.badHeaders.samples.size()==1&&rig.reader.badHeaders.samples[0].cachedData==good.data&&rig.reader.badHeaders.samples[0].count==0,"BadHeader: the implausible header must be recorded with the cached values");
+        Check(rig.reader.badHeaders.withCache==1&&rig.reader.badHeaders.samples.size()==1&&rig.reader.badHeaders.samples[0].cachedData==good.data&&rig.reader.badHeaders.samples[0].count==3,"BadHeader: the implausible header must be recorded with the cached values");
         rig.memory.Put(at,good);
         rig.reader.poseFailures={};
         const auto back=rig.Capture(rig.seed,policy);
         Check(posed(back)==12&&rig.reader.poseFailures.Total()==0,"BadHeader: a header back to the cached one must pose on the next capture without re-caching");
         Check(rig.reader.badHeaders.recovered==1,"BadHeader: a header back to the cached one must count as recovered");
+        // All-zero header (live 2026-12-06: every implausible header, always
+        // followed by the cached array again): bones come from the cached
+        // array's transforms already in the batch.
+        rig.memory.Put(at,Array{0,0,0});
+        rig.reader.poseFailures={};rig.reader.badHeaders={};
+        const auto blank=rig.Capture(rig.seed,policy);
+        Check(posed(blank)==12&&blank.players[4].hasBones&&rig.reader.poseFailures.Total()==0,"BadHeader: an all-zero header with a cached array must still pose the player");
+        Check(rig.reader.badHeaders.blankBuilt==1&&rig.reader.badHeaders.withCache==1,"BadHeader: a pose built through an all-zero header must be counted");
+        rig.memory.Put(at,good);
+        Check(posed(rig.Capture(rig.seed,policy))==12&&rig.reader.badHeaders.recovered==1,"BadHeader: the cached array after an all-zero header must pose and count as recovered");
         // Without a cache entry it is still counted (no cache to keep).
         MotionRig cold(12,base);cold.memory.Put(cold.seed.players[4].mesh+cold.seed.players[4].motion->poseOffset,Array{0,0,0});
         cold.Capture(cold.seed,policy);
