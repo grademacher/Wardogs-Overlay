@@ -1531,7 +1531,11 @@ int main(int argc,char** argv){
                     Log("Game frames per displayed frame: same again %d, next %d, skipped ahead %d, clock unread %d | game frame ~%.1f ms (~%.0f fps) | game time per displayed frame %s",
                         gameSteps.repeats,gameSteps.steps,gameSteps.skips,gameSteps.unknown,gameFrame*1000.,gameFrame>0?1/gameFrame:0.,gameStepSpread.Count()?gameStepSpread.Text("ms").c_str():"n/a");
                 }
-                if(windowFrames&&!test)Log("Skeleton screen jumps (px off a steady path per displayed frame, by angle from screen center): %s",screenJumps.Text().c_str());
+                if(windowFrames&&!test){
+                    Log("Skeleton screen jumps, position point (px off a steady path per displayed frame, by angle from screen center): %s",screenJumps.Text().c_str());
+                    Log("Skeleton screen jumps, pelvis bone (the drawn skeleton): %s",screenJumps.PelvisText().c_str());
+                    Log("Skeleton drift from the position point (change of the pelvis's horizontal gap): %s",screenJumps.DriftText().c_str());
+                }
                 screenJumps.Clear();
                 ageSpread.Clear();presentSpread.Clear();gameStepSpread.Clear();gameSteps.ClearCounts();
                 windowFrames=windowMisses=windowFallbacks=windowHidden=windowFilled=0;windowPacedSeconds=0;windowStart=Seconds();

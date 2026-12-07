@@ -229,6 +229,27 @@ inline void ScreenJumpsChecks(){
         ScreenJumps u;for(int i=0;i<3;++i)u.Observe(i,at({ys[i]}),1000,1000);
         Expect(u.bands[0][0].count==1&&u.bands[0][0].beatCount==0&&u.bands[0][0].cleanCount==0,"ScreenJumps: an unknown game step attributed");
     }
+    {   // PelvisAndDrift: the drawn skeleton (pelvis bone) is measured on its
+        // own, and the frame-to-frame change of its horizontal gap to the
+        // position point is reported in cm. Here the position point runs
+        // evenly while the pelvis wobbles 4 cm sideways every other frame.
+        ScreenJumps j;
+        for(int i=0;i<6;++i){
+            auto f=at({10.*i});
+            f.players[0].bones[5]=f.players[0].position+Vector{0,i%2?4.:0.,70};
+            j.Observe(i,f,1000,1000,GameFrameSteps::Kind::Step);
+        }
+        Expect(j.bands[0][0].count==4&&j.bands[0][0].corrected<1e-6,"ScreenJumps: the position point's even path measured as jumpy");
+        Expect(j.pelvisBands[0][0].count==4&&j.pelvisBands[0][0].corrected>1,"ScreenJumps: pelvis jumps not measured");
+        Expect(j.drift.Count()==5&&std::abs(j.driftSum/j.drift.Count()-4)<1e-9,"ScreenJumps: pelvis drift from the position point not measured");
+        Expect(std::abs(j.gapSum/j.gapCount-2)<1e-9&&j.gapCount==6,"ScreenJumps: average horizontal gap differs");
+        // An invalid pelvis: no pelvis measure, no drift.
+        ScreenJumps k;
+        for(int i=0;i<4;++i){auto f=at({10.*i});f.players[0].boneValid[5]=false;k.Observe(i,f,1000,1000);}
+        Expect(k.pelvisBands[0][0].count==0&&k.drift.Count()==0&&k.bands[0][0].count==2,"ScreenJumps: invalid pelvis measured");
+        Expect(j.DriftText().find("cm")!=std::string::npos,"ScreenJumps: drift text empty");
+        j.Clear();Expect(j.pelvisBands[0][0].count==0&&j.drift.Count()==0&&j.gapCount==0,"ScreenJumps: clear kept pelvis or drift");
+    }
     {   // GapsReset: a missed displayed frame or a lost skeleton restarts the track
         ScreenJumps j;
         j.Observe(0,at({0}),1000,1000);j.Observe(1,at({10}),1000,1000);j.Observe(3,at({20}),1000,1000);j.Observe(4,at({30}),1000,1000);
