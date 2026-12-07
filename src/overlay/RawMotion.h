@@ -8,13 +8,6 @@
 //   caches the new array and reads its bones next time); it gets the previous
 //   read's pose, shifted by how far it moved since. Never chained: only the
 //   read immediately before counts, and only if it is at most FallbackAge old.
-// Game-time pacing, not prediction: reads land at uneven points of the game's
-// own clock (a repeat, a skip, or simply 6 ms of game time one frame and 14 the
-// next), so a running player covers uneven distances per displayed frame. Each
-// player is drawn where it is at a steady game time - the newest read's
-// completion time plus the median recent game-clock offset - moved from the
-// read by its last game step's velocity. At most PaceMax of game time and
-// PaceShiftMax of distance; the camera and the pose itself are not changed.
 #include "core/Reader.h"
 #include <algorithm>
 #include <cmath>
@@ -31,14 +24,13 @@ inline FrameTiming ClassifyCapture(double before,double after){
     if(!(std::isfinite(before)&&std::isfinite(after))||before<=0||after<=0)return FrameTiming::Unknown;
     return before==after?FrameTiming::Clean:FrameTiming::Spanned;
 }
-// Per composed frame: players moved by game-time pacing (and the total game
-// time they were moved by, either way), unposed
+// Per composed frame: unposed
 // players drawn with the previous read's pose, and
 // players drawn without a skeleton although they were drawn with one a read or
 // two ago.
 // Restored unread players keep their old position (radar) but lose a skeleton
 // older than FallbackAge.
-struct ComposeStats { int fallbacks{}, hidden{}, paced{}; double pacedSeconds{}; };
+struct ComposeStats { int fallbacks{}, hidden{}; };
 
 class RawHistory {
     struct Sample {
@@ -59,48 +51,10 @@ class RawHistory {
     static bool SameSource(const std::shared_ptr<const MotionSource>& a,const std::shared_ptr<const MotionSource>& b) {
         return (!a&&!b)||(a&&b&&a->root==b->root&&a->type==b->type);
     }
-    void Pace(Frame& out,const Sample& newest,ComposeStats* stats) const {
-        const double game=newest.frame.gameTime;
-        if(!(std::isfinite(game)&&game>0))return;
-        double offsets[PaceSamples];std::size_t n=0;
-        for(auto i=samples_.rbegin();i!=samples_.rend()&&n<PaceSamples;++i){
-            const double g=(*i)->frame.gameTime;
-            if(std::isfinite(g)&&g>0)offsets[n++]=g-(*i)->time;
-        }
-        if(n<PaceMinSamples)return;
-        std::nth_element(offsets,offsets+n/2,offsets+n);
-        const double dt=newest.time+offsets[n/2]-game;
-        if(!(std::abs(dt)<=PaceMax)||dt==0)return;
-        // Velocity from the most recent read of an earlier game frame.
-        const Sample* reference=nullptr;
-        for(auto i=samples_.rbegin()+1;i!=samples_.rend();++i){
-            const double g=(*i)->frame.gameTime;
-            if(!(std::isfinite(g)&&g>0)||game-g>PaceStepMax)break;
-            if(g<game){reference=i->get();break;}
-        }
-        if(!reference)return;
-        const double step=game-reference->frame.gameTime;
-        for(auto& player:out.players){
-            if(player.dead)continue;
-            const Player* old=reference->Find(player);
-            if(!old)continue;
-            const Vector shift=(player.position-old->position)*(dt/step);
-            const double length=shift.Length();
-            if(length==0||length>PaceShiftMax)continue;
-            player.position=player.position+shift;
-            for(size_t bone=0;bone<22;++bone)if(player.boneValid[bone])player.bones[bone]=player.bones[bone]+shift;
-            if(stats){++stats->paced;stats->pacedSeconds+=std::abs(dt);}
-        }
-    }
 public:
     // History kept behind the newest read; a read older than Expiry is not drawn;
     // the unposed fallback uses a preceding read at most FallbackAge older.
     static constexpr double Window=.75,Expiry=.20,FallbackAge=.050;
-    // Pacing: clock samples used (median), fewest needed, most game time a
-    // player is moved (either way), oldest game step a velocity comes from,
-    // largest move in cm (farther is a teleport or respawn, not movement).
-    static constexpr std::size_t PaceSamples=25,PaceMinSamples=8;
-    static constexpr double PaceMax=.025,PaceStepMax=.10,PaceShiftMax=100.;
     void Clear(){samples_.clear();}
     // completedAt: when the read finished (steady clock seconds).
     void Push(Frame frame,double completedAt){
@@ -124,7 +78,7 @@ public:
     }
     // The frame to draw at 'now'. False (and out=Frame{}) when there is no read
     // younger than Expiry. 'out' keeps its capacity across calls.
-    bool ComposeInto(Frame& out,double now,ComposeStats* stats=nullptr,bool pace=true) const {
+    bool ComposeInto(Frame& out,double now,ComposeStats* stats=nullptr) const {
         if(stats)*stats={};
         if(samples_.empty()||!std::isfinite(now)||now-samples_.back()->time>Expiry){out=Frame{};return false;}
         const Sample& newest=*samples_.back();
@@ -154,7 +108,6 @@ public:
                     if(const auto* p=samples_[n-back]->Find(player);p&&p->hasBones){++stats->hidden;break;}
             }
         }
-        if(pace)Pace(out,newest,stats);
         // Players listed as unread (radar-only tiering, read misses) come back
         // from their most recent reading within Window. A sample that neither
         // has nor lists the player as unread is a removal: stop there.

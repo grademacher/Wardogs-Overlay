@@ -4,6 +4,7 @@
 #include "../src/overlay/ReadChannel.h"
 #include "../src/overlay/EspBox.h"
 #include "../src/overlay/ScreenJumps.h"
+#include "../src/overlay/Smoothing.h"
 #include <thread>
 #include <iostream>
 #include <stdexcept>
@@ -116,66 +117,10 @@ inline void RawHistoryChecks(){
         Expect(h.ComposeInto(out,10.011,&stats)&&!Find(out,100)->hasBones,"UnwantedPoseNoFallback: unwanted skeleton drawn by the fallback");
         Expect(stats.fallbacks==0&&stats.hidden==0,"UnwantedPoseNoFallback: unwanted skeleton counted");
     }
-    {   // GameTimePacing: each player is drawn where it is at a steady game
-        // time (the newest read's completion time plus the median recent
-        // game-clock offset), moved from the read by its last game step's
-        // velocity. Uneven game steps between reads come out even.
-        // Player 100 runs at 1000 cm/s along x; reads every 10 ms.
-        auto read=[](double game,std::vector<Player> players){auto f=Read(std::move(players));f.gameTime=game;return f;};
-        auto run=[&](RawHistory& h,const std::vector<double>& games,std::vector<double>* drawn,bool pace=true,ComposeStats* last=nullptr){
-            Frame out;
-            for(std::size_t i=0;i<games.size();++i){
-                const double t=10+i*.01;
-                h.Push(read(games[i],{Posed(100,{100+1000*(games[i]-1),0,0}),Posed(101,{500,0,0})}),t);
-                ComposeStats stats;
-                Expect(h.ComposeInto(out,t+.001,&stats,pace),"GameTimePacing: compose failed");
-                if(drawn)drawn->push_back(Find(out,100)->position.x);
-                if(last)*last=stats;
-            }
-            return out;
-        };
-        {   // UnevenStepsEven: game time per read wobbles by up to 3 ms
-            const double wobble[]={0,.003,-.002,.001,-.003,.002,0,-.001};
-            std::vector<double> games;for(int i=0;i<40;++i)games.push_back(1+i*.01+wobble[i%8]);
-            RawHistory h;std::vector<double> drawn;ComposeStats stats;run(h,games,&drawn,true,&stats);
-            double raw=0,paced=0;
-            for(int i=20;i<40;++i){raw=std::max(raw,std::abs(1000*(games[i]-games[i-1])-10));paced=std::max(paced,std::abs(drawn[i]-drawn[i-1]-10));}
-            Expect(raw>=4&&paced<.5,"GameTimePacing: uneven game steps not drawn evenly");
-            Expect(stats.paced>=1,"GameTimePacing: paced players not counted");
-        }
-        {   // RepeatMovedOn: a repeated game frame is drawn one step on, and a
-            // standing player is not moved
-            std::vector<double> games;for(int i=0;i<20;++i)games.push_back(1+i*.01);
-            games.push_back(games.back());
-            RawHistory h;std::vector<double> drawn;const auto out=run(h,games,&drawn);
-            Expect(std::abs(drawn.back()-drawn[drawn.size()-2]-10)<.5,"GameTimePacing: repeated game frame not moved on");
-            const auto* p=Find(out,100);
-            Expect(Near(p->bones[0],p->position+Vector{0,0,90}),"GameTimePacing: skeleton not moved with the player");
-            Expect(Same(Find(out,101)->position,{500,0,0}),"GameTimePacing: standing player moved");
-        }
-        {   // Off: pacing disabled, too little clock history, or a teleport
-            std::vector<double> games;for(int i=0;i<20;++i)games.push_back(1+i*.01);
-            games.push_back(games.back());
-            RawHistory h;std::vector<double> drawn;run(h,games,&drawn,false);
-            Expect(std::abs(drawn.back()-drawn[drawn.size()-2])<1e-9,"GameTimePacing: moved with pacing off");
-            RawHistory s;std::vector<double> few;run(s,{1,1.01,1.01},&few);
-            Expect(std::abs(few[2]-few[1])<1e-9,"GameTimePacing: moved without enough clock history");
-            RawHistory t;Frame out;
-            for(int i=0;i<20;++i)t.Push(read(1+i*.01,{Posed(100,{100.+i*10,0,0})}),10+i*.01);
-            t.Push(read(1.20,{Posed(100,{9000,0,0})}),10.20);t.Push(read(1.20,{Posed(100,{9000,0,0})}),10.21);
-            Expect(t.ComposeInto(out,10.211)&&Same(Find(out,100)->position,{9000,0,0}),"GameTimePacing: a teleport was paced");
-        }
-        {   // DeadNotMoved
-            RawHistory h;Frame out;
-            for(int i=0;i<20;++i){auto p=Posed(100,{100.+i*10,0,0});p.dead=true;p.hasBones=false;h.Push(read(1+i*.01,{p}),10+i*.01);}
-            auto p=Posed(100,{290,0,0});p.dead=true;p.hasBones=false;h.Push(read(1.19,{p}),10.20);
-            Expect(h.ComposeInto(out,10.201)&&Same(Find(out,100)->position,{290,0,0}),"GameTimePacing: dead player moved");
-        }
-    }
     {   // ClassifyCapture
         Expect(ClassifyCapture(5,5)==FrameTiming::Clean&&ClassifyCapture(5,5.01)==FrameTiming::Spanned&&ClassifyCapture(0,5)==FrameTiming::Unknown,"ClassifyCapture differs");
     }
-    std::cout<<"PASS: raw history draws the newest read, restores unread players, falls back one read for unposed skeletons, paces players on a steady game time, expires and resets\n";
+    std::cout<<"PASS: raw history draws the newest read, restores unread players, falls back one read for unposed skeletons, expires and resets\n";
 }
 inline void ScreenJumpsChecks(){
     // Camera at the origin facing +x, fov 90 on a 1000x1000 screen: focal 500,
@@ -261,6 +206,66 @@ inline void ScreenJumpsChecks(){
         j.Clear();Expect(j.bands[0][0].px.Count()==0,"ScreenJumps: clear kept samples");
     }
     std::cout<<"PASS: screen jump meter measures off-path jumps by distance from center, still vs turning"<<std::endl;
+}
+inline void SmoothingChecks(){
+    // One player along x, a displayed frame every 10 ms; returns the drawn x
+    // per frame. Sprint: 650 cm/s = 6.5 cm per frame.
+    auto run=[](MotionSmoother& m,const std::vector<double>& xs,std::vector<Player>* drawn=nullptr,MotionSmoother::Stats* total=nullptr){
+        std::vector<double> out;
+        for(std::size_t i=0;i<xs.size();++i){
+            Frame f=Read({Posed(100,{xs[i],0,0})});
+            MotionSmoother::Stats stats;m.Apply(f,10+i*.01,&stats);
+            out.push_back(f.players[0].position.x);
+            if(drawn)drawn->push_back(f.players[0]);
+            if(total){total->smoothed+=stats.smoothed;total->capped+=stats.capped;total->correction+=stats.correction;}
+        }
+        return out;
+    };
+    {   // StandingUnchanged
+        MotionSmoother m;const auto out=run(m,std::vector<double>(20,500.));
+        for(double x:out)Expect(x==500,"Smoothing: a standing player was moved");
+    }
+    {   // SteadySprintNoLag: constant velocity is tracked with no lag
+        MotionSmoother m;std::vector<double> xs;for(int i=0;i<60;++i)xs.push_back(100+6.5*i);
+        const auto out=run(m,xs);
+        for(int i=0;i<60;++i)Expect(std::abs(out[i]-xs[i])<=MotionSmoother::MaxCorrection+1e-9,"Smoothing: correction above the cap");
+        for(int i=30;i<60;++i)Expect(std::abs(out[i]-xs[i])<.1,"Smoothing: a steady sprint lags");
+    }
+    {   // JitterReduced: +-3 cm wobble on a sprint, drawn path evener
+        MotionSmoother m;std::vector<double> xs;for(int i=0;i<80;++i)xs.push_back(100+6.5*i+(i%2?3:-3));
+        std::vector<Player> drawn;MotionSmoother::Stats total;const auto out=run(m,xs,&drawn,&total);
+        double raw=0,smooth=0;
+        for(int i=30;i<80;++i){raw+=std::abs(xs[i]-2*xs[i-1]+xs[i-2]);smooth+=std::abs(out[i]-2*out[i-1]+out[i-2]);}
+        Expect(smooth<=raw*.6,"Smoothing: sprint wobble not reduced");
+        Expect(Near(drawn.back().bones[0],drawn.back().position+Vector{0,0,90}),"Smoothing: skeleton not moved with the player");
+        Expect(total.smoothed>0&&total.correction>0,"Smoothing: stats not counted");
+    }
+    {   // StopCapped: an abrupt stop never puts the skeleton more than the cap
+        // away, and it settles on the player
+        MotionSmoother m;std::vector<double> xs;for(int i=0;i<40;++i)xs.push_back(100+6.5*i);
+        for(int i=0;i<40;++i)xs.push_back(xs[39]);
+        MotionSmoother::Stats total;const auto out=run(m,xs,nullptr,&total);
+        for(std::size_t i=0;i<xs.size();++i)Expect(std::abs(out[i]-xs[i])<=MotionSmoother::MaxCorrection+1e-9,"Smoothing: stop overshoot above the cap");
+        Expect(std::abs(out.back()-xs.back())<.1,"Smoothing: did not settle after a stop");
+    }
+    {   // TeleportResets and GapResets: drawn as read
+        MotionSmoother m;std::vector<double> xs;for(int i=0;i<20;++i)xs.push_back(100+6.5*i);
+        xs.push_back(5000);
+        const auto out=run(m,xs);Expect(out.back()==5000,"Smoothing: a teleport was smoothed");
+        Frame f=Read({Posed(100,{5100,0,0})});m.Apply(f,10+20*.01+.2);
+        Expect(f.players[0].position.x==5100,"Smoothing: smoothed across a time gap");
+    }
+    {   // DeadAndDownedReset: dead players are drawn as read; a life-state
+        // change restarts the filter
+        MotionSmoother m;std::vector<double> xs;for(int i=0;i<20;++i)xs.push_back(100+6.5*i+(i%2?3:-3));
+        run(m,xs);
+        Frame f=Read({Posed(100,{240,0,0})});f.players[0].downed=true;m.Apply(f,10.20);
+        Expect(f.players[0].position.x==240,"Smoothing: a newly downed player was smoothed");
+        Frame d=Read({Posed(100,{241,0,0})});d.players[0].dead=true;m.Apply(d,10.21);
+        Expect(d.players[0].position.x==241,"Smoothing: a dead player was smoothed");
+        m.Clear();
+    }
+    std::cout<<"PASS: smoothing tracks steady sprints without lag, evens wobble, caps corrections, resets on teleports, gaps and life changes"<<std::endl;
 }
 inline void ReadChannelChecks(){
     using namespace std::chrono;
