@@ -3,6 +3,7 @@
 #include "../src/overlay/RawMotion.h"
 #include "../src/overlay/ReadChannel.h"
 #include "../src/overlay/EspBox.h"
+#include "../src/overlay/ScreenJumps.h"
 #include <thread>
 #include <iostream>
 #include <stdexcept>
@@ -155,6 +156,54 @@ inline void RawHistoryChecks(){
         Expect(ClassifyCapture(5,5)==FrameTiming::Clean&&ClassifyCapture(5,5.01)==FrameTiming::Spanned&&ClassifyCapture(0,5)==FrameTiming::Unknown,"ClassifyCapture differs");
     }
     std::cout<<"PASS: raw history draws the newest read, restores unread players, falls back one read for unposed skeletons, fills the first repeated game frame, expires and resets\n";
+}
+inline void ScreenJumpsChecks(){
+    // Camera at the origin facing +x, fov 90 on a 1000x1000 screen: focal 500,
+    // a point (1000,y,0) projects to x=500+y/2.
+    auto at=[](std::vector<double> ys,double yaw=0){
+        Frame f=Read({});f.camera.fov=90;f.camera.rotation={0,yaw,0};
+        for(std::size_t i=0;i<ys.size();++i)f.players.push_back(Posed(100+i,{1000,ys[i],0}));
+        return f;
+    };
+    const double edge=1000*std::tan(40*3.14159265358979323846/180);
+    {   // SteadyPathNoJump: constant screen velocity measures ~0, in the still row
+        ScreenJumps j;
+        for(int i=0;i<4;++i)j.Observe(i,at({10.*i}),1000,1000);
+        const auto& b=j.bands[0][0];
+        Expect(b.count==2&&b.px.Count()==2&&b.corrected<1e-6,"ScreenJumps: a steady path measured as jumpy");
+    }
+    {   // StallMeasured: a stall then a double step (game-frame repeat) is a jump
+        ScreenJumps j;
+        const double ys[]={0,20,20,60};
+        for(int i=0;i<4;++i)j.Observe(i,at({ys[i]}),1000,1000);
+        // screen x: 500,510,510,530 -> second differences 10 then 20
+        Expect(j.bands[0][0].count==2&&std::abs(j.bands[0][0].corrected-30)<.2,"ScreenJumps: a stall and double step not measured");
+    }
+    {   // EdgeBand: 40 degrees off center lands in the 30-45 band; the
+        // corrected value scales the jump by cos^2 of the angle
+        ScreenJumps j;
+        const double ys[]={edge,edge,edge+20};
+        for(int i=0;i<3;++i)j.Observe(i,at({ys[i]}),1000,1000);
+        Expect(j.bands[0][2].count==1&&j.bands[0][0].count==0,"ScreenJumps: edge player in the wrong band");
+        const double c=std::cos(std::atan((edge+20)/1000)); // angle at the newest position
+        Expect(std::abs(j.bands[0][2].corrected-10*c*c)<.05,"ScreenJumps: edge correction differs");
+    }
+    {   // TurningRow: camera yaw changing more than TurnDegrees per frame
+        ScreenJumps j;
+        for(int i=0;i<3;++i)j.Observe(i,at({0},i*1.),1000,1000);
+        Expect(j.bands[1][0].count==1&&j.bands[0][0].count==0,"ScreenJumps: a turning camera counted as still");
+    }
+    {   // GapsReset: a missed displayed frame or a lost skeleton restarts the track
+        ScreenJumps j;
+        j.Observe(0,at({0}),1000,1000);j.Observe(1,at({10}),1000,1000);j.Observe(3,at({20}),1000,1000);j.Observe(4,at({30}),1000,1000);
+        Expect(j.bands[0][0].count==0,"ScreenJumps: measured across a missed frame");
+        auto bare=at({40});bare.players[0].hasBones=false;
+        j.Observe(5,bare,1000,1000);j.Observe(6,at({50}),1000,1000);j.Observe(7,at({60}),1000,1000);
+        Expect(j.bands[0][0].count==0,"ScreenJumps: measured across a lost skeleton");
+        Expect(!j.Text().empty(),"ScreenJumps: empty text");
+        j.Clear();Expect(j.bands[0][0].px.Count()==0,"ScreenJumps: clear kept samples");
+    }
+    std::cout<<"PASS: screen jump meter measures off-path jumps by distance from center, still vs turning"<<std::endl;
 }
 inline void ReadChannelChecks(){
     using namespace std::chrono;

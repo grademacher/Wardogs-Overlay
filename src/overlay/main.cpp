@@ -26,6 +26,7 @@
 #include "overlay/RawMotion.h"
 #include "overlay/ReadChannel.h"
 #include "overlay/EspBox.h"
+#include "overlay/ScreenJumps.h"
 #include <cfloat>
 #include "overlay/MapOverlay.h"
 #include "overlay/Radar.h"
@@ -1391,7 +1392,7 @@ int main(int argc,char** argv){
         return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(std::max(.001,cadence.Period(dwmPeriod)-DrawMarginMs/1000.)));};
     if(!test)Log("Raw reads: DWM %.1f Hz; each frame waits for its read until the measured frame period minus %.1f ms",1/dwmPeriod,DrawMarginMs);
     std::uint64_t frameId=0;double lastReadMs=0,lastAgeMs=0,windowStart=Seconds();
-    int windowFrames=0,windowMisses=0,windowFallbacks=0,windowHidden=0,windowFilled=0;Wardogs::Spread ageSpread,presentSpread,gameStepSpread;
+    int windowFrames=0,windowMisses=0,windowFallbacks=0,windowHidden=0,windowFilled=0;Wardogs::ScreenJumps screenJumps;std::uint64_t screenFrame=0;Wardogs::Spread ageSpread,presentSpread,gameStepSpread;
     // On-screen age: a presented frame reaches the screen at the next refresh
     // at the earliest. Vblank phase and period come from DWM, re-sampled each
     // second and extrapolated with QPC in between.
@@ -1452,7 +1453,7 @@ int main(int argc,char** argv){
             published=readChannel.Latest();
             Wardogs::ComposeStats compose;
             published.history->ComposeInto(frame,Seconds(),&compose);
-            if(reading){windowFallbacks+=compose.fallbacks;windowHidden+=compose.hidden;windowFilled+=compose.filled;}
+            if(reading){windowFallbacks+=compose.fallbacks;windowHidden+=compose.hidden;windowFilled+=compose.filled;if(!test)screenJumps.Observe(++screenFrame,frame,io.DisplaySize.x,io.DisplaySize.y);}
             if(test){
                 message="Self-test: 100 synthetic players";
                 if(frames==59){
@@ -1524,6 +1525,8 @@ int main(int argc,char** argv){
                     Log("Game frames per displayed frame: same again %d, next %d, skipped ahead %d, clock unread %d | game frame ~%.1f ms (~%.0f fps) | game time per displayed frame %s",
                         gameSteps.repeats,gameSteps.steps,gameSteps.skips,gameSteps.unknown,gameFrame*1000.,gameFrame>0?1/gameFrame:0.,gameStepSpread.Count()?gameStepSpread.Text("ms").c_str():"n/a");
                 }
+                if(windowFrames&&!test)Log("Skeleton screen jumps (px off a steady path per displayed frame, by angle from screen center): %s",screenJumps.Text().c_str());
+                screenJumps.Clear();
                 ageSpread.Clear();presentSpread.Clear();gameStepSpread.Clear();gameSteps.ClearCounts();
                 windowFrames=windowMisses=windowFallbacks=windowHidden=windowFilled=0;windowStart=Seconds();
             }
