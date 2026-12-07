@@ -45,6 +45,7 @@ struct Settings {
     bool radar=true,radarDowned=false,snaplines=false;
     bool skeletonArms=true,skeletonHands=true,skeletonFeet=false,skeletonHead=true;
     bool compass=true,squadPanel=true,squadEsp=true,squadRadar=true,radarDownedLock=true;
+    bool pacing=true; // game-time pacing of drawn players (RawMotion.h)
     int radarRange=200,radarSize=240,radarX=0,radarY=0,radarBlipBorder=2;
     int squadX=0,squadY=30;
     int range=1000,indicatorRange=300,mapRange=1000,snaplineFreeZone=200;
@@ -98,7 +99,7 @@ static void SettingsFile(bool save) {
     boolean(L"Grenades",settings.grenades);boolean(L"GrenadeRadar",settings.grenadeRadar);
     boolean(L"Radar",settings.radar);boolean(L"RadarDowned",settings.radarDowned);boolean(L"CompactLabels",settings.compactLabels);boolean(L"Snaplines",settings.snaplines);
     boolean(L"SkeletonArms",settings.skeletonArms);boolean(L"SkeletonHands",settings.skeletonHands);boolean(L"SkeletonFeet",settings.skeletonFeet);boolean(L"SkeletonHead",settings.skeletonHead);
-    boolean(L"Compass",settings.compass);boolean(L"SquadPanel",settings.squadPanel);boolean(L"SquadEsp",settings.squadEsp);boolean(L"SquadRadar",settings.squadRadar);boolean(L"RadarDownedLock",settings.radarDownedLock);
+    boolean(L"Compass",settings.compass);boolean(L"SquadPanel",settings.squadPanel);boolean(L"SquadEsp",settings.squadEsp);boolean(L"SquadRadar",settings.squadRadar);boolean(L"RadarDownedLock",settings.radarDownedLock);boolean(L"GameTimePacing",settings.pacing);
     for(int i=0;i<ColorCount;++i){
         wchar_t value[32];swprintf_s(value,L"%08X",ImGui::ColorConvertFloat4ToU32(settings.colors[i]));
         if(save)WritePrivateProfileStringW(L"Colors",colorKeys[i],value,configPath.c_str());
@@ -1149,6 +1150,8 @@ static bool Menu(const std::string& message,double readMs,double ageMs){
         changed|=ImGui::Checkbox("Feet",&edit.skeletonFeet);ImGui::SameLine();
         changed|=ImGui::Checkbox("Head",&edit.skeletonHead);ImGui::Unindent(16);
     }
+    changed|=ImGui::Checkbox("Steady game-time pacing",&edit.pacing);
+    if(ImGui::IsItemHovered())ImGui::SetTooltip("Moves each player to a steady point on the game's clock, so running players move evenly");
     changed|=ImGui::Checkbox("Distance",&edit.distance);ImGui::SameLine(215);changed|=ImGui::Checkbox("Team check",&edit.team);
     changed|=ImGui::Checkbox("Player names",&edit.names);
     changed|=ImGui::Checkbox("Compact labels (faster)",&edit.compactLabels);
@@ -1392,7 +1395,7 @@ int main(int argc,char** argv){
         return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(std::max(.001,cadence.Period(dwmPeriod)-DrawMarginMs/1000.)));};
     if(!test)Log("Raw reads: DWM %.1f Hz; each frame waits for its read until the measured frame period minus %.1f ms",1/dwmPeriod,DrawMarginMs);
     std::uint64_t frameId=0;double lastReadMs=0,lastAgeMs=0,windowStart=Seconds();
-    int windowFrames=0,windowMisses=0,windowFallbacks=0,windowHidden=0,windowFilled=0;Wardogs::ScreenJumps screenJumps;std::uint64_t screenFrame=0;Wardogs::Spread ageSpread,presentSpread,gameStepSpread;
+    int windowFrames=0,windowMisses=0,windowFallbacks=0,windowHidden=0,windowFilled=0;double windowPacedSeconds=0;Wardogs::ScreenJumps screenJumps;std::uint64_t screenFrame=0;Wardogs::Spread ageSpread,presentSpread,gameStepSpread;
     // On-screen age: a presented frame reaches the screen at the next refresh
     // at the earliest. Vblank phase and period come from DWM, re-sampled each
     // second and extrapolated with QPC in between.
@@ -1452,8 +1455,8 @@ int main(int argc,char** argv){
             }
             published=readChannel.Latest();
             Wardogs::ComposeStats compose;
-            published.history->ComposeInto(frame,Seconds(),&compose);
-            if(reading){windowFallbacks+=compose.fallbacks;windowHidden+=compose.hidden;windowFilled+=compose.filled;}
+            published.history->ComposeInto(frame,Seconds(),&compose,renderSettings.pacing);
+            if(reading){windowFallbacks+=compose.fallbacks;windowHidden+=compose.hidden;windowFilled+=compose.paced;windowPacedSeconds+=compose.pacedSeconds;}
             if(test){
                 message="Self-test: 100 synthetic players";
                 if(frames==59){
@@ -1522,8 +1525,8 @@ int main(int argc,char** argv){
             lastReadMs=published.readMs;
             if(Seconds()-windowStart>=15){
                 if(windowFrames){
-                    Log("Frames: age on screen (next refresh, at least) %s | read to present %s | deadline misses %d of %d | coalesced triggers %d | unposed fallbacks %d | skeletons hidden %d | repeated game frames filled %d (players) | frame period %.2f ms",
-                        ageSpread.Count()?ageSpread.Text("ms").c_str():"n/a",presentSpread.Count()?presentSpread.Text("ms").c_str():"n/a",windowMisses,windowFrames,readChannel.TakeCoalesced(),windowFallbacks,windowHidden,windowFilled,cadence.Period(dwmPeriod)*1000.);
+                    Log("Frames: age on screen (next refresh, at least) %s | read to present %s | deadline misses %d of %d | coalesced triggers %d | unposed fallbacks %d | skeletons hidden %d | game-time pacing %s: players moved %d, avg %.1f ms of game time | frame period %.2f ms",
+                        ageSpread.Count()?ageSpread.Text("ms").c_str():"n/a",presentSpread.Count()?presentSpread.Text("ms").c_str():"n/a",windowMisses,windowFrames,readChannel.TakeCoalesced(),windowFallbacks,windowHidden,renderSettings.pacing?"on":"off",windowFilled,windowFilled?windowPacedSeconds/windowFilled*1000.:0.,cadence.Period(dwmPeriod)*1000.);
                     const double gameFrame=gameSteps.FramePeriod();
                     Log("Game frames per displayed frame: same again %d, next %d, skipped ahead %d, clock unread %d | game frame ~%.1f ms (~%.0f fps) | game time per displayed frame %s",
                         gameSteps.repeats,gameSteps.steps,gameSteps.skips,gameSteps.unknown,gameFrame*1000.,gameFrame>0?1/gameFrame:0.,gameStepSpread.Count()?gameStepSpread.Text("ms").c_str():"n/a");
@@ -1531,7 +1534,7 @@ int main(int argc,char** argv){
                 if(windowFrames&&!test)Log("Skeleton screen jumps (px off a steady path per displayed frame, by angle from screen center): %s",screenJumps.Text().c_str());
                 screenJumps.Clear();
                 ageSpread.Clear();presentSpread.Clear();gameStepSpread.Clear();gameSteps.ClearCounts();
-                windowFrames=windowMisses=windowFallbacks=windowHidden=windowFilled=0;windowStart=Seconds();
+                windowFrames=windowMisses=windowFallbacks=windowHidden=windowFilled=0;windowPacedSeconds=0;windowStart=Seconds();
             }
         }
         if(overlayTest&&(frames==19||frames==39||frames==59)){
