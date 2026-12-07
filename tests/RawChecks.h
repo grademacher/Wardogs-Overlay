@@ -86,6 +86,23 @@ inline void RawHistoryChecks(){
         Expect(p&&Same(p->position,{500,0,0}),"RestoredUnreadDropsOldSkeleton: player not restored");
         Expect(!p->hasBones&&std::none_of(p->boneValid.begin(),p->boneValid.end(),[](bool b){return b;}),"RestoredUnreadDropsOldSkeleton: skeleton older than 50 ms drawn");
     }
+    {   // HiddenCountsOnlyNewLosses: a skeleton counts as hidden only while it
+        // was drawn one or two reads ago, not for every read inside the window.
+        RawHistory h;Frame out;ComposeStats stats;
+        h.Push(Read({Posed(100,{100,0,0})}),10);
+        for(int i=1;i<=3;++i)h.Push(Read({Posed(100,{100.+i,0,0},false)}),10+i*.01);
+        Expect(h.ComposeInto(out,10.031,&stats)&&stats.hidden==0,"HiddenCountsOnlyNewLosses: long-gone skeleton still counted as hidden");
+    }
+    {   // UnreadRestoredKeepsReadLifeState: the unread entry carries the old
+        // discovery seed's life state; the last reading's state wins.
+        RawHistory h;Frame out;
+        auto downed=Posed(101,{500,0,0});downed.downed=true;
+        h.Push(Read({Posed(100,{100,0,0}),downed}),10);
+        h.Push(Read({Posed(100,{110,0,0})},{Posed(101,{999,0,0})}),10.01);
+        Expect(h.ComposeInto(out,10.011),"UnreadRestoredKeepsReadLifeState: compose failed");
+        const auto* p=Find(out,101);
+        Expect(p&&p->downed&&Same(p->position,{500,0,0}),"UnreadRestoredKeepsReadLifeState: player whose seed life state is stale blinked out");
+    }
     {   // ClassifyCapture
         Expect(ClassifyCapture(5,5)==FrameTiming::Clean&&ClassifyCapture(5,5.01)==FrameTiming::Spanned&&ClassifyCapture(0,5)==FrameTiming::Unknown,"ClassifyCapture differs");
     }

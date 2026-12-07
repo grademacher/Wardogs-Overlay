@@ -25,7 +25,8 @@ inline FrameTiming ClassifyCapture(double before,double after){
     return before==after?FrameTiming::Clean:FrameTiming::Spanned;
 }
 // Per composed frame: unposed players drawn with the previous read's pose, and
-// players drawn without a skeleton although they were posed recently.
+// players drawn without a skeleton although they were drawn with one a read or
+// two ago.
 // Restored unread players keep their old position (radar) but lose a skeleton
 // older than FallbackAge.
 struct ComposeStats { int fallbacks{}, hidden{}; };
@@ -96,7 +97,13 @@ public:
                 if(stats)++stats->fallbacks;
                 continue;
             }
-            if(stats&&std::any_of(samples_.begin(),samples_.end()-1,[&](const auto& s){const auto* p=s->Find(player);return p&&p->hasBones;}))++stats->hidden;
+            // Hidden: drawn one or two reads ago (posed, or by the fallback
+            // from the read before), not now.
+            if(stats){
+                const std::size_t n=samples_.size();
+                for(std::size_t back=2;back<=3&&back<=n;++back)
+                    if(const auto* p=samples_[n-back]->Find(player);p&&p->hasBones){++stats->hidden;break;}
+            }
         }
         // Players listed as unread (radar-only tiering, read misses) come back
         // from their most recent reading within Window. A sample that neither
@@ -106,7 +113,9 @@ public:
                 if(newest.time-(*i)->time>Window)break;
                 if(auto found=(*i)->index.find(missing.pawn);found!=(*i)->index.end()){
                     const auto& old=(*i)->frame.players[found->second];
-                    if(Same(old,missing)&&SameSource(old.motion,missing.motion)){
+                    // Same actor; life state is not compared: the unread
+                    // entry carries the discovery seed's, the reading is newer.
+                    if(old.state==missing.state&&old.mesh==missing.mesh&&SameSource(old.motion,missing.motion)){
                         out.players.push_back(old);
                         // Position may be kept for the radar, but a skeleton
                         // older than FallbackAge is not drawn.

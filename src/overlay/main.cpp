@@ -289,6 +289,7 @@ static void Worker() {
             const double started=Seconds();
             double lastReport=started,lastProcessCheck=started,lastRescan=0,lastGoodRead=started,lastStallReport=0,lastTlbRefresh=started,lastRead=0;
             int processMisses=0,reads=0,cleanReads=0,spannedReads=0,unclockedReads=0;std::string motionStatus;
+            std::uint64_t captures=0;constexpr std::uint64_t ClockSampleEvery=8;
             Wardogs::Spread readSpread;
             // Recovery checks between reads. False: the game process is gone.
             auto housekeeping=[&]{
@@ -327,8 +328,10 @@ static void Worker() {
                 {std::lock_guard lock(stateMutex);seed=discovery;age=Seconds()-discoveryAt;cost=discoveryMs;}
                 memory.Clear();Wardogs::Frame frame;
                 // Game clock read just before and after the scatter: did the read
-                // cross a game frame change? Informational only.
-                memory.clockAddress=seed&&seed->valid&&Wardogs::Pointer(seed->world)?seed->world+Wardogs::Offsets::WorldClock:0;
+                // cross a game frame change? Informational only, so sampled on
+                // every ClockSampleEvery-th read: each is a separate device round trip.
+                const bool sampleClock=++captures%ClockSampleEvery==0;
+                memory.clockAddress=sampleClock&&seed&&seed->valid&&Wardogs::Pointer(seed->world)?seed->world+Wardogs::Offsets::WorldClock:0;
                 // A roster is metadata, not a positional sample. MotionReader checks
                 // current world, pawn identities, life tags and positions each read.
                 const bool rosterOverdue=seed&&seed->valid&&age>=Wardogs::DiscoveryBudgetMs(cost)/1000.;
@@ -341,7 +344,7 @@ static void Worker() {
                 const auto count=frame.players.size();const bool fresh=frame.valid;
                 if(fresh){
                     lastGoodRead=now;++reads;readSpread.Add(readMs);
-                    switch(Wardogs::ClassifyCapture(memory.clockBefore,memory.clockAfter)){
+                    if(sampleClock)switch(Wardogs::ClassifyCapture(memory.clockBefore,memory.clockAfter)){
                         case Wardogs::FrameTiming::Clean:++cleanReads;break;
                         case Wardogs::FrameTiming::Spanned:++spannedReads;break;
                         default:++unclockedReads;break;
@@ -370,7 +373,7 @@ static void Worker() {
                         reads,reads/window,readSpread.Text("ms").c_str(),count,cost,memory.batches,memory.descriptors,memory.bytes,memory.failures,reader.poseBudgetHits,reader.posesBuilt,reader.posesWanted,reader.poseHeaderMoves,reader.radarOnlyRead,reader.radarOnlyLight,reader.radarOnlyFull,reader.radarOnlySkipped);
                     reader.poseBudgetHits=reader.posesBuilt=reader.posesWanted=reader.poseHeaderMoves=reader.radarOnlyRead=reader.radarOnlyLight=reader.radarOnlyFull=reader.radarOnlySkipped=0;
                     const int timed=cleanReads+spannedReads+unclockedReads;
-                    if(timed)Log("Read timing: crossed a game frame %.0f%% (within one frame %d, crossed %d, clock unread %d; nothing is dropped)",
+                    if(timed)Log("Read timing (every 8th read): crossed a game frame %.0f%% (within one frame %d, crossed %d, clock unread %d; nothing is dropped)",
                         100.*spannedReads/std::max(1,cleanReads+spannedReads),cleanReads,spannedReads,unclockedReads);
                     Log("Metadata: names %zu/%zu | verified health %zu/%zu | skeletons %zu/%zu (full %zu) | enemies %zu friendlies %zu | squad %zu (guid %zu / array %zu, members %zu)",namedCount,count,healthCount,count,boneCount,count,fullBoneCount,enemyCount,friendlyCount,squadGuidCount+squadArrayCount,squadGuidCount,squadArrayCount,frame.squadMemberStates.size());
                     reads=cleanReads=spannedReads=unclockedReads=0;readSpread.Clear();lastReport=now;
@@ -1314,6 +1317,16 @@ int main(int argc,char** argv){
          for(int shift:{0,8,16})if((int((px>>shift)&0xFF)*a+254)/255<FuserColors::MinChannel){fuserOk=false;Log("Fuser: legacy outline still near-black (%08X)",px);break;}}
         Log("%s: fuser-safe palette (brightest channel >= %d over the black backdrop)",fuserOk?"PASS":"FAIL",FuserColors::MinChannel);
         captureOk=captureOk&&fuserOk;
+        // Synthetic reader: answers each render trigger with TestFrame through
+        // the read channel, like the motion worker does with game reads.
+        worker=std::thread([testStart]{
+            Wardogs::RawHistory history;
+            while(running){
+                const auto trigger=readChannel.WaitTrigger(.1);if(!trigger)continue;
+                const double now=Seconds();history.Push(TestFrame(now-testStart),now);
+                readChannel.Publish({std::make_shared<const Wardogs::RawHistory>(history),*trigger,now,0});
+            }
+        });
     }
     Wardogs::Frame frame; // reused across rendered frames so ComposeInto keeps vector capacity
     FrameProfiler profiler;
@@ -1340,7 +1353,10 @@ int main(int argc,char** argv){
         const auto frameStart=Clock::now();
         if(lastFrameStart.time_since_epoch().count())cadence.Observe(std::chrono::duration<double>(frameStart-lastFrameStart).count());
         lastFrameStart=frameStart;
-        if(!test)readChannel.Trigger(++frameId);
+        // No game connected (reconnecting): nobody answers a trigger, so this
+        // frame neither waits nor counts toward the read statistics.
+        const bool reading=test||processReady.load();
+        if(reading)readChannel.Trigger(++frameId);
         MSG msg;while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageW(&msg);if(msg.message==WM_QUIT)running=false;}
         static bool deleteHeld=false,endHeld=false,f6Held=false;
         if(!test){
@@ -1372,16 +1388,25 @@ int main(int argc,char** argv){
         std::string message;{std::lock_guard lock(stateMutex);message=status;}
         const auto renderSettings=GetSettings();
         Wardogs::Published published;
-        if(test){frame=TestFrame(Seconds()-testStart);message="Self-test: 100 synthetic players";}
-        else {
-            const auto readStart=Clock::now();
-            if(!readChannel.WaitFor(frameId,frameStart+readBudget()))++windowMisses;
-            ++windowFrames;
-            profiler.Add(FrameProfiler::ReadStage,readStart);
+        {
+            // The self-test takes this same path, fed by a synthetic reader.
+            if(reading){
+                const auto readStart=Clock::now();
+                if(!readChannel.WaitFor(frameId,frameStart+readBudget()))++windowMisses;
+                ++windowFrames;
+                profiler.Add(FrameProfiler::ReadStage,readStart);
+            }
             published=readChannel.Latest();
             Wardogs::ComposeStats compose;
             published.history->ComposeInto(frame,Seconds(),&compose);
-            windowFallbacks+=compose.fallbacks;windowHidden+=compose.hidden;
+            if(reading){windowFallbacks+=compose.fallbacks;windowHidden+=compose.hidden;}
+            if(test){
+                message="Self-test: 100 synthetic players";
+                if(frames==59){
+                    const bool drawn=frame.players.size()==100;captureOk=captureOk&&drawn;
+                    Log("%s: self-test frames drawn through the read channel (%zu players, deadline misses %d of %d)",drawn?"PASS":"FAIL",frame.players.size(),windowMisses,windowFrames);
+                }
+            }
         }
         if(radarTest){
             frame.players.resize(8);frame.camera.rotation.y=45.;
@@ -1425,7 +1450,7 @@ int main(int argc,char** argv){
             if(published.history&&published.history->Newest(drawnRead)){lastAgeMs=(Seconds()-drawnRead)*1000.;ageSpread.Add(lastAgeMs);}
             lastReadMs=published.readMs;
             if(Seconds()-windowStart>=15){
-                Log("Frames: age at present %s | deadline misses %d of %d | coalesced triggers %d | unposed fallbacks %d | skeletons hidden %d | frame period %.2f ms",
+                if(windowFrames)Log("Frames: age at present %s | deadline misses %d of %d | coalesced triggers %d | unposed fallbacks %d | skeletons hidden %d | frame period %.2f ms",
                     ageSpread.Count()?ageSpread.Text("ms").c_str():"n/a",windowMisses,windowFrames,readChannel.TakeCoalesced(),windowFallbacks,windowHidden,cadence.Period(dwmPeriod)*1000.);
                 ageSpread.Clear();windowFrames=windowMisses=windowFallbacks=windowHidden=0;windowStart=Seconds();
             }
