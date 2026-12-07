@@ -193,6 +193,22 @@ inline void ScreenJumpsChecks(){
         for(int i=0;i<3;++i)j.Observe(i,at({0},i*1.),1000,1000);
         Expect(j.bands[1][0].count==1&&j.bands[0][0].count==0,"ScreenJumps: a turning camera counted as still");
     }
+    {   // CauseAndDistance: a jump on a displayed frame that, or whose
+        // predecessor, repeated or skipped a game frame counts as a beat jump;
+        // between two normal steps as clean. The distance measure turns the
+        // jump back into cm at the player (10 px at 1000 cm, focal 500: 20 cm).
+        using K=GameFrameSteps::Kind;
+        ScreenJumps j;
+        const double ys[]={0,20,20,60,100,140};
+        const int kinds[]={K::Step,K::Step,K::Repeat,K::Skip,K::Step,K::Step};
+        for(int i=0;i<6;++i)j.Observe(i,at({ys[i]}),1000,1000,kinds[i]);
+        const auto& b=j.bands[0][0];
+        Expect(b.beatCount==3&&b.cleanCount==1,"ScreenJumps: jumps not split by game step (repeat, skip, the frame after, then clean)");
+        Expect(std::abs(b.beatSum-(10+20+0))<.01&&b.cleanSum<.01,"ScreenJumps: beat and clean jump sizes differ");
+        Expect(std::abs(b.cmSum-(10+20)*2)<.3,"ScreenJumps: distance measure differs");
+        ScreenJumps u;for(int i=0;i<3;++i)u.Observe(i,at({ys[i]}),1000,1000);
+        Expect(u.bands[0][0].count==1&&u.bands[0][0].beatCount==0&&u.bands[0][0].cleanCount==0,"ScreenJumps: an unknown game step attributed");
+    }
     {   // GapsReset: a missed displayed frame or a lost skeleton restarts the track
         ScreenJumps j;
         j.Observe(0,at({0}),1000,1000);j.Observe(1,at({10}),1000,1000);j.Observe(3,at({20}),1000,1000);j.Observe(4,at({30}),1000,1000);
@@ -252,9 +268,12 @@ inline void ReadChannelChecks(){
         for(int i=0;i<20;++i){clock+=.010;g.Observe(clock);}
         Expect(g.steps==20&&g.repeats==0&&g.skips==0,"GameFrameStepsCount: single steps miscounted");
         Expect(std::abs(g.FramePeriod()-.010)<1e-9,"GameFrameStepsCount: game frame period wrong");
-        g.Observe(clock);g.Observe(clock+.020);g.Observe(clock+.020+.011);
+        using K=GameFrameSteps::Kind;
+        g.Observe(clock);Expect(g.last==K::Repeat,"GameFrameStepsCount: last kind not repeat");
+        g.Observe(clock+.020);Expect(g.last==K::Skip,"GameFrameStepsCount: last kind not skip");
+        g.Observe(clock+.020+.011);Expect(g.last==K::Step,"GameFrameStepsCount: last kind not step");
         Expect(g.repeats==1&&g.skips==1&&g.steps==21,"GameFrameStepsCount: repeat or skip missed");
-        g.Observe(0);g.Observe(5);g.Observe(4);
+        g.Observe(0);Expect(g.last==K::Unknown,"GameFrameStepsCount: last kind not unknown");g.Observe(5);g.Observe(4);
         Expect(g.unknown==2,"GameFrameStepsCount: unread clock or backwards step must be unknown");
         g.ClearCounts();Expect(g.repeats+g.steps+g.skips+g.unknown==0,"GameFrameStepsCount: clear failed");
     }

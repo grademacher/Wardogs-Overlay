@@ -89,17 +89,22 @@ class GameFrameSteps {
     double last_{};std::array<double,64> deltas_{};std::size_t next_{},count_{};
 public:
     int repeats{},steps{},skips{},unknown{};
+    // What the latest observation was (Unknown also when there was nothing
+    // to compare).
+    struct Kind {enum:int{Unknown=-1,Repeat,Step,Skip};};
+    int last{Kind::Unknown};
     // Returns the game time since the previous observation in seconds, or -1
     // when there is nothing to compare.
     double Observe(double clock){
+        last=Kind::Unknown;
         if(!(std::isfinite(clock)&&clock>0)){++unknown;last_=0;return -1;}
         if(last_<=0){last_=clock;return -1;}
         const double step=clock-last_;last_=clock;
-        if(step==0){++repeats;return 0;}
+        if(step==0){++repeats;last=Kind::Repeat;return 0;}
         if(step<0||step>1){++unknown;return -1;} // world change or a long gap
         const double frame=FramePeriod();
         deltas_[next_]=step;next_=(next_+1)%deltas_.size();count_=std::min(count_+1,deltas_.size());
-        if(frame>0&&step>frame*1.5)++skips;else ++steps;
+        if(frame>0&&step>frame*1.5){++skips;last=Kind::Skip;}else{++steps;last=Kind::Step;}
         return step;
     }
     // Estimated game frame time in seconds; 0 until 8 steps were seen.

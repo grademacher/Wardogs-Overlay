@@ -1453,7 +1453,7 @@ int main(int argc,char** argv){
             published=readChannel.Latest();
             Wardogs::ComposeStats compose;
             published.history->ComposeInto(frame,Seconds(),&compose);
-            if(reading){windowFallbacks+=compose.fallbacks;windowHidden+=compose.hidden;windowFilled+=compose.filled;if(!test)screenJumps.Observe(++screenFrame,frame,io.DisplaySize.x,io.DisplaySize.y);}
+            if(reading){windowFallbacks+=compose.fallbacks;windowHidden+=compose.hidden;windowFilled+=compose.filled;}
             if(test){
                 message="Self-test: 100 synthetic players";
                 if(frames==59){
@@ -1515,7 +1515,10 @@ int main(int argc,char** argv){
                 presentSpread.Add(atPresent);lastAgeMs=atPresent+untilRefresh*1000.;ageSpread.Add(lastAgeMs);
             }
             // Game frames between displayed frames, from the drawn read's game clock.
-            if(reading){const double step=gameSteps.Observe(frame.valid?frame.gameTime:0.);if(step>=0)gameStepSpread.Add(step*1000.);}
+            if(reading){
+                const double step=gameSteps.Observe(frame.valid?frame.gameTime:0.);if(step>=0)gameStepSpread.Add(step*1000.);
+                if(!test)screenJumps.Observe(++screenFrame,frame,io.DisplaySize.x,io.DisplaySize.y,gameSteps.last);
+            }
             lastReadMs=published.readMs;
             if(Seconds()-windowStart>=15){
                 if(windowFrames){
