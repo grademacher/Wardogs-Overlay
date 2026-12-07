@@ -11,7 +11,7 @@ using namespace Wardogs;
 inline void Expect(bool ok,const char* message){if(!ok)throw std::runtime_error(message);}
 inline bool Same(Vector a,Vector b){return a.x==b.x&&a.y==b.y&&a.z==b.z;}
 inline Player Posed(std::uint64_t pawn,Vector position,bool bones=true){
-    Player p;p.pawn=pawn;p.state=pawn+200;p.mesh=pawn+400;p.position=position;
+    Player p;p.pawn=pawn;p.state=pawn+200;p.mesh=pawn+400;p.position=position;p.poseWanted=true;
     if(bones){p.hasBones=true;p.boneValid.fill(true);for(size_t b=0;b<22;++b)p.bones[b]=position+Vector{0,0,90.-b*4};}
     return p;
 }
@@ -103,6 +103,16 @@ inline void RawHistoryChecks(){
         const auto* p=Find(out,101);
         Expect(p&&p->downed&&Same(p->position,{500,0,0}),"UnreadRestoredKeepsReadLifeState: player whose seed life state is stale blinked out");
     }
+    {   // UnwantedPoseNoFallback: a player whose skeleton is not meant to be
+        // drawn (off-screen, out of range, downed) gets no fallback and is not
+        // counted as hidden.
+        RawHistory h;Frame out;ComposeStats stats;
+        h.Push(Read({Posed(100,{100,0,0})}),10);
+        auto culled=Posed(100,{110,0,0},false);culled.poseWanted=false;
+        h.Push(Read({culled}),10.01);
+        Expect(h.ComposeInto(out,10.011,&stats)&&!Find(out,100)->hasBones,"UnwantedPoseNoFallback: unwanted skeleton drawn by the fallback");
+        Expect(stats.fallbacks==0&&stats.hidden==0,"UnwantedPoseNoFallback: unwanted skeleton counted");
+    }
     {   // ClassifyCapture
         Expect(ClassifyCapture(5,5)==FrameTiming::Clean&&ClassifyCapture(5,5.01)==FrameTiming::Spanned&&ClassifyCapture(0,5)==FrameTiming::Unknown,"ClassifyCapture differs");
     }
@@ -147,6 +157,27 @@ inline void ReadChannelChecks(){
         Expect(slow.Period(1/60.)==1/60.,"FramePeriodTracksCadence: period must not exceed the DWM rate");
         FrameCadence junk;for(int i=0;i<40;++i)junk.Observe(i%2?.5:-1.);
         Expect(junk.Period(1/60.)==1/60.,"FramePeriodTracksCadence: stalls and bad deltas must be ignored");
+    }
+    {   // GameFrameStepsCount: same clock = repeat, next game frame = step,
+        // more than 1.5 game frames = skip; game frame from the shortest steps.
+        GameFrameSteps g;
+        double clock=100;g.Observe(clock);
+        for(int i=0;i<20;++i){clock+=.010;g.Observe(clock);}
+        Expect(g.steps==20&&g.repeats==0&&g.skips==0,"GameFrameStepsCount: single steps miscounted");
+        Expect(std::abs(g.FramePeriod()-.010)<1e-9,"GameFrameStepsCount: game frame period wrong");
+        g.Observe(clock);g.Observe(clock+.020);g.Observe(clock+.020+.011);
+        Expect(g.repeats==1&&g.skips==1&&g.steps==21,"GameFrameStepsCount: repeat or skip missed");
+        g.Observe(0);g.Observe(5);g.Observe(4);
+        Expect(g.unknown==2,"GameFrameStepsCount: unread clock or backwards step must be unknown");
+        g.ClearCounts();Expect(g.repeats+g.steps+g.skips+g.unknown==0,"GameFrameStepsCount: clear failed");
+    }
+    {   // NextRefreshTiming: time from now to the next vblank, given the last
+        // vblank and the refresh period (QPC ticks).
+        Expect(UntilNextRefresh(1050,1000,100)==50,"NextRefreshTiming: inside a period");
+        Expect(UntilNextRefresh(1250,1000,100)==50,"NextRefreshTiming: vblank sample several periods old");
+        Expect(UntilNextRefresh(1100,1000,100)==100,"NextRefreshTiming: exactly on a vblank must wait a full period");
+        Expect(UntilNextRefresh(990,1000,100)==10,"NextRefreshTiming: vblank sample in the future");
+        Expect(UntilNextRefresh(1050,1000,0)==0,"NextRefreshTiming: no period must give 0");
     }
     {   // SpreadText
         Spread s;for(int i=1;i<=100;++i)s.Add(i);

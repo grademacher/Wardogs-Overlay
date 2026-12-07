@@ -4647,6 +4647,78 @@ static int AnchorsMode(int argc,char** argv){
 // (A) same hot page repeatedly, (B) cold valid image pages spaced across the
 // module (each pays its own page-table walk), (C) canonical-invalid pages,
 // (D) the phase-B pages re-read while TLB-warm. Run with the overlay CLOSED.
+// --find-component-owner: find the root component's pointer back to the pawn
+// that owns it (UActorComponent owner), for a lighter radar-only read: if
+// that pointer sits on the same 4 KB page as the position the read already
+// fetches, identity can be checked without touching the pawn's page.
+// Scans the first 0x400 bytes of every player's root component for 8-byte
+// slots equal to the pawn's address, with a fresh roster every 2 s, and ranks
+// the offsets. A usable offset holds the pawn in every component seen and
+// shares the position's page in (nearly) all of them.
+static int FindComponentOwnerMode(int argc,char** argv){
+    int seconds=30;
+    for(int i=2;i<argc;++i){
+        const std::string_view arg(argv[i]);
+        if(arg.starts_with("--seconds="))seconds=std::clamp(std::atoi(std::string(arg.substr(10)).c_str()),4,600);
+    }
+    VmmCloser closer;
+    const std::uint64_t base=AttachGame();
+    if(!base)return 1;
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
+        [&](const auto& ranges){memory.Prefetch(ranges);});
+    constexpr std::size_t span=0x400,slots=span/8;
+    struct Stat {unsigned hits{},samePage{};};
+    std::array<Stat,slots> stats{};
+    unsigned components=0,rosters=0;
+    std::unordered_set<std::uint64_t> pawns;
+    std::map<int,unsigned> positionOffsets;
+    Log("Scanning root components for the owner pointer for %d s. Join a match with other players; a full server gives the best sample.",seconds);
+    const auto deadline=Clock::now()+std::chrono::seconds(seconds);
+    while(running&&Clock::now()<deadline){
+        memory.Clear();
+        const auto frame=reader.Capture(ToolPolicy(false),true,false);
+        if(!frame.valid){std::this_thread::sleep_for(std::chrono::milliseconds(500));continue;}
+        ++rosters;
+        std::vector<const Wardogs::Player*> players{&frame.local};
+        for(const auto& p:frame.players)players.push_back(&p);
+        for(const auto* p:players){
+            if(!p->motion||!Wardogs::Pointer(p->motion->root)||!Wardogs::Pointer(p->pawn))continue;
+            const std::uint64_t root=p->motion->root;
+            std::array<std::uint64_t,slots> words{};
+            if(!reader.Read(root,words))continue;
+            ++components;pawns.insert(p->pawn);
+            const int positionOffset=p->motion->rootTransform>=0?p->motion->rootTransform:int(Wardogs::Offsets::SceneRelativeLocation);
+            ++positionOffsets[positionOffset];
+            const std::uint64_t positionPage=(root+std::uint64_t(positionOffset))>>12;
+            for(std::size_t s=0;s<slots;++s){
+                if(words[s]!=p->pawn)continue;
+                ++stats[s].hits;
+                if(((root+s*8)>>12)==positionPage)++stats[s].samePage;
+            }
+        }
+        Log("roster %u: %zu players | components scanned %u (%zu distinct pawns)",rosters,frame.players.size()+1,components,pawns.size());
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+    }
+    if(!components){Log("No root components read: no valid roster (are you in a match?).");return 1;}
+    for(const auto& [offset,count]:positionOffsets)Log("position read at root+0x%X in %u components",offset,count);
+    std::vector<std::size_t> order;
+    for(std::size_t s=0;s<slots;++s)if(stats[s].hits)order.push_back(s);
+    std::sort(order.begin(),order.end(),[&](auto a,auto b){return stats[a].hits>stats[b].hits;});
+    if(order.empty())Log("No slot in the first 0x%zX bytes of any root component held its pawn.",span);
+    for(std::size_t i=0;i<order.size()&&i<8;++i){
+        const auto s=order[i];
+        Log("root+0x%03zX holds the pawn in %u of %u components (%.1f%%), on the position's page in %u",s*8,stats[s].hits,components,100.*stats[s].hits/components,stats[s].samePage);
+    }
+    const bool enough=components>=40&&pawns.size()>=10;
+    if(!order.empty()&&stats[order.front()].hits==components){
+        const auto s=order.front();
+        Log("%s: root+0x%03zX held the owning pawn in all %u components (%zu distinct pawns, %u rosters); on the position's page in %.1f%%.",
+            enough?"CANDIDATE":"CANDIDATE (small sample: rerun with more players)",s*8,components,pawns.size(),rosters,100.*stats[s].samePage/components);
+    }
+    else Log("NO CANDIDATE: no offset held the owning pawn in every component.");
+    return 0;
+}
 static int BenchReadMode(int argc,char** argv){
     const std::uint64_t base=AttachGame();
     if(!base)return 1;
@@ -4749,6 +4821,7 @@ static int Usage(){
         "--watch-spectate    spectator-field diff [--seconds=N]",
         "--dump-vehicles     dump vehicle actors [--seconds=N --radius=m --class=name]",
         "--bench-read        isolate per-execute DMA costs (hot/cold/invalid pages)",
+        "--find-component-owner  find the root component's owner-pawn pointer offset [--seconds=N]",
     };
     for(const auto* mode:modes)Log("  %s",mode);
     return 1;
@@ -4810,6 +4883,7 @@ int main(int argc,char** argv){
     if(argc>1&&std::string_view(argv[1])=="--dump-vehicles") return DumpVehiclesMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--find-teams") return FindTeamsMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--bench-read") return BenchReadMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--find-component-owner") return FindComponentOwnerMode(argc,argv);
     if(argc>1&&(std::string_view(argv[1])=="--verify-anchors"||std::string_view(argv[1])=="--dump-offsets"))
         return DumpMode(std::string_view(argv[1])=="--dump-offsets",argc,argv);
     if(argc>1)Log("Unknown mode: %s",argv[1]);

@@ -248,6 +248,9 @@ struct Player {
     int weaponStatus{};
     double playerValue=-1;
     bool downed=false,dead=false,hasBones=false;
+    // The motion reader meant to draw this player's skeleton this capture
+    // (in range, on screen, alive), whether or not the pose was built.
+    bool poseWanted=false;
     // Kept from the previous roster scan because this scan's read of the
     // player failed (Reader::Read retain); diagnostics only.
     bool retained=false;
@@ -324,6 +327,9 @@ struct Frame {
     // Steady-clock seconds (as Seconds()) at the midpoint of the capture's
     // scatter read; 0 when unknown. The interpolation buffer stamps samples with it.
     double captureTime{};
+    // Game world clock (Offsets::WorldClock) read in the same capture: the
+    // game frame the positions belong to. 0 when unread or implausible.
+    double gameTime{};
     int slots{};
     bool valid=false;
     bool resetVisual=false; // positively observed world/possession change

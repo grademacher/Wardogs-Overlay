@@ -80,6 +80,43 @@ public:
         return std::min(sorted[count_/2],fallback);
     }
 };
+// Game frames between displayed frames, from the game clock each drawn read
+// carries. Repeat: the same game frame drawn again (a moving player stalls on
+// screen); Step: the next game frame; Skip: more than 1.5 game frames passed
+// (a moving player jumps). One game frame is estimated as the 20th percentile
+// of recent nonzero steps, so frequent skips do not inflate it.
+class GameFrameSteps {
+    double last_{};std::array<double,64> deltas_{};std::size_t next_{},count_{};
+public:
+    int repeats{},steps{},skips{},unknown{};
+    // Returns the game time since the previous observation in seconds, or -1
+    // when there is nothing to compare.
+    double Observe(double clock){
+        if(!(std::isfinite(clock)&&clock>0)){++unknown;last_=0;return -1;}
+        if(last_<=0){last_=clock;return -1;}
+        const double step=clock-last_;last_=clock;
+        if(step==0){++repeats;return 0;}
+        if(step<0||step>1){++unknown;return -1;} // world change or a long gap
+        const double frame=FramePeriod();
+        deltas_[next_]=step;next_=(next_+1)%deltas_.size();count_=std::min(count_+1,deltas_.size());
+        if(frame>0&&step>frame*1.5)++skips;else ++steps;
+        return step;
+    }
+    // Estimated game frame time in seconds; 0 until 8 steps were seen.
+    double FramePeriod() const {
+        if(count_<8)return 0;
+        auto sorted=deltas_;std::sort(sorted.begin(),sorted.begin()+count_);
+        return sorted[count_/5];
+    }
+    void ClearCounts(){repeats=steps=skips=unknown=0;}
+};
+// QPC ticks from 'now' to the next vblank, given any past or future vblank
+// time and the refresh period. Exactly on a vblank: the next one.
+inline long long UntilNextRefresh(long long now,long long vblank,long long period){
+    if(period<=0)return 0;
+    long long phase=(now-vblank)%period;if(phase<0)phase+=period;
+    return period-phase;
+}
 // Summary of a sample window for the 15 s log lines.
 class Spread {
     std::vector<float> values_;

@@ -243,16 +243,22 @@ inline void SinglePhaseChecks(){
         for(int j=0;j<22;++j){Transform bone;bone.translation={0,0,95.-j*5.};rig.memory.Put(array.data+j*sizeof(Transform),bone);}
         const auto changed=rig.Capture(rig.seed,policy);
         Check(changed.valid&&changed.players.size()==12&&posed(changed)==11&&!changed.players[4].hasBones,"header change must unpose exactly that player for one capture");
+        Check(std::all_of(changed.players.begin(),changed.players.end(),[](const Player& p){return p.poseWanted;}),"PoseWanted: an unposed player whose skeleton is drawn must stay pose-wanted");
         Check(changed.captureTime==0,"captureTime must be 0 without a sample clock");
         const auto rebuilt=rig.Capture(rig.seed,policy);
         Check(posed(rebuilt)==12,"header change must re-pose on the next capture");
         Check(rebuilt.players[4].bones[0].z==95.&&rebuilt.players[3].bones[0].z==90.,"bones must come from the new pose array");
     }
-    // Game clock: not read in the capture (nothing in the raw overlay uses it).
+    // Game clock: read in the same single batch and carried on the frame
+    // (game-frame step diagnostics); 0 when unreadable or implausible.
     {
         MotionRig rig(12,base);
+        Check(rig.Capture(rig.seed,policy).gameTime==0,"unreadable game clock must give gameTime 0");
         rig.memory.Put(rig.seed.world+Offsets::WorldClock,123.25);
-        Check(rig.Capture(rig.seed,policy).valid&&!rig.Queued(rig.seed.world+Offsets::WorldClock),"game clock still read in the capture batch");
+        const auto timed=rig.Capture(rig.seed,policy);
+        Check(rig.Queued(rig.seed.world+Offsets::WorldClock)&&timed.valid&&timed.gameTime==123.25,"game clock not read in the capture batch");
+        rig.memory.Put(rig.seed.world+Offsets::WorldClock,std::numeric_limits<double>::quiet_NaN());
+        Check(rig.Capture(rig.seed,policy).gameTime==0,"implausible game clock accepted");
     }
     // Identity change: a rejected pawn loses its pose cache, so it is unposed
     // again for one capture after the old identity comes back.
@@ -458,6 +464,7 @@ inline void SinglePhaseChecks(){
         Check(posed(rig.Capture(rig.seed,policy))==12,"OffscreenCulling: culling must use the previous read's camera");
         const auto behind=rig.Capture(rig.seed,policy);
         Check(behind.valid&&behind.players.size()==12&&posed(behind)==0,"OffscreenCulling: players behind the camera were posed");
+        Check(std::none_of(behind.players.begin(),behind.players.end(),[](const Player& p){return p.poseWanted;}),"PoseWanted: an off-screen player must not be pose-wanted");
         for(const auto& p:rig.seed.players){
             Check(!rig.Queued(p.mesh+p.motion->poseOffset)&&!rig.Queued(p.pawn+Offsets::PawnHealthCurrent),"OffscreenCulling: pose or health queued for an off-screen player");
             Check(rig.Queued(p.motion->root+Offsets::SceneRelativeLocation),"OffscreenCulling: off-screen player's position not read");

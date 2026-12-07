@@ -44,7 +44,7 @@ class MotionReader {
     std::vector<std::uint8_t> kinds_;std::vector<std::uint64_t> pageScratch_;
     // Per frame.players entry: what this capture queued. Kept aligned with
     // frame.players through every removal.
-    struct Plan {bool health{},pose{},cached{},skip{},light{},rootOnly{};}; // skip: radar-only, not read this capture; light: radar-only position + root pointer only; rootOnly: drawn player whose identity is checked by root pointer only
+    struct Plan {bool health{},pose{},cached{},skip{},light{},rootOnly{},wantPose{};}; // skip: radar-only, not read this capture; light: radar-only position + root pointer only; rootOnly: drawn player whose identity is checked by root pointer only
     std::vector<Plan> plans_;
     // Owned by this reader's worker, never published in a Frame. Keep capacity
     // across captures.
@@ -265,6 +265,7 @@ public:
                     if(wantPose){wantPose=false;++posesCulled;}
                     wantHealth=policy.squadPanel&&IsSquadMember(frame,p);
                 }
+                plans_[i].wantPose=wantPose;
                 const Vector judged=p.position;
                 p.position=original.position;p.dead=original.dead;p.downed=original.downed;
                 bool tiered=false;
@@ -344,6 +345,8 @@ public:
         // actually produced bones (review 2026-11-20).
         for(auto& entry:poseMarks_) ++entry.second.age;
         ranges.push_back({seed.cameraManager+seed.cameraOffset,0x60});
+        // Game clock: stamps this capture with the game frame it belongs to.
+        if(Pointer(seed.world))ranges.push_back({seed.world+Offsets::WorldClock,sizeof(double)});
         // Visibility check: per-player mesh LastRenderTime plus the world-time
         // anchor. Inert (no reads) until --watch-visible verifies both offsets
         // and MeshLastRenderVerified flips to true.
@@ -355,6 +358,8 @@ public:
         CountPages(ranges);
         prefetch_(ranges);ranges.clear();
         if(sampledAt_)frame.captureTime=sampledAt_();
+        frame.gameTime=0;
+        if(double clock{};Pointer(seed.world)&&Read(seed.world+Offsets::WorldClock,clock)&&std::isfinite(clock)&&clock>0&&clock<1e7)frame.gameTime=clock;
 
         // ---- Validate everything against the same batch. ----
         auto failed=[](const char* reason,bool reset=false) {Frame invalid;invalid.resetVisual=reset;invalid.status=reason;return invalid;};
@@ -411,7 +416,7 @@ public:
         });
         for(std::size_t i=0;i<frame.players.size();++i) {
             auto& p=frame.players[i];
-            p.hasBones=false;p.boneValid={};p.bones={};
+            p.hasBones=false;p.boneValid={};p.bones={};p.poseWanted=plans_[i].wantPose;
             if(plans_[i].light){p.health=-1;p.rawHealth=p.rawMaxHealth=0;p.healthSource=0;continue;}
             struct Health {float current,max;} health{};
             auto valid=[](Health h){return std::isfinite(h.current)&&std::isfinite(h.max)&&h.max>0&&h.max<1e6&&h.current>=0&&h.current<=h.max*2;};
@@ -455,9 +460,13 @@ public:
             }
         }
         for(size_t i=0;i<frame.players.size();++i) {
+            auto& p=frame.players[i];
+            // Fresh position and life decide whether the skeleton is still
+            // meant to be drawn (e.g. it died or left range this capture).
+            if(p.poseWanted&&!WantsPose(frame,p,policy))p.poseWanted=false;
             if(!plans_[i].pose)continue;
             ++posesWanted;
-            auto& p=frame.players[i];const auto& source=*p.motion;
+            const auto& source=*p.motion;
             Array header{};
             // An unread header proves nothing about the cache: keep it.
             if(!Read(p.mesh+source.poseOffset,header))continue;
@@ -478,7 +487,7 @@ public:
             const auto& cache=entry->second;
             // Fresh position and life: a player that died or left range this
             // capture is not posed from transforms queued on the seed.
-            if(cache.indices.empty()||!WantsPose(frame,p,policy))continue;
+            if(cache.indices.empty()||!p.poseWanted)continue;
             // Raised translation tolerance 500->800 to tolerate fast movement.
             Transform component{};
             if(!Read(p.mesh+source.componentTransform,component)||!component.Valid()||(component.translation-p.position).Length()>800)continue;

@@ -85,7 +85,9 @@ public:
         const Sample* previous=samples_.size()>=2?samples_[samples_.size()-2].get():nullptr;
         if(previous&&newest.time-previous->time>FallbackAge)previous=nullptr;
         for(auto& player:out.players){
-            if(player.hasBones)continue;
+            // Only skeletons the reader meant to draw: one that is off screen,
+            // out of range or downed is simply not drawn.
+            if(player.hasBones||!player.poseWanted)continue;
             const Player* old=previous?previous->Find(player):nullptr;
             if(old&&old->hasBones){
                 const Vector shift=player.position-old->position;

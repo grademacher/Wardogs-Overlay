@@ -1351,7 +1351,13 @@ int main(int argc,char** argv){
         return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(std::max(.001,cadence.Period(dwmPeriod)-DrawMarginMs/1000.)));};
     if(!test)Log("Raw reads: DWM %.1f Hz; each frame waits for its read until the measured frame period minus %.1f ms",1/dwmPeriod,DrawMarginMs);
     std::uint64_t frameId=0;double lastReadMs=0,lastAgeMs=0,windowStart=Seconds();
-    int windowFrames=0,windowMisses=0,windowFallbacks=0,windowHidden=0;Wardogs::Spread ageSpread;
+    int windowFrames=0,windowMisses=0,windowFallbacks=0,windowHidden=0;Wardogs::Spread ageSpread,presentSpread,gameStepSpread;
+    // On-screen age: a presented frame reaches the screen at the next refresh
+    // at the earliest. Vblank phase and period come from DWM, re-sampled each
+    // second and extrapolated with QPC in between.
+    Wardogs::GameFrameSteps gameSteps;
+    LARGE_INTEGER qpcFrequency{};QueryPerformanceFrequency(&qpcFrequency);
+    long long vblankQpc=0,refreshQpc=0;double lastTimingAt=-10;
     while(running){
         auto start=Clock::now();
         if(frameLatencyWait){WaitForSingleObjectEx(frameLatencyWait,100,TRUE);profiler.Add(FrameProfiler::WaitStage,start);}
@@ -1451,15 +1457,35 @@ int main(int argc,char** argv){
         profiler.Add(FrameProfiler::PresentStage,stageStart);
         profiler.Report(Seconds());
         if(!test){
-            // Data age at present, every presented frame: from the end of the
-            // drawn read to after Present (a frame redrawing an older read counts).
+            // Data age, every presented frame (a frame redrawing an older read
+            // counts): from the end of the drawn read to after Present, and to
+            // the next refresh, when the frame can first be on screen. DWM may
+            // show it one refresh later still, so the latter is a lower bound.
+            if(Seconds()-lastTimingAt>=1){
+                DWM_TIMING_INFO timing{};timing.cbSize=sizeof(timing);
+                if(SUCCEEDED(DwmGetCompositionTimingInfo(nullptr,&timing))){vblankQpc=static_cast<long long>(timing.qpcVBlank);refreshQpc=static_cast<long long>(timing.qpcRefreshPeriod);}
+                lastTimingAt=Seconds();
+            }
             double drawnRead=0;
-            if(published.history&&published.history->Newest(drawnRead)){lastAgeMs=(Seconds()-drawnRead)*1000.;ageSpread.Add(lastAgeMs);}
+            if(published.history&&published.history->Newest(drawnRead)){
+                LARGE_INTEGER now{};QueryPerformanceCounter(&now);
+                const double untilRefresh=qpcFrequency.QuadPart?double(Wardogs::UntilNextRefresh(now.QuadPart,vblankQpc,refreshQpc))/double(qpcFrequency.QuadPart):0.;
+                const double atPresent=(Seconds()-drawnRead)*1000.;
+                presentSpread.Add(atPresent);lastAgeMs=atPresent+untilRefresh*1000.;ageSpread.Add(lastAgeMs);
+            }
+            // Game frames between displayed frames, from the drawn read's game clock.
+            if(reading){const double step=gameSteps.Observe(frame.valid?frame.gameTime:0.);if(step>=0)gameStepSpread.Add(step*1000.);}
             lastReadMs=published.readMs;
             if(Seconds()-windowStart>=15){
-                if(windowFrames)Log("Frames: age at present %s | deadline misses %d of %d | coalesced triggers %d | unposed fallbacks %d | skeletons hidden %d | frame period %.2f ms",
-                    ageSpread.Count()?ageSpread.Text("ms").c_str():"n/a",windowMisses,windowFrames,readChannel.TakeCoalesced(),windowFallbacks,windowHidden,cadence.Period(dwmPeriod)*1000.);
-                ageSpread.Clear();windowFrames=windowMisses=windowFallbacks=windowHidden=0;windowStart=Seconds();
+                if(windowFrames){
+                    Log("Frames: age on screen (next refresh, at least) %s | read to present %s | deadline misses %d of %d | coalesced triggers %d | unposed fallbacks %d | skeletons hidden %d | frame period %.2f ms",
+                        ageSpread.Count()?ageSpread.Text("ms").c_str():"n/a",presentSpread.Count()?presentSpread.Text("ms").c_str():"n/a",windowMisses,windowFrames,readChannel.TakeCoalesced(),windowFallbacks,windowHidden,cadence.Period(dwmPeriod)*1000.);
+                    const double gameFrame=gameSteps.FramePeriod();
+                    Log("Game frames per displayed frame: same again %d, next %d, skipped ahead %d, clock unread %d | game frame ~%.1f ms (~%.0f fps) | game time per displayed frame %s",
+                        gameSteps.repeats,gameSteps.steps,gameSteps.skips,gameSteps.unknown,gameFrame*1000.,gameFrame>0?1/gameFrame:0.,gameStepSpread.Count()?gameStepSpread.Text("ms").c_str():"n/a");
+                }
+                ageSpread.Clear();presentSpread.Clear();gameStepSpread.Clear();gameSteps.ClearCounts();
+                windowFrames=windowMisses=windowFallbacks=windowHidden=0;windowStart=Seconds();
             }
         }
         if(overlayTest&&(frames==19||frames==39||frames==59)){
