@@ -38,9 +38,13 @@ class MotionReader {
     // Tiered radar-only reads per pawn, for the light/full rotation.
     std::unordered_map<std::uint64_t,std::uint32_t> lightCount_;
     Vector lastLocal_{};bool hasLastLocal_{};
+    // Camera of the last successful capture: off-screen culling for this one.
+    Camera lastCamera_{};bool hasLastCamera_{};
+    // Kind of each queued range, aligned with ranges_, for the page counters.
+    std::vector<std::uint8_t> kinds_;std::vector<std::uint64_t> pageScratch_;
     // Per frame.players entry: what this capture queued. Kept aligned with
     // frame.players through every removal.
-    struct Plan {bool health{},pose{},cached{},skip{},light{};}; // skip: radar-only, not read this capture; light: radar-only position + root pointer only
+    struct Plan {bool health{},pose{},cached{},skip{},light{},rootOnly{};}; // skip: radar-only, not read this capture; light: radar-only position + root pointer only; rootOnly: drawn player whose identity is checked by root pointer only
     std::vector<Plan> plans_;
     // Owned by this reader's worker, never published in a Frame. Keep capacity
     // across captures.
@@ -73,7 +77,37 @@ class MotionReader {
         ranges.push_back({p.pawn+Offsets::BleedoutState,sizeof(std::uint8_t)});
         if(p.lifeAddress) ranges.push_back({p.lifeAddress,4});
     }
+    // Lighter check for a drawn player: root pointer for identity, plus the
+    // life fields (bleedout byte, life tag) read on every capture.
+    static void LightIdentityRanges(std::vector<Reader::Range>& ranges,const Player& p) {
+        ranges.push_back({p.pawn+Offsets::ActorRootComponent,8});
+        ranges.push_back({p.pawn+Offsets::BleedoutState,sizeof(std::uint8_t)});
+        if(p.lifeAddress) ranges.push_back({p.lifeAddress,4});
+    }
     enum class IdentityResult { Match, Missing, Changed };
+    IdentityResult RootIdentity(const Player& p) const {
+        if(!p.motion)return IdentityResult::Changed;
+        std::uint64_t root{};
+        if(!Read(p.pawn+Offsets::ActorRootComponent,root))return IdentityResult::Missing;
+        return root==p.motion->root?IdentityResult::Match:IdentityResult::Changed;
+    }
+    // Could this player be on screen, judged on the previous capture's camera?
+    // A cone around the view direction: the horizontal FOV widened for the
+    // screen diagonal (up to 4:3), the body's angular size, and OnScreenMargin
+    // degrees for camera turns between two reads. Players within
+    // AlwaysPosedDistance (5 m) always count: their skeleton can reach into view.
+    bool OnScreen(const Vector& position) const {
+        if(!hasLastCamera_)return true;
+        const Vector d=position-lastCamera_.location;const double distance=d.Length();
+        if(distance<AlwaysPosedDistance)return true;
+        constexpr double rad=3.14159265358979323846/180.;
+        const double pitch=lastCamera_.rotation.x*rad,yaw=lastCamera_.rotation.y*rad;
+        const Vector forward{std::cos(pitch)*std::cos(yaw),std::cos(pitch)*std::sin(yaw),std::sin(pitch)};
+        const double half=std::atan(std::tan(lastCamera_.fov*.5*rad)*1.25)+std::atan(150./distance)+OnScreenMargin*rad;
+        if(half>=3.14159265358979323846/2)return true;
+        const double cosAngle=(forward.x*d.x+forward.y*d.y+forward.z*d.z)/distance;
+        return cosAngle>=std::cos(half);
+    }
     IdentityResult Identity(const Player& p,bool checkState=true) const {
         if(!p.motion)return IdentityResult::Changed;
         bool missing=false;
@@ -117,6 +151,20 @@ class MotionReader {
         }
         std::sort(indices.begin(),indices.end());indices.erase(std::unique(indices.begin(),indices.end()),indices.end());
     }
+    void CountPages(const std::vector<Reader::Range>& ranges) {
+        auto count=[&](int kind){
+            pageScratch_.clear();
+            for(std::size_t i=0;i<ranges.size();++i){
+                const auto& r=ranges[i];
+                if((kind!=PageKind::Total&&kinds_[i]!=kind)||!Pointer(r.address)||!r.size)continue;
+                for(auto page=r.address>>12;page<=(r.address+r.size-1)>>12;++page)pageScratch_.push_back(page);
+            }
+            std::sort(pageScratch_.begin(),pageScratch_.end());
+            return std::uint64_t(std::unique(pageScratch_.begin(),pageScratch_.end())-pageScratch_.begin());
+        };
+        for(int kind=0;kind<PageKind::Count;++kind)pages[kind]+=count(kind);
+        ++pageCaptures;
+    }
     // Removes players (and their aligned plans) for which drop() returns true.
     template<class Drop> void Remove(std::vector<Player>& players,Drop drop) {
         std::size_t kept=0;
@@ -156,10 +204,26 @@ public:
     // reads is a full identity and life check. Counters reset by the caller.
     static constexpr std::uint32_t LightFullEvery=3;
     int radarOnlyLight{},radarOnlyFull{};
+    // Drawn players: two of every LightFullEvery reads check identity by the
+    // root pointer only (class, mesh and PlayerState->pawn skipped); life tag,
+    // bleedout, health and pose are read every capture. Off only for parity
+    // tests against the baseline reader. Counters reset by the caller.
+    bool drawnLightChecks=true;
+    int drawnLight{},drawnFull{};
+    // Off-screen culling: no pose and no health-bar read for a player outside
+    // the previous capture's view (see OnScreen). Squad-panel health stays.
+    // Counter: poses skipped this way, reset by the caller.
+    static constexpr double OnScreenMargin=15,AlwaysPosedDistance=500;
+    bool offscreenCulling=true;
+    int posesCulled{};
+    // Distinct 4 KB pages queued per kind, summed over captures (a page shared
+    // by two kinds counts in each; Total is the union). Reset by the caller.
+    struct PageKind {enum : int {Base,Identity,Position,Health,Pose,Total,Count};};
+    std::array<std::uint64_t,PageKind::Count> pages{};int pageCaptures{};
     MotionReader(std::uint64_t base,Reader::ReadFn read,Reader::PrefetchFn prefetch,std::function<double()> sampledAt={}):read_(std::move(read)),prefetch_(std::move(prefetch)),sampledAt_(std::move(sampledAt)),base_(base){}
     Frame Capture(const Frame& seed,const DrawPolicy& policy) {
         if(!seed.valid||!seed.local.motion||!Pointer(seed.controller)||!Pointer(seed.cameraManager)||seed.cameraOffset<0) return {};
-        if(world_!=seed.world){lastLife_.clear();poseMarks_.clear();poseCache_.clear();lastSeen_.clear();lightCount_.clear();hasLastLocal_=false;world_=seed.world;}
+        if(world_!=seed.world){lastLife_.clear();poseMarks_.clear();poseCache_.clear();lastSeen_.clear();lightCount_.clear();hasLastLocal_=false;hasLastCamera_=false;world_=seed.world;}
         std::unordered_set<std::uint64_t> roster;
         for(const auto& p:seed.players)roster.insert(p.pawn);
         std::erase_if(lastLife_,[&](const auto& pair){return !roster.contains(pair.first);});
@@ -175,8 +239,11 @@ public:
         auto& ranges=ranges_;
         ranges={{base_+Offsets::GWorld,8},{seed.controller+Offsets::CameraManager,8},
             {seed.controller+Offsets::ControllerPawnCurrent,8},{seed.controller+Offsets::ControllerPawn,8},{seed.controller+Offsets::ControllerPawnAlt,8}};
-        IdentityRanges(ranges,seed.local);
-        PositionRange(ranges,*seed.local.motion);
+        kinds_.clear();
+        auto tag=[&](int kind){kinds_.resize(ranges.size(),std::uint8_t(kind));};
+        tag(PageKind::Base);
+        IdentityRanges(ranges,seed.local);tag(PageKind::Identity);
+        PositionRange(ranges,*seed.local.motion);tag(PageKind::Position);
         plans_.assign(frame.players.size(),{});
         auto& candidates=poseCandidates_;candidates.clear();
         std::size_t poseBytes=0;
@@ -194,21 +261,31 @@ public:
                 if(auto seen=lastSeen_.find(p.pawn);seen!=lastSeen_.end()){p.position=seen->second.position;p.dead=seen->second.dead;p.downed=seen->second.downed;}
                 wantHealth=WantsHealth(frame,p,policy);wantPose=WantsPose(frame,p,policy);
                 const bool espDrawn=policy.espDrawn&&PolicyDrawable(frame,p,policy);
+                if(offscreenCulling&&(wantPose||wantHealth)&&!OnScreen(p.position)){
+                    if(wantPose){wantPose=false;++posesCulled;}
+                    wantHealth=policy.squadPanel&&IsSquadMember(frame,p);
+                }
                 const Vector judged=p.position;
                 p.position=original.position;p.dead=original.dead;p.downed=original.downed;
+                bool tiered=false;
                 if(radarOnlyTiering&&!wantHealth&&!wantPose&&!espDrawn&&lastSeen_.contains(p.pawn)){
                     if((captureIndex_+(p.pawn>>4))%RadarOnlyEvery!=0){plans_[i].skip=true;++radarOnlySkipped;continue;}
                     ++radarOnlyRead;
                     if(++lightCount_[p.pawn]%LightFullEvery!=0){
                         plans_[i].light=true;++radarOnlyLight;
-                        ranges.push_back({p.pawn+Offsets::ActorRootComponent,8});
-                        PositionRange(ranges,source);
+                        ranges.push_back({p.pawn+Offsets::ActorRootComponent,8});tag(PageKind::Identity);
+                        PositionRange(ranges,source);tag(PageKind::Position);
                         continue;
                     }
-                    ++radarOnlyFull;
+                    ++radarOnlyFull;tiered=true;
                 }
-                IdentityRanges(ranges,p);
-                PositionRange(ranges,source);
+                if(!tiered&&drawnLightChecks&&lastSeen_.contains(p.pawn)&&lastLife_.contains(p.pawn)){
+                    if(++lightCount_[p.pawn]%LightFullEvery!=0){plans_[i].rootOnly=true;++drawnLight;}
+                    else ++drawnFull;
+                }
+                if(plans_[i].rootOnly)LightIdentityRanges(ranges,p);else IdentityRanges(ranges,p);
+                tag(PageKind::Identity);
+                PositionRange(ranges,source);tag(PageKind::Position);
                 if(wantPose&&source.poseOffset>=0&&source.componentTransform>=0) {
                     const auto cache=poseCache_.find(p.pawn);
                     bool cached=cache!=poseCache_.end()&&cache->second.mesh==p.mesh&&cache->second.poseOffset==source.poseOffset;
@@ -233,6 +310,7 @@ public:
                 plans_[i].health=true;
                 ranges.push_back({p.pawn+Offsets::PawnHealthCurrent,sizeof(float)});
                 ranges.push_back({p.pawn+Offsets::PawnHealthMax,sizeof(float)});
+                tag(PageKind::Health);
             }
         }
         // Bound pose volume without dropping anyone's position or life update.
@@ -261,12 +339,11 @@ public:
             const auto& cache=poseCache_.find(p.pawn)->second;
             for(int index:cache.indices) ranges.push_back({cache.array.data+std::uint64_t(index)*sizeof(Transform),sizeof(Transform)});
         }
+        tag(PageKind::Pose);
         // Age every mark; a player's mark resets to 0 below only once a pose
         // actually produced bones (review 2026-11-20).
         for(auto& entry:poseMarks_) ++entry.second.age;
         ranges.push_back({seed.cameraManager+seed.cameraOffset,0x60});
-        // Game clock: stamps this capture with the game frame it belongs to.
-        if(Pointer(seed.world))ranges.push_back({seed.world+Offsets::WorldClock,sizeof(double)});
         // Visibility check: per-player mesh LastRenderTime plus the world-time
         // anchor. Inert (no reads) until --watch-visible verifies both offsets
         // and MeshLastRenderVerified flips to true.
@@ -274,10 +351,10 @@ public:
             for(const auto& p:frame.players) if(p.mesh) ranges.push_back({p.mesh+Offsets::MeshLastRenderTime,sizeof(float)});
             if(Pointer(seed.world)) ranges.push_back({seed.world+Offsets::WorldTimeSeconds,sizeof(float)});
         }
+        tag(PageKind::Base);
+        CountPages(ranges);
         prefetch_(ranges);ranges.clear();
         if(sampledAt_)frame.captureTime=sampledAt_();
-        frame.gameTime=0;
-        if(double clock{};Pointer(seed.world)&&Read(seed.world+Offsets::WorldClock,clock)&&std::isfinite(clock)&&clock>0&&clock<1e7)frame.gameTime=clock;
 
         // ---- Validate everything against the same batch. ----
         auto failed=[](const char* reason,bool reset=false) {Frame invalid;invalid.resetVisual=reset;invalid.status=reason;return invalid;};
@@ -298,6 +375,7 @@ public:
         {std::size_t at=0;Remove(frame.players,[&](Player& p){if(!plans_[at++].skip)return false;frame.unreadPlayers.push_back(p);return true;});}
         std::size_t planAt=0;
         Remove(frame.players,[&](Player& p){
+            const bool rootOnly=plans_[planAt].rootOnly;
             if(plans_[planAt++].light) {
                 // Light read: only the root pointer proves identity; life
                 // stays as the last full check saw it.
@@ -307,7 +385,7 @@ public:
                 RestoreLife(p);
                 return false;
             }
-            const auto identity=Identity(p);
+            const auto identity=rootOnly?RootIdentity(p):Identity(p);
             if(identity!=IdentityResult::Match) {
                 if(identity==IdentityResult::Missing)frame.unreadPlayers.push_back(p);
                 else {++frame.identityRejects;poseCache_.erase(p.pawn);}
@@ -363,6 +441,7 @@ public:
         if(!Read(seed.cameraManager+seed.cameraOffset,camera))return failed("Camera data read failed");
         std::memcpy(&frame.camera.location,camera.data()+0x10,24);std::memcpy(&frame.camera.rotation,camera.data()+0x28,24);std::memcpy(&frame.camera.fov,camera.data()+0x40,4);
         if(!frame.camera.location.Valid()||!frame.camera.rotation.Valid(361)||std::abs(frame.camera.rotation.x)>90||!std::isfinite(frame.camera.fov)||frame.camera.fov<=1||frame.camera.fov>=160)return failed("Camera data invalid");
+        lastCamera_=frame.camera;hasLastCamera_=true;
         if(Offsets::MeshLastRenderVerified) {
             float worldTime{};
             const bool hasTime=Read(seed.world+Offsets::WorldTimeSeconds,worldTime)&&std::isfinite(worldTime)&&worldTime>0;

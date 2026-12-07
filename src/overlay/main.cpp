@@ -372,6 +372,13 @@ static void Worker() {
                     Log("Reader: %d reads (%.0f/s) | read %s | fresh players %zu | discovery %.0f ms | scatter batches %d / descriptors %d / bytes %zu / misses %d | pose cap hits %d | poses built %d of %d wanted, lost to bone-array moves %d | radar-only reads %d (light %d, full %d), skipped %d",
                         reads,reads/window,readSpread.Text("ms").c_str(),count,cost,memory.batches,memory.descriptors,memory.bytes,memory.failures,reader.poseBudgetHits,reader.posesBuilt,reader.posesWanted,reader.poseHeaderMoves,reader.radarOnlyRead,reader.radarOnlyLight,reader.radarOnlyFull,reader.radarOnlySkipped);
                     reader.poseBudgetHits=reader.posesBuilt=reader.posesWanted=reader.poseHeaderMoves=reader.radarOnlyRead=reader.radarOnlyLight=reader.radarOnlyFull=reader.radarOnlySkipped=0;
+                    if(reader.pageCaptures){
+                        using K=Wardogs::MotionReader::PageKind;
+                        const double n=reader.pageCaptures;
+                        Log("Read size: pages per read %.0f (identity %.0f, position %.0f, health %.0f, skeleton %.0f, camera/world %.0f; shared pages count in each) | skeletons skipped off-screen %d | drawn identity checks light %d, full %d",
+                            reader.pages[K::Total]/n,reader.pages[K::Identity]/n,reader.pages[K::Position]/n,reader.pages[K::Health]/n,reader.pages[K::Pose]/n,reader.pages[K::Base]/n,reader.posesCulled,reader.drawnLight,reader.drawnFull);
+                    }
+                    reader.pages={};reader.pageCaptures=reader.posesCulled=reader.drawnLight=reader.drawnFull=0;
                     const int timed=cleanReads+spannedReads+unclockedReads;
                     if(timed)Log("Read timing (every 8th read): crossed a game frame %.0f%% (within one frame %d, crossed %d, clock unread %d; nothing is dropped)",
                         100.*spannedReads/std::max(1,cleanReads+spannedReads),cleanReads,spannedReads,unclockedReads);

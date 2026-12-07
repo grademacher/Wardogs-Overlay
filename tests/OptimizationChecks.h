@@ -139,7 +139,7 @@ inline Frame WithoutBones(Frame frame){
 struct MotionRig {
     Memory memory;Frame seed;MotionReader reader;
     MotionRig(int count,std::uint64_t base):seed(MotionScene(memory,count,base)),
-        reader(base,[this](auto a,auto p,auto n){return memory.Read(a,p,n);},[this](const auto& ranges){memory.batches.push_back(ranges);}){memory.strict=true;reader.radarOnlyTiering=false;}
+        reader(base,[this](auto a,auto p,auto n){return memory.Read(a,p,n);},[this](const auto& ranges){memory.batches.push_back(ranges);}){memory.strict=true;reader.radarOnlyTiering=false;reader.drawnLightChecks=false;}
     Frame Capture(const Frame& input,const DrawPolicy& policy){
         memory.batches.clear();auto frame=reader.Capture(input,policy);
         Check(memory.batches.size()==1,"scatter phase count: capture must issue exactly one prefetch batch");
@@ -174,7 +174,7 @@ inline void SinglePhaseChecks(){
     for(int count:{1,12,50}){
         Memory original,optimized;const Frame seed=MotionScene(original,count,base);optimized.data=original.data;optimized.strict=true;
         BaselineMotionReader old(base,[&](auto a,auto p,auto n){return original.Read(a,p,n);},[&](const auto& ranges){original.batches.push_back(ranges);});
-        MotionReader current(base,[&](auto a,auto p,auto n){return optimized.Read(a,p,n);},[&](const auto& ranges){optimized.batches.push_back(ranges);},[&]{return optimized.sampledAt;});current.radarOnlyTiering=false;
+        MotionReader current(base,[&](auto a,auto p,auto n){return optimized.Read(a,p,n);},[&](const auto& ranges){optimized.batches.push_back(ranges);},[&]{return optimized.sampledAt;});current.radarOnlyTiering=false;current.drawnLightChecks=false;
         bool cold=true;
         for(int i=0;i<72;++i){
             auto input=seed;
@@ -209,7 +209,7 @@ inline void SinglePhaseChecks(){
     {
         Memory original,optimized;const Frame seed=MotionScene(original,50,base);optimized.data=original.data;optimized.strict=true;
         BaselineMotionReader old(base,[&](auto a,auto p,auto n){return original.Read(a,p,n);},[&](const auto& ranges){original.batches.push_back(ranges);});
-        MotionReader current(base,[&](auto a,auto p,auto n){return optimized.Read(a,p,n);},[&](const auto& ranges){optimized.batches.push_back(ranges);});current.radarOnlyTiering=false;
+        MotionReader current(base,[&](auto a,auto p,auto n){return optimized.Read(a,p,n);},[&](const auto& ranges){optimized.batches.push_back(ranges);});current.radarOnlyTiering=false;current.drawnLightChecks=false;
         bool cold=true;std::size_t previous=0;
         for(int i=0;i<180;++i){
             auto input=seed;input.players.resize(i%3==0?1:(i%3==1?12:50));
@@ -248,16 +248,11 @@ inline void SinglePhaseChecks(){
         Check(posed(rebuilt)==12,"header change must re-pose on the next capture");
         Check(rebuilt.players[4].bones[0].z==95.&&rebuilt.players[3].bones[0].z==90.,"bones must come from the new pose array");
     }
-    // Game clock: read in the same single batch and carried on the frame;
-    // 0 when unreadable or implausible.
+    // Game clock: not read in the capture (nothing in the raw overlay uses it).
     {
         MotionRig rig(12,base);
-        Check(rig.Capture(rig.seed,policy).gameTime==0,"unreadable game clock must give gameTime 0");
         rig.memory.Put(rig.seed.world+Offsets::WorldClock,123.25);
-        const auto timed=rig.Capture(rig.seed,policy);
-        Check(rig.Queued(rig.seed.world+Offsets::WorldClock)&&timed.valid&&timed.gameTime==123.25,"game clock not read in the capture batch");
-        rig.memory.Put(rig.seed.world+Offsets::WorldClock,std::numeric_limits<double>::quiet_NaN());
-        Check(rig.Capture(rig.seed,policy).gameTime==0,"implausible game clock accepted");
+        Check(rig.Capture(rig.seed,policy).valid&&!rig.Queued(rig.seed.world+Offsets::WorldClock),"game clock still read in the capture batch");
     }
     // Identity change: a rejected pawn loses its pose cache, so it is unposed
     // again for one capture after the old identity comes back.
@@ -446,6 +441,85 @@ inline void SinglePhaseChecks(){
         }
         Check(sawLight,"light read keeps life: no light read observed");
     }
+    // Off-screen culling: a player outside the previous read's camera view
+    // (with margin) gets no pose and no health-bar read; position is still
+    // read. The pose cache survives, so a player back in view is posed in
+    // that same capture. Players within 5 m are always posed.
+    {
+        MotionRig rig(12,base);
+        auto setYaw=[&](float yaw){
+            std::array<std::uint8_t,0x60> camera{};float fov=90;double rotation[3]={0,yaw,0};
+            std::memcpy(camera.data()+0x28,rotation,24);std::memcpy(camera.data()+0x40,&fov,sizeof(fov));
+            rig.memory.Put(rig.seed.cameraManager+rig.seed.cameraOffset,camera);
+        };
+        rig.Capture(rig.seed,policy);
+        Check(posed(rig.Capture(rig.seed,policy))==12,"OffscreenCulling: warm pose cache must pose everyone in view");
+        setYaw(180);
+        Check(posed(rig.Capture(rig.seed,policy))==12,"OffscreenCulling: culling must use the previous read's camera");
+        const auto behind=rig.Capture(rig.seed,policy);
+        Check(behind.valid&&behind.players.size()==12&&posed(behind)==0,"OffscreenCulling: players behind the camera were posed");
+        for(const auto& p:rig.seed.players){
+            Check(!rig.Queued(p.mesh+p.motion->poseOffset)&&!rig.Queued(p.pawn+Offsets::PawnHealthCurrent),"OffscreenCulling: pose or health queued for an off-screen player");
+            Check(rig.Queued(p.motion->root+Offsets::SceneRelativeLocation),"OffscreenCulling: off-screen player's position not read");
+        }
+        Check(rig.reader.posesCulled>0,"OffscreenCulling: culled poses not counted");
+        setYaw(0);
+        rig.Capture(rig.seed,policy);
+        Check(posed(rig.Capture(rig.seed,policy))==12,"OffscreenCulling: player back in view not posed in that capture");
+        // A player 1 m behind the camera is still posed.
+        const auto& close=rig.seed.players[5];
+        rig.memory.Put(close.motion->root+Offsets::SceneRelativeLocation,Vector{-100,0,0});
+        Transform component;component.translation={-100,0,0};rig.memory.Put(close.mesh+close.motion->componentTransform,component);
+        rig.Capture(rig.seed,policy);
+        Check(find(rig.Capture(rig.seed,policy),close.pawn)->hasBones,"OffscreenCulling: a player within 5 m must always be posed");
+    }
+    // Lighter checks for drawn players: two of every three reads check only
+    // the root-component pointer (no class, mesh or PlayerState->pawn); life
+    // tag, bleedout, health and pose are read every capture.
+    {
+        MotionRig rig(12,base);rig.reader.drawnLightChecks=true;
+        Frame tagged=rig.seed;tagged.lifeTags={0x111};
+        for(auto& p:tagged.players){p.lifeAddress=p.state+0x900;p.lifeId=0x111;rig.memory.Put(p.lifeAddress,std::uint32_t{0x111});}
+        rig.Capture(tagged,policy);
+        std::map<std::uint64_t,int> full,light;
+        for(int c=0;c<9;++c){
+            const auto f=rig.Capture(tagged,policy);
+            Check(f.valid&&f.players.size()==12&&posed(f)==12,"DrawnLightChecks: drawn players must be read and posed every capture");
+            for(const auto& p:tagged.players){
+                Check(rig.Queued(p.pawn+Offsets::ActorRootComponent)&&rig.Queued(p.lifeAddress)&&rig.Queued(p.pawn+Offsets::BleedoutState)&&rig.Queued(p.pawn+Offsets::PawnHealthCurrent),"DrawnLightChecks: root, life tag, bleedout or health missing");
+                const bool isFull=rig.Queued(p.pawn+Offsets::UObjectClass);
+                Check(isFull==rig.Queued(p.state+Offsets::PlayerStatePawn)&&isFull==rig.Queued(p.pawn+Offsets::MoverMesh),"DrawnLightChecks: partial identity check");
+                ++(isFull?full:light)[p.pawn];
+            }
+        }
+        for(const auto& p:tagged.players)Check(full[p.pawn]==3&&light[p.pawn]==6,"DrawnLightChecks: each drawn player needs 3 full and 6 light checks in 9 captures");
+        Check(rig.reader.drawnLight>0&&rig.reader.drawnFull>0,"DrawnLightChecks: counters not kept");
+        // A changed root is caught on any read; a changed class within 3.
+        const auto& moved=tagged.players[4];
+        rig.memory.Put(moved.pawn+Offsets::ActorRootComponent,std::uint64_t{0x7A000000});
+        const auto rejected=rig.Capture(tagged,policy);
+        Check(!find(rejected,moved.pawn)&&rejected.identityRejects==1,"DrawnLightChecks: changed root not rejected on a light read");
+        rig.memory.Put(moved.pawn+Offsets::ActorRootComponent,moved.motion->root);
+        const auto& retyped=tagged.players[7];
+        rig.memory.Put(retyped.pawn+Offsets::UObjectClass,std::uint64_t{0x61000000});
+        bool caught=false;
+        for(int c=0;c<3&&!caught;++c)caught=!find(rig.Capture(tagged,policy),retyped.pawn);
+        Check(caught,"DrawnLightChecks: changed class not caught within 3 captures");
+    }
+    // Pages touched per capture, by kind: 12 warm posed players each touch
+    // their mesh page and bone-array page (24 pose pages), and 12 + local
+    // root pages for position.
+    {
+        MotionRig rig(12,base);
+        rig.Capture(rig.seed,policy);
+        rig.reader.pages={};rig.reader.pageCaptures=0;
+        rig.Capture(rig.seed,policy);
+        using K=MotionReader::PageKind;
+        Check(rig.reader.pageCaptures==1,"PagesByKind: capture not counted");
+        Check(rig.reader.pages[K::Pose]==24&&rig.reader.pages[K::Position]==13,"PagesByKind: pose or position pages wrong");
+        Check(rig.reader.pages[K::Identity]>0&&rig.reader.pages[K::Health]>0&&rig.reader.pages[K::Base]>0,"PagesByKind: kind missing");
+        Check(rig.reader.pages[K::Total]<=rig.reader.pages[K::Base]+rig.reader.pages[K::Identity]+rig.reader.pages[K::Position]+rig.reader.pages[K::Health]+rig.reader.pages[K::Pose]&&rig.reader.pages[K::Total]>=rig.reader.pages[K::Pose],"PagesByKind: total is not the union");
+    }
     std::cout<<"PASS: single-scatter captures ("<<compared<<" match baseline incl. partial failures, disabled bones and world resets; "<<rosterCompared
         <<" exact + rest bone-less across roster changes; no read outside the batch; header, identity, mesh and bone-map changes revalidate the pose cache; eligibility follows fresh position and life)\n";
 }
@@ -518,7 +592,7 @@ inline void PolicyChecks(){
     for(auto offset:{Offsets::ControllerPawnCurrent,Offsets::ControllerPawn,Offsets::ControllerPawnAlt})memory.Put(seed.controller+offset,seed.local.pawn);
     std::array<std::uint8_t,0x60> camera{};float fov=90;
     std::memcpy(camera.data()+0x40,&fov,sizeof(fov));memory.Put(seed.cameraManager+seed.cameraOffset,camera);
-    MotionReader reader(base,[&](auto a,auto p,auto n){return memory.Read(a,p,n);},[&](const auto& ranges){memory.batches.push_back(ranges);});reader.radarOnlyTiering=false;
+    MotionReader reader(base,[&](auto a,auto p,auto n){return memory.Read(a,p,n);},[&](const auto& ranges){memory.batches.push_back(ranges);});reader.radarOnlyTiering=false;reader.drawnLightChecks=false;
     reader.Capture(seed,all); // the first capture only warms the pose cache
     const auto result=reader.Capture(seed,all);
     Check(result.valid&&result.players.size()==20,"policy capture failed");

@@ -324,9 +324,6 @@ struct Frame {
     // Steady-clock seconds (as Seconds()) at the midpoint of the capture's
     // scatter read; 0 when unknown. The interpolation buffer stamps samples with it.
     double captureTime{};
-    // Game world clock (Offsets::WorldClock) read in the same capture: the
-    // game frame the positions belong to. 0 when unread or implausible.
-    double gameTime{};
     int slots{};
     bool valid=false;
     bool resetVisual=false; // positively observed world/possession change
