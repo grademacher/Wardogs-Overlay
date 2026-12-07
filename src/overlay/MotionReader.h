@@ -199,9 +199,10 @@ public:
     static constexpr std::uint64_t RadarOnlyEvery=3;
     bool radarOnlyTiering=true; // off only for parity tests against the baseline reader
     int radarOnlyRead{},radarOnlySkipped{};
-    // Tiered radar-only reads are light (position + root-component pointer, 2
-    // descriptors instead of 7); every LightFullEvery-th of a player's tiered
-    // reads is a full identity and life check. Counters reset by the caller.
+    // Tiered radar-only reads are light (position + the root component's owner
+    // pointer, both on the component, usually one page; instead of 7 fields on
+    // 3-4 pages); every LightFullEvery-th of a player's tiered reads is a full
+    // identity and life check. Counters reset by the caller.
     static constexpr std::uint32_t LightFullEvery=3;
     int radarOnlyLight{},radarOnlyFull{};
     // Drawn players: two of every LightFullEvery reads check identity by the
@@ -274,7 +275,9 @@ public:
                     ++radarOnlyRead;
                     if(++lightCount_[p.pawn]%LightFullEvery!=0){
                         plans_[i].light=true;++radarOnlyLight;
-                        ranges.push_back({p.pawn+Offsets::ActorRootComponent,8});tag(PageKind::Identity);
+                        // Identity from the component's owner pointer: same
+                        // component as the position, usually the same page.
+                        ranges.push_back({source.root+Offsets::ComponentOwner,8});tag(PageKind::Identity);
                         PositionRange(ranges,source);tag(PageKind::Position);
                         continue;
                     }
@@ -382,11 +385,12 @@ public:
         Remove(frame.players,[&](Player& p){
             const bool rootOnly=plans_[planAt].rootOnly;
             if(plans_[planAt++].light) {
-                // Light read: only the root pointer proves identity; life
-                // stays as the last full check saw it.
-                std::uint64_t root{};
-                if(!Read(p.pawn+Offsets::ActorRootComponent,root)){frame.unreadPlayers.push_back(p);return true;}
-                if(root!=p.motion->root){++frame.identityRejects;poseCache_.erase(p.pawn);return true;}
+                // Light read: the root component must still name this pawn as
+                // its owner; life stays as the last full check saw it. A pawn
+                // that swapped its root is caught by the next full read.
+                std::uint64_t owner{};
+                if(!Read(p.motion->root+Offsets::ComponentOwner,owner)){frame.unreadPlayers.push_back(p);return true;}
+                if(owner!=p.pawn){++frame.identityRejects;poseCache_.erase(p.pawn);return true;}
                 RestoreLife(p);
                 return false;
             }

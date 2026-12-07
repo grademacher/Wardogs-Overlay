@@ -18,6 +18,7 @@ namespace Wardogs::Offsets {
     inline constexpr std::uint64_t GEngine = 0x0D2B2EC0; // STALE: build 516586 value; post-season scan found no engine-side instance at the main menu. Only used as a controller-lookup fallback; re-derive in a match with --find-anchors.
     inline constexpr std::uint64_t ActorRootComponent = 0x01C0; // SDK 516586: AActor.RootComponent (CppSDK\SDK\Engine_classes.hpp:496)
     inline constexpr std::uint64_t SceneRelativeLocation = 0x168;
+    inline constexpr std::uint64_t ComponentOwner = 0x00C8; // live-verified 2026-12-06 via --find-component-owner: UActorComponent owner, the root component's pointer back to its pawn in 2467/2467 components (86 pawns); root+0x20 (outer) also matched. Same 4 KB page as the root transform (root+0x210) in 87%.
     inline constexpr std::uint64_t MoverMesh = 0x03A0; // SDK 516586: ABHMoverPawn.CharacterMeshComponent (CppSDK\SDK\BHMover_classes.hpp:392)
     inline constexpr std::uint64_t VitalityComponent = 0x0748; // SDK 516586: AWDMoverCharacter.VitalityComponent (CppSDK\SDK\WDGame_classes.hpp:13986)
     inline constexpr std::uint64_t PawnVitalityState = 0x080C; // live-verified 2026-11-15 via reflection + downed watch: FWDCharacterVitalityState on the pawn (was 0x804 pre-season)

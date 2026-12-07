@@ -105,6 +105,7 @@ inline Frame MotionScene(Memory& memory,int count,std::uint64_t base){
         for(int j=0;j<22;++j)source->selected[j]=j;
         p.motion=source;
         memory.Put(p.pawn+Offsets::ActorRootComponent,source->root);
+        memory.Put(source->root+Offsets::ComponentOwner,p.pawn);
         memory.Put(p.pawn+Offsets::UObjectClass,source->type);
         memory.Put(p.pawn+Offsets::MoverMesh,p.mesh);
         memory.Put(p.state+Offsets::PlayerStatePawn,p.pawn);
@@ -392,8 +393,8 @@ inline void SinglePhaseChecks(){
         for(int c=0;c<4;++c){const auto f=rig.Capture(rig.seed,boxes);Check(f.valid&&f.players.size()==12&&f.unreadPlayers.empty(),"ESP-drawn players must be read every capture");}
     }
     // Light radar-only reads: a tiered read queues only the position and the
-    // root-component pointer; every LightFullEvery-th tiered read is a full
-    // identity and life check.
+    // root component's owner pointer (same component, so no pawn page); every
+    // LightFullEvery-th tiered read is a full identity and life check.
     {
         MotionRig rig(12,base);rig.reader.radarOnlyTiering=true;
         DrawPolicy radarOnly=CompatibilityPolicy(false);radarOnly.healthBars=false;
@@ -403,9 +404,9 @@ inline void SinglePhaseChecks(){
             const auto f=rig.Capture(rig.seed,radarOnly);
             Check(f.valid,"light capture failed");
             for(const auto& p:f.players){
-                Check(rig.Queued(p.pawn+Offsets::ActorRootComponent),"light reads queue 2 fields: root pointer missing");
-                if(rig.Queued(p.pawn+Offsets::UObjectClass)){++full[p.pawn];continue;}
+                if(rig.Queued(p.pawn+Offsets::UObjectClass)){Check(rig.Queued(p.pawn+Offsets::ActorRootComponent),"full read: root pointer missing");++full[p.pawn];continue;}
                 ++light[p.pawn];
+                Check(rig.Queued(p.motion->root+Offsets::ComponentOwner)&&!rig.Queued(p.pawn+Offsets::ActorRootComponent),"light reads check the component's owner, not the pawn's root pointer");
                 Check(!rig.Queued(p.state+Offsets::PlayerStatePawn)&&!rig.Queued(p.pawn+Offsets::BleedoutState)&&!rig.Queued(p.pawn+Offsets::MoverMesh),"light reads queue 2 fields: identity field queued");
             }
         }
@@ -417,15 +418,32 @@ inline void SinglePhaseChecks(){
         DrawPolicy radarOnly=CompatibilityPolicy(false);radarOnly.healthBars=false;
         rig.Capture(rig.seed,radarOnly);
         const auto& target=rig.seed.players[2];
-        rig.memory.Put(target.pawn+Offsets::ActorRootComponent,std::uint64_t{0x7A000000});
-        bool rejected=false;
-        for(int c=0;c<3&&!rejected;++c){
-            const auto f=rig.Capture(rig.seed,radarOnly);
-            const bool listed=std::any_of(f.players.begin(),f.players.end(),[&](const Player& p){return p.pawn==target.pawn;})||
-                std::any_of(f.unreadPlayers.begin(),f.unreadPlayers.end(),[&](const Player& p){return p.pawn==target.pawn;});
-            if(!listed){Check(f.identityRejects>=1,"light read catches changed root: no identity reject counted");rejected=true;}
+        auto rejectedWithin=[&](int captures){
+            for(int c=0;c<captures;++c){
+                const auto f=rig.Capture(rig.seed,radarOnly);
+                const bool listed=std::any_of(f.players.begin(),f.players.end(),[&](const Player& p){return p.pawn==target.pawn;})||
+                    std::any_of(f.unreadPlayers.begin(),f.unreadPlayers.end(),[&](const Player& p){return p.pawn==target.pawn;});
+                if(!listed){Check(f.identityRejects>=1,"light read rejection: no identity reject counted");return true;}
+            }
+            return false;
+        };
+        // The component no longer belongs to this pawn: the first tiered
+        // (light) read rejects it.
+        rig.memory.Put(target.motion->root+Offsets::ComponentOwner,std::uint64_t{0x7A000000});
+        Check(rejectedWithin(3),"light read catches a changed component owner: player still listed");
+        // The pawn's root pointer changed but the old component still names it:
+        // the next full read rejects it.
+        MotionRig other(6,base);other.reader.radarOnlyTiering=true;
+        other.Capture(other.seed,radarOnly);
+        const auto& moved=other.seed.players[2];
+        other.memory.Put(moved.pawn+Offsets::ActorRootComponent,std::uint64_t{0x7A000000});
+        bool caught=false;
+        for(int c=0;c<9&&!caught;++c){
+            const auto f=other.Capture(other.seed,radarOnly);
+            caught=std::none_of(f.players.begin(),f.players.end(),[&](const Player& p){return p.pawn==moved.pawn;})&&
+                std::none_of(f.unreadPlayers.begin(),f.unreadPlayers.end(),[&](const Player& p){return p.pawn==moved.pawn;});
         }
-        Check(rejected,"light read catches changed root: player still listed");
+        Check(caught,"full read catches a changed pawn root within 9 captures");
     }
     {
         MotionRig rig(6,base);rig.reader.radarOnlyTiering=true;
