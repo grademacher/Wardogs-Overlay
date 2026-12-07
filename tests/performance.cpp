@@ -75,7 +75,7 @@ int main(){
         OptimizationTests::DumpTests::DumperChecks();
         OptimizationTests::AnchorsTests::AnchorsChecks();
         OptimizationTests::BoneTests::BoneChecks();
-        OptimizationTests::RawTests::RawHistoryChecks();OptimizationTests::RawTests::ReadChannelChecks();OptimizationTests::RawTests::ScreenJumpsChecks();OptimizationTests::RawTests::SmoothingChecks();OptimizationTests::RawTests::WorldJumpsChecks();
+        OptimizationTests::RawTests::RawHistoryChecks();OptimizationTests::RawTests::ReadChannelChecks();OptimizationTests::RawTests::ScreenJumpsChecks();OptimizationTests::RawTests::SmoothingChecks();OptimizationTests::RawTests::WorldJumpsChecks();OptimizationTests::RawTests::StepFillChecks();
         std::cout<<"PASS: all checks\n";
         return 0;
     }catch(const std::exception& e){std::cerr<<"FAIL: "<<e.what()<<"\n";return 1;}

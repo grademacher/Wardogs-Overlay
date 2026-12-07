@@ -28,6 +28,7 @@
 #include "overlay/EspBox.h"
 #include "overlay/ScreenJumps.h"
 #include "overlay/WorldJumps.h"
+#include "overlay/StepFill.h"
 #include "overlay/Smoothing.h"
 #include <cfloat>
 #include "overlay/MapOverlay.h"
@@ -48,6 +49,7 @@ struct Settings {
     bool skeletonArms=true,skeletonHands=true,skeletonFeet=false,skeletonHead=true;
     bool compass=true,squadPanel=true,squadEsp=true,squadRadar=true,radarDownedLock=true;
     bool smoothing=true; // light smoothing of drawn players (Smoothing.h)
+    bool stepFill=true; // fill held positions between the game's updates (StepFill.h)
     int radarRange=200,radarSize=240,radarX=0,radarY=0,radarBlipBorder=2;
     int squadX=0,squadY=30;
     int range=1000,indicatorRange=300,mapRange=1000,snaplineFreeZone=200;
@@ -101,7 +103,7 @@ static void SettingsFile(bool save) {
     boolean(L"Grenades",settings.grenades);boolean(L"GrenadeRadar",settings.grenadeRadar);
     boolean(L"Radar",settings.radar);boolean(L"RadarDowned",settings.radarDowned);boolean(L"CompactLabels",settings.compactLabels);boolean(L"Snaplines",settings.snaplines);
     boolean(L"SkeletonArms",settings.skeletonArms);boolean(L"SkeletonHands",settings.skeletonHands);boolean(L"SkeletonFeet",settings.skeletonFeet);boolean(L"SkeletonHead",settings.skeletonHead);
-    boolean(L"Compass",settings.compass);boolean(L"SquadPanel",settings.squadPanel);boolean(L"SquadEsp",settings.squadEsp);boolean(L"SquadRadar",settings.squadRadar);boolean(L"RadarDownedLock",settings.radarDownedLock);boolean(L"Smoothing",settings.smoothing);
+    boolean(L"Compass",settings.compass);boolean(L"SquadPanel",settings.squadPanel);boolean(L"SquadEsp",settings.squadEsp);boolean(L"SquadRadar",settings.squadRadar);boolean(L"RadarDownedLock",settings.radarDownedLock);boolean(L"Smoothing",settings.smoothing);boolean(L"StepFill",settings.stepFill);
     for(int i=0;i<ColorCount;++i){
         wchar_t value[32];swprintf_s(value,L"%08X",ImGui::ColorConvertFloat4ToU32(settings.colors[i]));
         if(save)WritePrivateProfileStringW(L"Colors",colorKeys[i],value,configPath.c_str());
@@ -1152,6 +1154,8 @@ static bool Menu(const std::string& message,double readMs,double ageMs){
         changed|=ImGui::Checkbox("Feet",&edit.skeletonFeet);ImGui::SameLine();
         changed|=ImGui::Checkbox("Head",&edit.skeletonHead);ImGui::Unindent(16);
     }
+    changed|=ImGui::Checkbox("Fill skipped game updates",&edit.stepFill);
+    if(ImGui::IsItemHovered())ImGui::SetTooltip("The game moves some players only every few frames; draws them carrying on between updates (at most one step ahead)");
     changed|=ImGui::Checkbox("Smooth fast-moving players",&edit.smoothing);
     if(ImGui::IsItemHovered())ImGui::SetTooltip("Evens out frame-to-frame wobble of running players (at most 7 cm from the read); steady movement is followed with no lag");
     changed|=ImGui::Checkbox("Distance",&edit.distance);ImGui::SameLine(215);changed|=ImGui::Checkbox("Team check",&edit.team);
@@ -1397,7 +1401,7 @@ int main(int argc,char** argv){
         return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(std::max(.001,cadence.Period(dwmPeriod)-DrawMarginMs/1000.)));};
     if(!test)Log("Raw reads: DWM %.1f Hz; each frame waits for its read until the measured frame period minus %.1f ms",1/dwmPeriod,DrawMarginMs);
     std::uint64_t frameId=0;double lastReadMs=0,lastAgeMs=0,windowStart=Seconds();
-    int windowFrames=0,windowMisses=0,windowFallbacks=0,windowHidden=0,windowFilled=0,windowCapped=0;double windowCorrection=0;Wardogs::MotionSmoother smoother;Wardogs::ScreenJumps screenJumps;Wardogs::WorldJumps worldJumps;std::uint64_t screenFrame=0,worldFrame=0;Wardogs::Spread ageSpread,presentSpread,gameStepSpread;
+    int windowFrames=0,windowMisses=0,windowFallbacks=0,windowHidden=0,windowFilled=0,windowCapped=0;double windowCorrection=0;Wardogs::MotionSmoother smoother;Wardogs::ScreenJumps screenJumps;Wardogs::WorldJumps worldJumps;Wardogs::StepFill stepFill;int windowFillFrames=0,windowFillStops=0;double windowFillShift=0;std::uint64_t screenFrame=0,worldFrame=0;Wardogs::Spread ageSpread,presentSpread,gameStepSpread;
     // On-screen age: a presented frame reaches the screen at the next refresh
     // at the earliest. Vblank phase and period come from DWM, re-sampled each
     // second and extrapolated with QPC in between.
@@ -1459,9 +1463,11 @@ int main(int argc,char** argv){
             Wardogs::ComposeStats compose;
             published.history->ComposeInto(frame,Seconds(),&compose);
             if(reading&&!test)worldJumps.Observe(++worldFrame,frame,Seconds()); // before smoothing: the game's own movement
+            Wardogs::StepFill::Stats fill;
+            if(renderSettings.stepFill)stepFill.Apply(frame,Seconds(),&fill);else stepFill.Clear();
             Wardogs::MotionSmoother::Stats smooth;
             if(renderSettings.smoothing)smoother.Apply(frame,Seconds(),&smooth);else smoother.Clear();
-            if(reading){windowFallbacks+=compose.fallbacks;windowHidden+=compose.hidden;windowFilled+=smooth.smoothed;windowCapped+=smooth.capped;windowCorrection+=smooth.correction;}
+            if(reading){windowFallbacks+=compose.fallbacks;windowHidden+=compose.hidden;windowFilled+=smooth.smoothed;windowCapped+=smooth.capped;windowCorrection+=smooth.correction;windowFillFrames+=fill.filled;windowFillStops+=fill.stops;windowFillShift+=fill.shift;}
             if(test){
                 message="Self-test: 100 synthetic players";
                 if(frames==59){
@@ -1530,8 +1536,8 @@ int main(int argc,char** argv){
             lastReadMs=published.readMs;
             if(Seconds()-windowStart>=15){
                 if(windowFrames){
-                    Log("Frames: age on screen (next refresh, at least) %s | read to present %s | deadline misses %d of %d | coalesced triggers %d | unposed fallbacks %d | skeletons hidden %d | smoothing %s: players moved %d, avg %.1f cm, at the cap %d | frame period %.2f ms",
-                        ageSpread.Count()?ageSpread.Text("ms").c_str():"n/a",presentSpread.Count()?presentSpread.Text("ms").c_str():"n/a",windowMisses,windowFrames,readChannel.TakeCoalesced(),windowFallbacks,windowHidden,renderSettings.smoothing?"on":"off",windowFilled,windowFilled?windowCorrection/windowFilled:0.,windowCapped,cadence.Period(dwmPeriod)*1000.);
+                    Log("Frames: age on screen (next refresh, at least) %s | read to present %s | deadline misses %d of %d | coalesced triggers %d | unposed fallbacks %d | skeletons hidden %d | step fill %s: player frames filled %d, stops eased %d, avg %.1f cm off the read | smoothing %s: players moved %d, avg %.1f cm, at the cap %d | frame period %.2f ms",
+                        ageSpread.Count()?ageSpread.Text("ms").c_str():"n/a",presentSpread.Count()?presentSpread.Text("ms").c_str():"n/a",windowMisses,windowFrames,readChannel.TakeCoalesced(),windowFallbacks,windowHidden,renderSettings.stepFill?"on":"off",windowFillFrames,windowFillStops,windowFillFrames?windowFillShift/windowFillFrames:0.,renderSettings.smoothing?"on":"off",windowFilled,windowFilled?windowCorrection/windowFilled:0.,windowCapped,cadence.Period(dwmPeriod)*1000.);
                     const double gameFrame=gameSteps.FramePeriod();
                     Log("Game frames per displayed frame: same again %d, next %d, skipped ahead %d, clock unread %d | game frame ~%.1f ms (~%.0f fps) | game time per displayed frame %s",
                         gameSteps.repeats,gameSteps.steps,gameSteps.skips,gameSteps.unknown,gameFrame*1000.,gameFrame>0?1/gameFrame:0.,gameStepSpread.Count()?gameStepSpread.Text("ms").c_str():"n/a");
@@ -1540,11 +1546,12 @@ int main(int argc,char** argv){
                     Log("Skeleton screen jumps, position point (px off a steady path per displayed frame, by angle from screen center): %s",screenJumps.Text().c_str());
                     Log("Skeleton screen jumps, pelvis bone (the drawn skeleton): %s",screenJumps.PelvisText().c_str());
                     Log("Skeleton drift from the position point (change of the pelvis's horizontal gap): %s",screenJumps.DriftText().c_str());
-                    Log("World jumps before smoothing (moving players, cm off a steady path per displayed frame, by distance; big jumps and the time between one player's big jumps): %s",worldJumps.Text().c_str());
+                    Log("World jumps before step fill and smoothing (posed moving players by angle from the view axis and distance: held = position unchanged from the frame before; jump = cm off a steady path per displayed frame; big jumps and the time between one player's big jumps):");
+                    for(int row=0;row<Wardogs::WorldJumps::Angles;++row)Log("  %s",worldJumps.RowText(row).c_str());
                 }
                 screenJumps.Clear();worldJumps.Clear();
                 ageSpread.Clear();presentSpread.Clear();gameStepSpread.Clear();gameSteps.ClearCounts();
-                windowFrames=windowMisses=windowFallbacks=windowHidden=windowFilled=windowCapped=0;windowCorrection=0;windowStart=Seconds();
+                windowFrames=windowMisses=windowFallbacks=windowHidden=windowFilled=windowCapped=0;windowCorrection=0;windowFillFrames=windowFillStops=0;windowFillShift=0;windowStart=Seconds();
             }
         }
         if(overlayTest&&(frames==19||frames==39||frames==59)){

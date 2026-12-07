@@ -6,6 +6,7 @@
 #include "../src/overlay/ScreenJumps.h"
 #include "../src/overlay/Smoothing.h"
 #include "../src/overlay/WorldJumps.h"
+#include "../src/overlay/StepFill.h"
 #include <thread>
 #include <iostream>
 #include <stdexcept>
@@ -209,44 +210,123 @@ inline void ScreenJumpsChecks(){
     std::cout<<"PASS: screen jump meter measures off-path jumps by distance from center, still vs turning"<<std::endl;
 }
 inline void WorldJumpsChecks(){
-    // One player along x, camera at the origin, a displayed frame every 10 ms.
-    auto run=[](WorldJumps& w,const std::vector<double>& xs,double offset,std::uint64_t first=1){
+    // One player along x (straight ahead: the camera at the origin looks
+    // along +x), a displayed frame every 10 ms. game: the game updates the
+    // position every that many displayed frames.
+    auto run=[](WorldJumps& w,const std::vector<double>& xs,Vector offset,std::uint64_t first=1){
         for(std::size_t i=0;i<xs.size();++i){
-            Frame f=Read({Posed(100,{offset+xs[i],0,0})});
+            Frame f=Read({Posed(100,offset+Vector{xs[i],0,0})});
             w.Observe(first+i,f,10+i*.01);
         }
     };
-    {   // SteadySprintNoJumps: 650 cm/s at 10 m, moving time in the 0-25 m band
+    auto stairs=[](int frames,int every,double speed){
+        std::vector<double> xs;for(int i=0;i<frames;++i)xs.push_back(speed*.01*(i/every*every));return xs;
+    };
+    {   // SteadySprintNoJumps: 650 cm/s at 10 m, moving time in the 0-25 m cell
         WorldJumps w;std::vector<double> xs;for(int i=0;i<101;++i)xs.push_back(6.5*i);
-        run(w,xs,1000);
-        Expect(w.bands[0].events==0,"WorldJumps: a steady sprint counted big jumps");
-        Expect(w.bands[0].jump.Count()>90,"WorldJumps: steady sprint jumps not measured");
-        Expect(std::abs(w.bands[0].moving-.99)<.02,"WorldJumps: moving time wrong");
-        for(int b=1;b<WorldJumps::Bands;++b)Expect(w.bands[b].jump.Count()==0,"WorldJumps: wrong distance band");
+        run(w,xs,{1000,0,0});
+        const auto& c=w.cells[0][0];
+        Expect(c.events==0,"WorldJumps: a steady sprint counted big jumps");
+        Expect(c.jump.Count()>90,"WorldJumps: steady sprint jumps not measured");
+        Expect(std::abs(c.moving-.99)<.02,"WorldJumps: moving time wrong");
+        Expect(c.held==0,"WorldJumps: a steady sprint counted held frames");
+        for(int a=0;a<WorldJumps::Angles;++a)for(int d=0;d<WorldJumps::Bands;++d)
+            if(a||d)Expect(w.cells[a][d].jump.Count()==0,"WorldJumps: wrong cell");
     }
     {   // PeriodicSnaps: at 120 m, a 30 cm snap every 100 ms is one event each
-        // (not two), 100 ms apart, in the 100+ m band
+        // (not two), 100 ms apart, in the 100+ m cell
         WorldJumps w;std::vector<double> xs;double offset=0;
         for(int i=0;i<201;++i){if(i%10==5)offset+=30;xs.push_back(6.5*i+offset);}
-        run(w,xs,12000);
-        const auto& b=w.bands[3];
-        Expect(b.events==20,"WorldJumps: snaps not counted once each");
-        Expect(b.apart.size()==19,"WorldJumps: intervals not counted");
-        for(double ms:b.apart)Expect(std::abs(ms-100)<.5,"WorldJumps: interval not 100 ms");
+        run(w,xs,{12000,0,0});
+        const auto& c=w.cells[0][3];
+        Expect(c.events==20,"WorldJumps: snaps not counted once each");
+        Expect(c.apart.size()==19,"WorldJumps: intervals not counted");
+        for(double ms:c.apart)Expect(std::abs(ms-100)<.5,"WorldJumps: interval not 100 ms");
         Expect(w.Text().find("100+ m")!=std::string::npos,"WorldJumps: text lacks the band");
     }
-    {   // GapsAndTeleportsIgnored; standing is not moving
+    {   // StairSteps: the game moves a sprinting player every 8th frame (52 cm
+        // leaps) at 30 m: one event per leap, 80 ms apart, the frames between
+        // counted as held while moving, in the 25-50 m cell
+        WorldJumps w;run(w,stairs(161,8,650),{3000,0,0});
+        const auto& c=w.cells[0][1];
+        Expect(c.events>=18,"WorldJumps: stair steps not counted");
+        for(double ms:c.apart)Expect(std::abs(ms-80)<.5,"WorldJumps: stair interval not 80 ms");
+        Expect(c.moving>1.3,"WorldJumps: held frames of a stepping player not counted as moving");
+        Expect(c.held>=c.jump.Count()*6/8,"WorldJumps: held frames not counted");
+    }
+    {   // AngleSplit: a player 50 degrees off the view axis lands in the 45+ row
+        WorldJumps w;run(w,stairs(81,4,650),{1000,1000*std::tan(50*3.14159265358979323846/180),0});
+        Expect(w.cells[3][0].events>0&&w.cells[0][0].jump.Count()==0,"WorldJumps: angle band wrong");
+        Expect(w.Text().find("45+ deg")!=std::string::npos,"WorldJumps: text lacks the angle row");
+    }
+    {   // GapsTeleportsUnposedIgnored; standing is not moving
         WorldJumps w;std::vector<double> xs;for(int i=0;i<20;++i)xs.push_back(6.5*i);
-        run(w,xs,1000);
-        run(w,{200,206.5,213},1000,30);             // displayed-frame gap: restart
+        run(w,xs,{1000,0,0});
+        run(w,{200,206.5,213},{1000,0,0},30);       // displayed-frame gap: restart
         Frame t=Read({Posed(100,{1000+5000,0,0})});w.Observe(33,t,11);
         Frame u=Read({Posed(100,{1000+5006.5,0,0})});w.Observe(34,u,11.01);
-        Expect(w.bands[0].events==0,"WorldJumps: a gap or teleport counted as a jump");
-        WorldJumps still;run(still,std::vector<double>(50,0.),1000);
-        Expect(still.bands[0].moving==0&&still.bands[0].jump.Count()==0,"WorldJumps: a standing player counted as moving");
-        w.Clear();Expect(w.bands[0].jump.Count()==0&&w.bands[0].moving==0,"WorldJumps: not cleared");
+        Expect(w.cells[0][0].events==0,"WorldJumps: a gap or teleport counted as a jump");
+        WorldJumps unposed;
+        for(int i=0;i<40;++i){Frame f=Read({Posed(100,{1000+30.*(i/3),0,0},false)});unposed.Observe(1+i,f,10+i*.01);}
+        Expect(unposed.cells[0][0].jump.Count()==0,"WorldJumps: an unposed (unread or radar-only) player was measured");
+        WorldJumps still;run(still,std::vector<double>(50,0.),{1000,0,0});
+        Expect(still.cells[0][0].moving==0&&still.cells[0][0].jump.Count()==0,"WorldJumps: a standing player counted as moving");
+        w.Clear();Expect(w.cells[0][0].jump.Count()==0&&w.cells[0][0].moving==0,"WorldJumps: not cleared");
     }
-    std::cout<<"PASS: world jumps measure moving players by distance, count each snap once with its spacing, skip gaps, teleports and standing players"<<std::endl;
+    std::cout<<"PASS: world jumps measure posed moving players by screen angle and distance, count each snap or stair step once with its spacing and the held frames, skip gaps, teleports and standing players"<<std::endl;
+}
+inline void StepFillChecks(){
+    // One player along x, a displayed frame every 10 ms; returns the drawn x.
+    auto run=[](StepFill& s,const std::vector<double>& xs,StepFill::Stats* total=nullptr,std::vector<Player>* drawn=nullptr){
+        std::vector<double> out;
+        for(std::size_t i=0;i<xs.size();++i){
+            Frame f=Read({Posed(100,{xs[i],0,0})});
+            StepFill::Stats stats;s.Apply(f,10+i*.01,&stats);
+            out.push_back(f.players[0].position.x);
+            if(drawn)drawn->push_back(f.players[0]);
+            if(total){total->filled+=stats.filled;total->stops+=stats.stops;total->shift+=stats.shift;}
+        }
+        return out;
+    };
+    auto stairs=[](int frames,int every,double speed){
+        std::vector<double> xs;for(int i=0;i<frames;++i)xs.push_back(100+speed*.01*(i/every*every));return xs;
+    };
+    {   // EveryFrameUntouched: a player the game moves every frame is drawn as read
+        StepFill s;std::vector<double> xs;for(int i=0;i<60;++i)xs.push_back(100+6.5*i);
+        const auto out=run(s,xs);
+        for(int i=0;i<60;++i)Expect(out[i]==xs[i],"StepFill: a player updated every frame was moved");
+    }
+    {   // StairStepsEven: every 8th frame a 52 cm leap; drawn steps even after
+        // the first two leaps, and never ahead of the read by more than a leap
+        StepFill s;const auto xs=stairs(200,8,650);StepFill::Stats total;std::vector<Player> drawn;
+        const auto out=run(s,xs,&total,&drawn);
+        for(int i=40;i<200;++i)Expect(std::abs(out[i]-out[i-1]-6.5)<.5,"StepFill: stair steps not evened");
+        for(int i=0;i<200;++i)Expect(out[i]-xs[i]<=52+1e-6&&out[i]-xs[i]>=-52-1e-6,"StepFill: drawn too far from the read");
+        Expect(total.filled>100&&total.shift>0,"StepFill: stats not counted");
+        Expect(Near(drawn.back().bones[0],drawn.back().position+Vector{0,0,90}),"StepFill: skeleton not moved with the player");
+    }
+    {   // StopEases: after a stop the overshoot is at most one leap, then eases
+        // back onto the player without a snap
+        StepFill s;auto xs=stairs(80,8,650);for(int i=0;i<60;++i)xs.push_back(xs.back());
+        StepFill::Stats total;const auto out=run(s,xs,&total);
+        for(std::size_t i=0;i<xs.size();++i)Expect(out[i]-xs[i]<=60,"StepFill: stop overshoot above one leap");
+        for(std::size_t i=81;i<xs.size();++i)Expect(std::abs(out[i]-out[i-1])<=20,"StepFill: snapped back after a stop");
+        Expect(std::abs(out.back()-xs.back())<.5,"StepFill: did not settle after a stop");
+        Expect(total.stops>=1,"StepFill: stop not counted");
+    }
+    {   // TeleportGapDeathReset: drawn as read
+        StepFill s;auto xs=stairs(40,4,650);xs.push_back(xs.back());xs.push_back(9000);
+        auto out=run(s,xs);Expect(out.back()==9000,"StepFill: a teleport was filled");
+        Frame g=Read({Posed(100,{9000,0,0})});s.Apply(g,10+42*.01+.5);
+        Expect(g.players[0].position.x==9000,"StepFill: filled across a time gap");
+        StepFill d;run(d,stairs(40,4,650));
+        Frame dead=Read({Posed(100,{100+6.5*36,0,0})});dead.players[0].dead=true;d.Apply(dead,10.40);
+        Expect(dead.players[0].position.x==100+6.5*36,"StepFill: a dead player was filled");
+        Frame downed=Read({Posed(100,{100+6.5*36,0,0})});downed.players[0].downed=true;d.Apply(downed,10.41);
+        Expect(downed.players[0].position.x==100+6.5*36,"StepFill: a newly downed player was filled");
+        d.Clear();
+    }
+    std::cout<<"PASS: step fill evens a player the game moves in steps, leaves every-frame players alone, overshoots at most a step on a stop and eases back, resets on teleports, gaps and life changes"<<std::endl;
 }
 inline void SmoothingChecks(){
     // One player along x, a displayed frame every 10 ms; returns the drawn x
