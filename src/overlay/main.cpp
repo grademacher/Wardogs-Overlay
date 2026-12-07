@@ -46,7 +46,6 @@ struct Settings {
     bool skeletonArms=true,skeletonHands=true,skeletonFeet=false,skeletonHead=true;
     bool compass=true,squadPanel=true,squadEsp=true,squadRadar=true,radarDownedLock=true;
     bool pacing=true; // game-time pacing of drawn players (RawMotion.h)
-    bool offscreenSkip=true; // no skeleton or health-bar reads for players outside the view (MotionReader)
     int radarRange=200,radarSize=240,radarX=0,radarY=0,radarBlipBorder=2;
     int squadX=0,squadY=30;
     int range=1000,indicatorRange=300,mapRange=1000,snaplineFreeZone=200;
@@ -100,7 +99,7 @@ static void SettingsFile(bool save) {
     boolean(L"Grenades",settings.grenades);boolean(L"GrenadeRadar",settings.grenadeRadar);
     boolean(L"Radar",settings.radar);boolean(L"RadarDowned",settings.radarDowned);boolean(L"CompactLabels",settings.compactLabels);boolean(L"Snaplines",settings.snaplines);
     boolean(L"SkeletonArms",settings.skeletonArms);boolean(L"SkeletonHands",settings.skeletonHands);boolean(L"SkeletonFeet",settings.skeletonFeet);boolean(L"SkeletonHead",settings.skeletonHead);
-    boolean(L"Compass",settings.compass);boolean(L"SquadPanel",settings.squadPanel);boolean(L"SquadEsp",settings.squadEsp);boolean(L"SquadRadar",settings.squadRadar);boolean(L"RadarDownedLock",settings.radarDownedLock);boolean(L"GameTimePacing",settings.pacing);boolean(L"OffscreenSkip",settings.offscreenSkip);
+    boolean(L"Compass",settings.compass);boolean(L"SquadPanel",settings.squadPanel);boolean(L"SquadEsp",settings.squadEsp);boolean(L"SquadRadar",settings.squadRadar);boolean(L"RadarDownedLock",settings.radarDownedLock);boolean(L"GameTimePacing",settings.pacing);
     for(int i=0;i<ColorCount;++i){
         wchar_t value[32];swprintf_s(value,L"%08X",ImGui::ColorConvertFloat4ToU32(settings.colors[i]));
         if(save)WritePrivateProfileStringW(L"Colors",colorKeys[i],value,configPath.c_str());
@@ -341,7 +340,6 @@ static void Worker() {
                 // current world, pawn identities, life tags and positions each read.
                 const bool rosterOverdue=seed&&seed->valid&&age>=Wardogs::DiscoveryBudgetMs(cost)/1000.;
                 const auto readStart=Clock::now();
-                reader.offscreenCulling=opts.offscreenSkip;
                 if(seed&&seed->valid)frame=reader.Capture(*seed,MakePolicy(opts));
                 const double readMs=std::chrono::duration<double,std::milli>(Clock::now()-readStart).count();
                 const auto now=Seconds();
@@ -398,8 +396,8 @@ static void Worker() {
                     if(reader.pageCaptures){
                         using K=Wardogs::MotionReader::PageKind;
                         const double n=reader.pageCaptures;
-                        Log("Read size: pages per read %.0f (identity %.0f, position %.0f, health %.0f, skeleton %.0f, camera/world %.0f; shared pages count in each) | off-screen skipping %s, skeletons skipped %d | drawn identity checks light %d, full %d",
-                            reader.pages[K::Total]/n,reader.pages[K::Identity]/n,reader.pages[K::Position]/n,reader.pages[K::Health]/n,reader.pages[K::Pose]/n,reader.pages[K::Base]/n,reader.offscreenCulling?"on":"off",reader.posesCulled,reader.drawnLight,reader.drawnFull);
+                        Log("Read size: pages per read %.0f (identity %.0f, position %.0f, health %.0f, skeleton %.0f, camera/world %.0f; shared pages count in each) | skeletons skipped off-screen %d | drawn identity checks light %d, full %d",
+                            reader.pages[K::Total]/n,reader.pages[K::Identity]/n,reader.pages[K::Position]/n,reader.pages[K::Health]/n,reader.pages[K::Pose]/n,reader.pages[K::Base]/n,reader.posesCulled,reader.drawnLight,reader.drawnFull);
                     }
                     reader.pages={};reader.pageCaptures=reader.posesCulled=reader.drawnLight=reader.drawnFull=0;
                     const int timed=cleanReads+spannedReads+unclockedReads;
@@ -1154,8 +1152,6 @@ static bool Menu(const std::string& message,double readMs,double ageMs){
     }
     changed|=ImGui::Checkbox("Steady game-time pacing",&edit.pacing);
     if(ImGui::IsItemHovered())ImGui::SetTooltip("Moves each player to a steady point on the game's clock, so running players move evenly");
-    changed|=ImGui::Checkbox("Skip off-screen skeleton reads",&edit.offscreenSkip);
-    if(ImGui::IsItemHovered())ImGui::SetTooltip("No skeleton or health-bar reads for players well outside the view; off reads every drawn player's skeleton");
     changed|=ImGui::Checkbox("Distance",&edit.distance);ImGui::SameLine(215);changed|=ImGui::Checkbox("Team check",&edit.team);
     changed|=ImGui::Checkbox("Player names",&edit.names);
     changed|=ImGui::Checkbox("Compact labels (faster)",&edit.compactLabels);
