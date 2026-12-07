@@ -188,6 +188,14 @@ public:
     // poses built, and wanted poses lost because the bone array's header moved
     // (the player stays unposed for that capture while the new header is cached).
     int posesWanted{},posesBuilt{},poseHeaderMoves{};
+    // Why wanted poses were not built (reset by the caller): header unread,
+    // header implausible, new header (moved or first seen: cached, transforms
+    // next capture), no longer wanted on this capture's fresh data, component
+    // transform unread/invalid/far from the player, too few valid bones.
+    struct PoseFailures {
+        int headerUnread{},headerInvalid{},headerNew{},notWanted{},component{},bones{};
+        int Total() const {return headerUnread+headerInvalid+headerNew+notWanted+component+bones;}
+    } poseFailures;
     // Players nothing draws in detail (no pose, no health: outside ESP range,
     // team-checked friendlies) only feed the radar, which smooths between
     // readings; they are read on every RadarOnlyEvery-th capture, staggered
@@ -473,7 +481,7 @@ public:
             const auto& source=*p.motion;
             Array header{};
             // An unread header proves nothing about the cache: keep it.
-            if(!Read(p.mesh+source.poseOffset,header))continue;
+            if(!Read(p.mesh+source.poseOffset,header)){++poseFailures.headerUnread;continue;}
             auto entry=poseCache_.find(p.pawn);
             const bool hit=plans_[i].cached&&entry!=poseCache_.end()&&entry->second.mesh==p.mesh&&
                 header.data==entry->second.array.data&&header.count==entry->second.array.count;
@@ -481,20 +489,21 @@ public:
                 // Relaxed limits: count up to 2048, removed redundant capacity>4096 check.
                 if(!Pointer(header.data)||header.count<10||header.count>2048||header.capacity<header.count) {
                     if(entry!=poseCache_.end())poseCache_.erase(entry);
-                    continue;
+                    ++poseFailures.headerInvalid;continue;
                 }
                 if(entry!=poseCache_.end()&&entry->second.mesh==p.mesh)++poseHeaderMoves;
                 auto& cache=poseCache_[p.pawn];cache.mesh=p.mesh;cache.array=header;cache.poseOffset=source.poseOffset;
                 PoseIndices(source,header,cache.indices);
+                ++poseFailures.headerNew;
                 continue; // transforms for this header arrive next capture
             }
             const auto& cache=entry->second;
             // Fresh position and life: a player that died or left range this
             // capture is not posed from transforms queued on the seed.
-            if(cache.indices.empty()||!p.poseWanted)continue;
+            if(cache.indices.empty()||!p.poseWanted){++poseFailures.notWanted;continue;}
             // Raised translation tolerance 500->800 to tolerate fast movement.
             Transform component{};
-            if(!Read(p.mesh+source.componentTransform,component)||!component.Valid()||(component.translation-p.position).Length()>800)continue;
+            if(!Read(p.mesh+source.componentTransform,component)||!component.Valid()||(component.translation-p.position).Length()>800){++poseFailures.component;continue;}
             const auto needed=static_cast<std::size_t>(cache.indices.back()+1);
             auto& transforms=transforms_;auto& valid=transformValid_;
             transforms.resize(needed);valid.resize(needed);
@@ -515,7 +524,7 @@ public:
             }
             const double spine=(p.bones[0]-p.bones[5]).Length();
             p.hasBones=p.boneValid[0]&&p.boneValid[1]&&p.boneValid[2]&&p.boneValid[5]&&spine>=15&&spine<=200;
-            if(p.hasBones){poseMarks_[p.pawn]={p.position,0};++posesBuilt;}
+            if(p.hasBones){poseMarks_[p.pawn]={p.position,0};++posesBuilt;}else ++poseFailures.bones;
         }
         frame.status="Wardogs motion stream";return frame;
     }

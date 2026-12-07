@@ -25,6 +25,8 @@
 #include "overlay/MotionReader.h"
 #include "overlay/RawMotion.h"
 #include "overlay/ReadChannel.h"
+#include "overlay/EspBox.h"
+#include <cfloat>
 #include "overlay/MapOverlay.h"
 #include "overlay/Radar.h"
 #include "core/ActorArray.h"
@@ -371,6 +373,10 @@ static void Worker() {
                     const auto squadArrayCount=countIf([&](const auto& p){return std::find(frame.squadMemberStates.begin(),frame.squadMemberStates.end(),p.state)!=frame.squadMemberStates.end();});
                     Log("Reader: %d reads (%.0f/s) | read %s | fresh players %zu | discovery %.0f ms | scatter batches %d / descriptors %d / bytes %zu / misses %d | pose cap hits %d | poses built %d of %d wanted, lost to bone-array moves %d | radar-only reads %d (light %d, full %d), skipped %d",
                         reads,reads/window,readSpread.Text("ms").c_str(),count,cost,memory.batches,memory.descriptors,memory.bytes,memory.failures,reader.poseBudgetHits,reader.posesBuilt,reader.posesWanted,reader.poseHeaderMoves,reader.radarOnlyRead,reader.radarOnlyLight,reader.radarOnlyFull,reader.radarOnlySkipped);
+                    {const auto& f=reader.poseFailures;
+                     if(f.Total())Log("Skeleton reads not built: %d (header unread %d, header implausible %d, new header %d, no longer wanted %d, component transform %d, too few bones %d)",
+                        f.Total(),f.headerUnread,f.headerInvalid,f.headerNew,f.notWanted,f.component,f.bones);}
+                    reader.poseFailures={};
                     reader.poseBudgetHits=reader.posesBuilt=reader.posesWanted=reader.poseHeaderMoves=reader.radarOnlyRead=reader.radarOnlyLight=reader.radarOnlyFull=reader.radarOnlySkipped=0;
                     if(reader.pageCaptures){
                         using K=Wardogs::MotionReader::PageKind;
@@ -836,15 +842,36 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
                 draw->AddLine(a,b,outline,4.f*scale);draw->AddLine(a,b,color(BoneColor),2.f*scale);
             }
         }
-        auto head=p.position+Wardogs::Vector{0,0,p.downed?38.:90.};auto foot=p.position-Wardogs::Vector{0,0,p.downed?38.:90.};
-        if(p.boneValid[0])head=p.bones[0];
-        if(p.boneValid[8]&&p.boneValid[16]){foot=(p.bones[8]+p.bones[16])*.5;foot.z=std::min(p.bones[8].z,p.bones[16].z);}
-        double tx{},ty{},bx{},by{};
-        if(!projection.ProjectSegment(head,foot,tx,ty,bx,by,false))continue;
-        const float rawHeight=float(std::abs(by-ty));if(rawHeight<2)continue;
-        const float center=float((tx+bx)*.5);
-        float left=center-rawHeight*.275f,right=center+rawHeight*.275f;
-        float y=float(std::min(ty,by)),end=float(std::max(ty,by));
+        // Box: the screen extent of the skeleton (all valid joints, feet
+        // included even when not drawn), so it matches standing, crouched
+        // and prone players. Without a skeleton, or with a joint behind the
+        // camera, a standing-size (or downed-size) box around the position.
+        float left{},right{},y{},end{},center{},rawHeight{};
+        bool fitted=false;
+        if(p.hasBones){
+            float minX=FLT_MAX,minY=FLT_MAX,maxX=-FLT_MAX,maxY=-FLT_MAX;int joints=0;
+            for(size_t slot=0;slot<22;++slot){
+                if(!p.boneValid[slot])continue;
+                double jx{},jy{};
+                if(!projection.Project(p.bones[slot],jx,jy)){joints=-1;break;}
+                minX=std::min(minX,float(jx));maxX=std::max(maxX,float(jx));minY=std::min(minY,float(jy));maxY=std::max(maxY,float(jy));++joints;
+            }
+            if(joints>=4){
+                const auto box=Wardogs::FitBox(minX,minY,maxX,maxY);
+                left=box.left;right=box.right;y=box.top;end=box.bottom;center=(left+right)*.5f;
+                rawHeight=std::max(box.Width(),box.Height()); // body size, standing or prone (head ring radius)
+                fitted=rawHeight>=2;
+            }
+        }
+        if(!fitted){
+            auto head=p.position+Wardogs::Vector{0,0,p.downed?38.:90.};auto foot=p.position-Wardogs::Vector{0,0,p.downed?38.:90.};
+            double tx{},ty{},bx{},by{};
+            if(!projection.ProjectSegment(head,foot,tx,ty,bx,by,false))continue;
+            rawHeight=float(std::abs(by-ty));if(rawHeight<2)continue;
+            center=float((tx+bx)*.5);
+            left=center-rawHeight*.275f;right=center+rawHeight*.275f;
+            y=float(std::min(ty,by));end=float(std::max(ty,by));
+        }
         if(right<0||left>width||end<0||y>height)continue;
         if(opts.snaplines){
             const float zoneDx=center-width*.5f,zoneDy=end-height*.5f;

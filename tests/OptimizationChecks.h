@@ -242,8 +242,16 @@ inline void SinglePhaseChecks(){
         const auto& moved=rig.seed.players[4];
         const Array array{moved.pawn+0xA000,22,22};rig.memory.Put(moved.mesh+moved.motion->poseOffset,array);
         for(int j=0;j<22;++j){Transform bone;bone.translation={0,0,95.-j*5.};rig.memory.Put(array.data+j*sizeof(Transform),bone);}
+        rig.reader.poseFailures={};
         const auto changed=rig.Capture(rig.seed,policy);
         Check(changed.valid&&changed.players.size()==12&&posed(changed)==11&&!changed.players[4].hasBones,"header change must unpose exactly that player for one capture");
+        Check(rig.reader.poseFailures.headerNew==1&&rig.reader.poseFailures.Total()==1,"PoseFailures: a moved header must count as one new-header failure");
+        // Component transform far from the player: counted as a component failure.
+        const auto& far=rig.seed.players[6];
+        Transform away;away.translation=far.position+Vector{5000,0,0};rig.memory.Put(far.mesh+far.motion->componentTransform,away);
+        rig.reader.poseFailures={};
+        Check(!rig.Capture(rig.seed,policy).players[6].hasBones&&rig.reader.poseFailures.component==1,"PoseFailures: a far component transform must count as a component failure");
+        Transform home;home.translation=far.position;rig.memory.Put(far.mesh+far.motion->componentTransform,home);
         Check(std::all_of(changed.players.begin(),changed.players.end(),[](const Player& p){return p.poseWanted;}),"PoseWanted: an unposed player whose skeleton is drawn must stay pose-wanted");
         Check(changed.captureTime==0,"captureTime must be 0 without a sample clock");
         const auto rebuilt=rig.Capture(rig.seed,policy);

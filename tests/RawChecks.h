@@ -2,6 +2,7 @@
 // Raw-reads overlay: what gets drawn (RawHistory).
 #include "../src/overlay/RawMotion.h"
 #include "../src/overlay/ReadChannel.h"
+#include "../src/overlay/EspBox.h"
 #include <thread>
 #include <iostream>
 #include <stdexcept>
@@ -178,6 +179,15 @@ inline void ReadChannelChecks(){
         Expect(UntilNextRefresh(1100,1000,100)==100,"NextRefreshTiming: exactly on a vblank must wait a full period");
         Expect(UntilNextRefresh(990,1000,100)==10,"NextRefreshTiming: vblank sample in the future");
         Expect(UntilNextRefresh(1050,1000,0)==0,"NextRefreshTiming: no period must give 0");
+    }
+    {   // BoxFitsSkeleton: the box follows the skeleton's screen extent, padded,
+        // and keeps body proportions for side-on standing and prone players.
+        const auto standing=FitBox(0,0,10,100);
+        Expect(standing.Height()>=100&&standing.top<0&&std::abs(standing.Width()-standing.Height()*.45f)<.01f,"BoxFitsSkeleton: narrow standing skeleton must get a body-width box");
+        const auto prone=FitBox(0,0,100,4);
+        Expect(prone.Width()>=100&&prone.Width()>prone.Height()&&std::abs(prone.Height()-prone.Width()*.25f)<.01f,"BoxFitsSkeleton: prone skeleton must get a wide, low box");
+        const auto wide=FitBox(0,0,60,100);
+        Expect(wide.left<0&&wide.right>60&&wide.Width()>.45f*wide.Height(),"BoxFitsSkeleton: a wide skeleton (arms out) must keep its own width");
     }
     {   // SpreadText
         Spread s;for(int i=1;i<=100;++i)s.Add(i);
