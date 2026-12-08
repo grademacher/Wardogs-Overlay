@@ -1286,8 +1286,8 @@ static bool CapturePng(const std::filesystem::path& path,bool opaque=false){
     return SUCCEEDED(frame->WritePixels(desc.Height,desc.Width*4,UINT(pixels.size()),pixels.data()))&&SUCCEEDED(frame->Commit())&&SUCCEEDED(encoder->Commit());
 }
 int main(int argc,char** argv){
-    // This build sits next to WardogsLite.exe: settings and console log are
-    // named after the executable so the two never share files.
+    // Settings and console log are named after the executable, so a renamed
+    // copy (another build side by side) never shares files.
     wchar_t exe[MAX_PATH];GetModuleFileNameW(nullptr,exe,MAX_PATH);
     const auto exeStem=std::filesystem::path(exe).stem();
     logFileName=exeStem.string()+"-console.log";
