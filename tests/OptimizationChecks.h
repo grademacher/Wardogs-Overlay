@@ -288,6 +288,21 @@ inline void SinglePhaseChecks(){
         Check(rig.reader.badHeaders.blankBuilt==1&&rig.reader.badHeaders.withCache==1,"BadHeader: a pose built through an all-zero header must be counted");
         rig.memory.Put(at,good);
         Check(posed(rig.Capture(rig.seed,policy))==12&&rig.reader.badHeaders.recovered==1,"BadHeader: the cached array after an all-zero header must pose and count as recovered");
+        // Emptied header (live 2026-12-07: count 0, same array, capacity kept):
+        // posed from the cached array like an all-zero header.
+        rig.memory.Put(at,Array{good.data,0,good.capacity});
+        rig.reader.poseFailures={};rig.reader.badHeaders={};
+        const auto emptied=rig.Capture(rig.seed,policy);
+        Check(posed(emptied)==12&&emptied.players[4].hasBones&&rig.reader.poseFailures.Total()==0,"BadHeader: an emptied header on the cached array must still pose the player");
+        Check(rig.reader.badHeaders.blankBuilt==1,"BadHeader: a pose built through an emptied header must be counted");
+        // Emptied header on another array: not the cached one, not posed.
+        rig.memory.Put(at,Array{good.data+0x10000,0,good.capacity});
+        rig.reader.poseFailures={};rig.reader.badHeaders={};
+        const auto elsewhere=rig.Capture(rig.seed,policy);
+        Check(!elsewhere.players[4].hasBones&&rig.reader.poseFailures.headerInvalid==1,"BadHeader: an emptied header on another array must not pose");
+        Check(rig.reader.poseFailures.byDistance[0]+rig.reader.poseFailures.byDistance[1]+rig.reader.poseFailures.byDistance[2]==rig.reader.poseFailures.Total(),"BadHeader: every skipped skeleton must be counted in one distance band");
+        rig.memory.Put(at,good);
+        rig.Capture(rig.seed,policy);
         // Without a cache entry it is still counted (no cache to keep).
         MotionRig cold(12,base);cold.memory.Put(cold.seed.players[4].mesh+cold.seed.players[4].motion->poseOffset,Array{0,0,0});
         cold.Capture(cold.seed,policy);

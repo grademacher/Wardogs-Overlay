@@ -380,8 +380,8 @@ static void Worker() {
                     Log("Reader: %d reads (%.0f/s) | read %s | fresh players %zu | discovery %.0f ms | scatter batches %d / descriptors %d / bytes %zu / misses %d | pose cap hits %d | poses built %d of %d wanted, lost to bone-array moves %d | radar-only reads %d (light %d, full %d), skipped %d",
                         reads,reads/window,readSpread.Text("ms").c_str(),count,cost,memory.batches,memory.descriptors,memory.bytes,memory.failures,reader.poseBudgetHits,reader.posesBuilt,reader.posesWanted,reader.poseHeaderMoves,reader.radarOnlyRead,reader.radarOnlyLight,reader.radarOnlyFull,reader.radarOnlySkipped);
                     {const auto& f=reader.poseFailures;
-                     if(f.Total())Log("Skeleton reads not built: %d (header unread %d, header implausible %d, new header %d, no longer wanted %d, component transform %d, too few bones %d)",
-                        f.Total(),f.headerUnread,f.headerInvalid,f.headerNew,f.notWanted,f.component,f.bones);}
+                     if(f.Total())Log("Skeleton reads not built: %d (header unread %d, header implausible %d, new header %d, no longer wanted %d, component transform %d, too few bones %d) | by distance: under 100 m %d, 100-200 m %d, 200+ m %d",
+                        f.Total(),f.headerUnread,f.headerInvalid,f.headerNew,f.notWanted,f.component,f.bones,f.byDistance[0],f.byDistance[1],f.byDistance[2]);}
                     {const auto& b=reader.badHeaders;
                      if(b.withCache||b.noCache){
                         std::string text;

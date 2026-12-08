@@ -52,18 +52,25 @@ inline void RawHistoryChecks(){
         Expect(Same(p->position,{110,0,0}),"UnposedFallbackShifts: position must stay the read one");
         Expect(stats.fallbacks==1&&stats.hidden==0,"UnposedFallbackShifts: fallback not counted");
     }
-    {   // UnposedFallbackOneReadOnly
+    {   // UnposedFallbackHolds: the last pose is held across unposed reads for
+        // up to PoseHold, shifted onto the newest position.
         RawHistory h;Frame out;ComposeStats stats;
         h.Push(Read({Posed(100,{100,0,0})}),10);
-        h.Push(Read({Posed(100,{110,0,0},false)}),10.01);
-        h.Push(Read({Posed(100,{120,0,0},false)}),10.02);
-        Expect(h.ComposeInto(out,10.021,&stats),"UnposedFallbackOneReadOnly: compose failed");
-        Expect(Find(out,100)&&!Find(out,100)->hasBones,"UnposedFallbackOneReadOnly: fallback chained across two unposed reads");
-        Expect(stats.fallbacks==0&&stats.hidden==1,"UnposedFallbackOneReadOnly: hidden skeleton not counted");
-        RawHistory old;Frame o2;
+        h.Push(Read({Posed(100,{110,0,0},false)}),10.05);
+        h.Push(Read({Posed(100,{120,0,0},false)}),10.10);
+        Expect(h.ComposeInto(out,10.101,&stats),"UnposedFallbackHolds: compose failed");
+        const auto* p=Find(out,100);
+        Expect(p&&p->hasBones&&Same(p->bones[0],{120,0,90}),"UnposedFallbackHolds: pose not held across two unposed reads");
+        Expect(stats.fallbacks==1&&stats.hidden==0,"UnposedFallbackHolds: held pose not counted");
+        RawHistory old;Frame o2;ComposeStats s2;
         old.Push(Read({Posed(100,{100,0,0})}),10);
-        old.Push(Read({Posed(100,{110,0,0},false)}),10.06);
-        Expect(old.ComposeInto(o2,10.061)&&!Find(o2,100)->hasBones,"UnposedFallbackOneReadOnly: pose older than 50 ms used");
+        old.Push(Read({Posed(100,{110,0,0},false)}),10.16);
+        Expect(old.ComposeInto(o2,10.161,&s2)&&!Find(o2,100)->hasBones,"UnposedFallbackHolds: pose older than 150 ms used");
+        Expect(s2.fallbacks==0&&s2.hidden==1,"UnposedFallbackHolds: hidden skeleton not counted");
+        RawHistory jump;Frame o3;
+        jump.Push(Read({Posed(100,{100,0,0})}),10);
+        jump.Push(Read({Posed(100,{700,0,0},false)}),10.01);
+        Expect(jump.ComposeInto(o3,10.011)&&!Find(o3,100)->hasBones,"UnposedFallbackHolds: pose held across a teleport");
     }
     {   // ExpiryAndReset
         RawHistory h;Frame out;
@@ -96,8 +103,14 @@ inline void RawHistoryChecks(){
         // was drawn one or two reads ago, not for every read inside the window.
         RawHistory h;Frame out;ComposeStats stats;
         h.Push(Read({Posed(100,{100,0,0})}),10);
-        for(int i=1;i<=3;++i)h.Push(Read({Posed(100,{100.+i,0,0},false)}),10+i*.01);
-        Expect(h.ComposeInto(out,10.031,&stats)&&stats.hidden==0,"HiddenCountsOnlyNewLosses: long-gone skeleton still counted as hidden");
+        int hidden=0;
+        for(int i=1;i<=5;++i){
+            h.Push(Read({Posed(100,{100.+i,0,0},false)}),10+i*.04);
+            Expect(h.ComposeInto(out,10+i*.04+.001,&stats),"HiddenCountsOnlyNewLosses: compose failed");
+            Expect(Find(out,100)->hasBones==(i<=3),"HiddenCountsOnlyNewLosses: pose held for the wrong reads");
+            hidden+=stats.hidden;
+        }
+        Expect(hidden==1,"HiddenCountsOnlyNewLosses: a lost skeleton must count as hidden exactly once");
     }
     {   // UnreadRestoredKeepsReadLifeState: the unread entry carries the old
         // discovery seed's life state; the last reading's state wins.
@@ -122,7 +135,7 @@ inline void RawHistoryChecks(){
     {   // ClassifyCapture
         Expect(ClassifyCapture(5,5)==FrameTiming::Clean&&ClassifyCapture(5,5.01)==FrameTiming::Spanned&&ClassifyCapture(0,5)==FrameTiming::Unknown,"ClassifyCapture differs");
     }
-    std::cout<<"PASS: raw history draws the newest read, restores unread players, falls back one read for unposed skeletons, expires and resets\n";
+    std::cout<<"PASS: raw history draws the newest read, restores unread players, holds the last pose up to 150 ms for unposed skeletons, expires and resets\n";
 }
 inline void ScreenJumpsChecks(){
     // Camera at the origin facing +x, fov 90 on a 1000x1000 screen: focal 500,

@@ -25,9 +25,9 @@ inline FrameTiming ClassifyCapture(double before,double after){
     return before==after?FrameTiming::Clean:FrameTiming::Spanned;
 }
 // Per composed frame: unposed
-// players drawn with the previous read's pose, and
-// players drawn without a skeleton although they were drawn with one a read or
-// two ago.
+// players drawn with a held pose (their last posed read within PoseHold), and
+// players drawn without a skeleton although they were still drawn at the read
+// before (counted once per loss).
 // Restored unread players keep their old position (radar) but lose a skeleton
 // older than FallbackAge.
 struct ComposeStats { int fallbacks{}, hidden{}; };
@@ -53,8 +53,13 @@ class RawHistory {
     }
 public:
     // History kept behind the newest read; a read older than Expiry is not drawn;
-    // the unposed fallback uses a preceding read at most FallbackAge older.
-    static constexpr double Window=.75,Expiry=.20,FallbackAge=.050;
+    // a restored unread player keeps a skeleton at most FallbackAge old.
+    // Unposed fallback: an unposed player whose skeleton is wanted is drawn
+    // with their last posed read at most PoseHold older, moved onto the new
+    // position (not across a move over HoldMaxShift cm). Live 2026-12-07: the
+    // game left skeleton data invalid for runs of reads in big fights, and a
+    // one-read fallback blinked those skeletons out.
+    static constexpr double Window=.75,Expiry=.20,FallbackAge=.050,PoseHold=.150,HoldMaxShift=400.;
     void Clear(){samples_.clear();}
     // completedAt: when the read finished (steady clock seconds).
     void Push(Frame frame,double completedAt){
@@ -83,15 +88,24 @@ public:
         if(samples_.empty()||!std::isfinite(now)||now-samples_.back()->time>Expiry){out=Frame{};return false;}
         const Sample& newest=*samples_.back();
         out=newest.frame;
-        const Sample* previous=samples_.size()>=2?samples_[samples_.size()-2].get():nullptr;
-        if(previous&&newest.time-previous->time>FallbackAge)previous=nullptr;
+        const std::size_t n=samples_.size();
         for(auto& player:out.players){
             // Only skeletons the reader meant to draw: one that is off screen,
             // out of range or downed is simply not drawn.
             if(player.hasBones||!player.poseWanted)continue;
-            const Player* old=previous?previous->Find(player):nullptr;
-            if(old&&old->hasBones){
-                const Vector shift=player.position-old->position;
+            // The player's last posed read, back to where the same player
+            // (same pawn, mesh, life state, source) stops being listed.
+            const Player* old=nullptr;double posedAt{};
+            for(std::size_t back=2;back<=n;++back){
+                const Sample& sample=*samples_[n-back];
+                if(newest.time-sample.time>PoseHold+.1)break; // older poses could neither be held nor count as hidden
+                const Player* p=sample.Find(player);
+                if(!p)break;
+                if(p->hasBones){old=p;posedAt=sample.time;break;}
+            }
+            if(!old)continue;
+            const Vector shift=player.position-old->position;
+            if(newest.time-posedAt<=PoseHold&&shift.Length()<=HoldMaxShift){
                 for(size_t bone=0;bone<22;++bone){
                     player.boneValid[bone]=old->boneValid[bone];
                     player.bones[bone]=old->boneValid[bone]?old->bones[bone]+shift:Vector{};
@@ -100,13 +114,8 @@ public:
                 if(stats)++stats->fallbacks;
                 continue;
             }
-            // Hidden: drawn one or two reads ago (posed, or by the fallback
-            // from the read before), not now.
-            if(stats){
-                const std::size_t n=samples_.size();
-                for(std::size_t back=2;back<=3&&back<=n;++back)
-                    if(const auto* p=samples_[n-back]->Find(player);p&&p->hasBones){++stats->hidden;break;}
-            }
+            // Hidden: still drawn at the read before (posed or held), not now.
+            if(stats&&n>=2&&samples_[n-2]->time-posedAt<=PoseHold)++stats->hidden;
         }
         // Players listed as unread (radar-only tiering, read misses) come back
         // from their most recent reading within Window. A sample that neither
