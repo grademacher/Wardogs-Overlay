@@ -2813,6 +2813,242 @@ static int WatchSoundMode(int argc,char** argv){
     }
     return 0;
 }
+// --probe-movement [--seconds=N] [--players=N] (2026-12-07): looks for a copy
+// of other players' positions that the game updates more often than the root
+// transform. Off the view axis the root is held for 40-160 ms between leaps
+// (raw-reads live tests), so a moving player is drawn in steps or, with step
+// fill, overshoots when they stop. Each tracked player's pawn, every object
+// the pawn points at, and the heap blocks that its mover/smoothing objects
+// point at are scanned once for 3-double or 3-float vectors within 3 m of the
+// root; those candidates are then sampled with the root and the camera in one
+// scatter, as fast as the device allows. Reported per candidate (the label
+// names the same field on every player), for moving players 15+ degrees off
+// the view axis: how often it changed while the root was held, its changes per
+// root change, the time between its changes, and how far its path strays from
+// the root's between root updates. A fresher copy changes while the root is
+// held and still follows the root's path.
+static int ProbeMovementMode(int argc,char** argv){
+    int seconds=120,playersWanted=6;
+    for(int i=2;i<argc;++i){
+        const std::string_view arg(argv[i]);
+        if(arg.starts_with("--seconds="))seconds=std::max(10,std::atoi(std::string(arg.substr(10)).c_str()));
+        if(arg.starts_with("--players="))playersWanted=std::clamp(std::atoi(std::string(arg.substr(10)).c_str()),1,12);
+    }
+    VmmCloser closer;
+    const std::uint64_t base=AttachGame();
+    if(!base)return 1;
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
+        [&](const auto& ranges){memory.Prefetch(ranges);});
+    Dma::MotionMemory fast;
+    constexpr double Near=300.;          // cm from the root at discovery
+    constexpr double Moving=100.;        // cm/s over the last root change
+    constexpr double MaxStill=.3;        // s since the last root change that still counts as moving
+    constexpr double MaxGap=.05;         // s between samples; longer restarts the comparison
+    constexpr double OffAxis=15.;        // degrees from the view axis
+    constexpr double HeldFor=.02;        // s the root must already be held (2+ game frames) for a change to count as fresher
+    constexpr std::size_t MaxObjects=96,MaxBlocks=128,MaxCandidates=600;
+    struct Candidate {std::string label;std::uint64_t address{};bool isFloat{},primed{},anchored{};Wardogs::Vector last{},anchor{};double changedAt{};};
+    struct Track {
+        std::uint64_t pawn{},root{};int rootOffset=-1;std::string name;std::vector<Candidate> candidates;
+        Wardogs::Vector position{},anchor{};double time{},changedAt{},speed{};bool primed{},anchored{};
+    };
+    struct Stat {
+        bool isFloat{};unsigned samples{},changedWhileHeld{},changes{},rootChanges{},centerSamples{},centerChanges{},strays{};
+        double heldTime{},straySum{},stepSum{},distanceSum{},leadSum{};std::vector<double> gaps;std::unordered_set<std::uint64_t> players; // heldTime: s with the root held HeldFor+; leadSum: cm the root's new position missed the old root moved by the field's movement since the last root update
+    };
+    std::map<std::string,Stat> stats;
+    Stat rootStat;
+    std::unordered_map<std::uint64_t,Track> tracks;
+    auto discover=[&](Track& t,const Wardogs::Vector& origin){
+        t.candidates.clear();
+        std::unordered_set<std::uint64_t> seen;
+        auto scan=[&](const std::string& prefix,std::uint64_t address,std::size_t size){
+            std::vector<std::uint8_t> bytes(size);
+            for(std::size_t chunk=0;chunk<size;chunk+=0x200)
+                if(!reader.ReadRaw(address+chunk,bytes.data()+chunk,std::min<std::size_t>(0x200,size-chunk)))
+                    std::fill(bytes.begin()+chunk,bytes.begin()+std::min(size,chunk+0x200),std::uint8_t{0});
+            auto add=[&](std::size_t offset,Wardogs::Vector v,bool isFloat){
+                if(!v.Valid()||(v.x==0&&v.y==0&&v.z==0)||(v-origin).Length()>Near)return;
+                if(t.candidates.size()>=MaxCandidates||!seen.insert(address+offset).second)return;
+                char tail[24];std::snprintf(tail,sizeof(tail),"0x%03zX",offset);
+                Candidate c;c.label=prefix+tail;c.address=address+offset;c.isFloat=isFloat;t.candidates.push_back(std::move(c));
+            };
+            for(std::size_t o=0;o+24<=size;o+=8){double v[3];std::memcpy(v,bytes.data()+o,24);add(o,{v[0],v[1],v[2]},false);}
+            for(std::size_t o=0;o+12<=size;o+=4){float v[3];std::memcpy(v,bytes.data()+o,12);add(o,{v[0],v[1],v[2]},true);}
+        };
+        scan("pawn+",t.pawn,0x1400);
+        std::vector<std::uint64_t> words(0x1400/8);
+        for(std::size_t chunk=0;chunk<words.size();chunk+=64)
+            if(!reader.ReadRaw(t.pawn+chunk*8,words.data()+chunk,64*8))std::fill(words.begin()+chunk,words.begin()+chunk+64,0);
+        std::unordered_set<std::uint64_t> objects;
+        for(std::size_t i=0;i<words.size()&&objects.size()<MaxObjects;++i){
+            const auto p=words[i];
+            if(!Wardogs::Pointer(p)||p==t.pawn||!objects.insert(p).second)continue;
+            const auto klass=reader.Ptr(p+Wardogs::Offsets::UObjectClass);
+            std::uint32_t id{};
+            if(!Wardogs::Pointer(klass)||!reader.Read(klass+0x18,id)||!id)continue;
+            const std::string cls=reader.Name(id);
+            if(cls.empty())continue;
+            char prefix[160];std::snprintf(prefix,sizeof(prefix),"pawn+0x%03zX(%s)+",i*8,cls.c_str());
+            scan(prefix,p,0x1000);
+            const auto lower=LowerStr(cls);
+            bool follow=false;
+            for(const char* key:{"mover","movement","smooth","network","capsule","replicat"})if(lower.find(key)!=std::string::npos)follow=true;
+            if(!follow)continue;
+            std::vector<std::uint64_t> inner(0x1000/8);
+            for(std::size_t chunk=0;chunk<inner.size();chunk+=64)
+                if(!reader.ReadRaw(p+chunk*8,inner.data()+chunk,64*8))std::fill(inner.begin()+chunk,inner.begin()+chunk+64,0);
+            std::unordered_set<std::uint64_t> blocks;
+            for(std::size_t j=0;j<inner.size()&&blocks.size()<MaxBlocks;++j){
+                const auto q=inner[j];
+                if(!Wardogs::Pointer(q)||q==p||q==t.pawn||!blocks.insert(q).second)continue;
+                char second[200];std::snprintf(second,sizeof(second),"%s0x%03zX->+",prefix,j*8);
+                scan(second,q,0x800);
+            }
+        }
+        Log("%s: %zu position-like fields within %.0f m of the root",t.name.c_str(),t.candidates.size(),Near/100);
+    };
+    std::uint64_t cameraAddress=0;
+    double lastRoster=-100,lastBeat=Seconds();
+    unsigned passes=0,beatPasses=0;
+    Log("Probing for position copies fresher than the root for %d s, up to %d players within 100 m.",seconds,playersWanted);
+    Log("Protocol: play normally; the useful samples are other players running while they are 15+ degrees off your view center (the screen edges). Keep the overlay closed.");
+    const auto deadline=Clock::now()+std::chrono::seconds(seconds);
+    while(running&&Clock::now()<deadline){
+        if(Seconds()-lastRoster>=3){
+            lastRoster=Seconds();
+            memory.Clear();
+            auto frame=reader.Capture(ToolPolicy(false),true,false);
+            if(frame.valid){
+                cameraAddress=frame.cameraManager&&frame.cameraOffset>=0?frame.cameraManager+frame.cameraOffset:0;
+                std::vector<const Wardogs::Player*> others;
+                for(const auto& p:frame.players)
+                    if(!p.dead&&p.pawn&&p.pawn!=frame.local.pawn&&(p.position-frame.local.position).Length()<=10000)others.push_back(&p);
+                std::sort(others.begin(),others.end(),[&](const auto* a,const auto* b){
+                    return (a->position-frame.local.position).Length()<(b->position-frame.local.position).Length();});
+                if(int(others.size())>playersWanted)others.resize(playersWanted);
+                std::unordered_set<std::uint64_t> wanted;
+                for(const auto* p:others){
+                    wanted.insert(p->pawn);
+                    if(tracks.contains(p->pawn))continue;
+                    Track t;t.pawn=p->pawn;t.name=p->name.empty()?"(unnamed)":p->name;
+                    Wardogs::MotionSource source;Wardogs::Vector position;
+                    if(!reader.Position(p->pawn,position,&source)||source.rootTransform<0)continue;
+                    t.root=source.root;t.rootOffset=source.rootTransform;
+                    discover(t,position);
+                    tracks.emplace(p->pawn,std::move(t));
+                }
+                std::erase_if(tracks,[&](const auto& pair){return !wanted.contains(pair.first);});
+            }
+        }
+        if(!cameraAddress||tracks.empty()){std::this_thread::sleep_for(std::chrono::milliseconds(50));continue;}
+        std::vector<Wardogs::Reader::Range> ranges{{cameraAddress,0x60}};
+        for(const auto& [pawn,t]:tracks){
+            ranges.push_back({t.root+std::uint64_t(t.rootOffset),sizeof(Wardogs::Transform)});
+            for(const auto& c:t.candidates)ranges.push_back({c.address,c.isFloat?12u:24u});
+        }
+        fast.Clear();
+        fast.Prefetch(ranges);
+        const double now=fast.sampledAt>0?fast.sampledAt:Seconds();
+        ++passes;++beatPasses;
+        std::array<std::uint8_t,0x60> cameraBytes{};
+        if(!fast.Read(cameraAddress,cameraBytes.data(),cameraBytes.size()))continue;
+        Wardogs::Vector cameraLocation,cameraRotation;
+        std::memcpy(&cameraLocation,cameraBytes.data()+0x10,24);std::memcpy(&cameraRotation,cameraBytes.data()+0x28,24);
+        if(!cameraLocation.Valid()||!cameraRotation.Valid(361))continue;
+        constexpr double rad=3.14159265358979323846/180.;
+        const double pitch=cameraRotation.x*rad,yaw=cameraRotation.y*rad;
+        const Wardogs::Vector forward{std::cos(pitch)*std::cos(yaw),std::cos(pitch)*std::sin(yaw),std::sin(pitch)};
+        for(auto& [pawn,t]:tracks){
+            Wardogs::Transform transform{};
+            if(!fast.Read(t.root+std::uint64_t(t.rootOffset),&transform,sizeof(transform))||!transform.Valid()){t.primed=false;continue;}
+            const auto position=transform.translation;
+            auto readCandidate=[&](const Candidate& c,Wardogs::Vector& v){
+                if(c.isFloat){float f[3];if(!fast.Read(c.address,f,12))return false;v={f[0],f[1],f[2]};}
+                else if(!fast.Read(c.address,&v,24))return false;
+                return v.Valid();
+            };
+            if(!t.primed||now-t.time>MaxGap||now<=t.time){
+                t.primed=true;t.anchored=false;t.position=position;t.time=now;t.changedAt=now;t.speed=0;
+                for(auto& c:t.candidates){Wardogs::Vector v;c.primed=readCandidate(c,v);c.last=v;c.anchored=false;c.changedAt=0;}
+                continue;
+            }
+            const bool rootChanged=position.x!=t.position.x||position.y!=t.position.y||position.z!=t.position.z;
+            if(rootChanged){const double interval=now-t.changedAt;t.speed=interval>0?(position-t.position).Length()/interval:0;}
+            const bool moving=t.speed>Moving&&now-(rootChanged?now:t.changedAt)<=MaxStill;
+            const Wardogs::Vector to=position-cameraLocation;const double length=to.Length();
+            const double angle=length>0?std::acos(std::clamp(to.Dot(forward)/length,-1.,1.))/rad:0;
+            const bool off=angle>=OffAxis;
+            const bool heldLong=!rootChanged&&now-t.changedAt>=HeldFor;
+            const double step=now-t.time;
+            if(moving&&off){
+                ++rootStat.samples;
+                if(rootChanged){++rootStat.changes;if(now-t.changedAt<.5)rootStat.gaps.push_back((now-t.changedAt)*1000);}
+                else if(heldLong)rootStat.heldTime+=step;
+            }
+            for(auto& c:t.candidates){
+                Wardogs::Vector v;
+                if(!readCandidate(c,v)){c.primed=false;c.anchored=false;continue;}
+                if(!c.primed){c.primed=true;c.last=v;continue;}
+                const bool changed=v.x!=c.last.x||v.y!=c.last.y||v.z!=c.last.z;
+                auto& s=stats[c.label];s.isFloat=c.isFloat;
+                if(moving&&off){
+                    ++s.samples;s.distanceSum+=(v-position).Length();
+                    if(heldLong){s.heldTime+=step;if(changed)++s.changedWhileHeld;}
+                    if(rootChanged)++s.rootChanges;
+                    if(changed){++s.changes;if(c.changedAt>0&&now-c.changedAt<.5)s.gaps.push_back((now-c.changedAt)*1000);}
+                    s.players.insert(t.pawn);
+                    if(rootChanged&&c.anchored&&t.anchored){
+                        const auto candidateStep=v-c.anchor,rootStep=position-t.anchor;
+                        s.straySum+=(candidateStep-rootStep).Length();s.stepSum+=rootStep.Length();++s.strays;
+                        // Lead: the field's value one sample BEFORE the root update.
+                        s.leadSum+=(t.anchor+(c.last-c.anchor)-position).Length();
+                    }
+                }
+                else if(moving){++s.centerSamples;if(changed)++s.centerChanges;}
+                if(changed)c.changedAt=now;
+                if(rootChanged){c.anchor=v;c.anchored=true;}
+                c.last=v;
+            }
+            if(rootChanged){t.anchor=position;t.anchored=true;t.changedAt=now;}
+            t.position=position;t.time=now;
+        }
+        if(Seconds()-lastBeat>=15){
+            std::size_t candidates=0;for(const auto& [pawn,t]:tracks)candidates+=t.candidates.size();
+            Log("heartbeat: %zu players, %zu fields, %.0f samples/s, off-axis moving samples so far %u, root held %.0f+ ms for %.1f s of them",
+                tracks.size(),candidates,beatPasses/(Seconds()-lastBeat),rootStat.samples,HeldFor*1000,rootStat.heldTime);
+            lastBeat=Seconds();beatPasses=0;
+        }
+    }
+    auto spread=[](std::vector<double> v){
+        if(v.empty())return std::string("none");
+        std::sort(v.begin(),v.end());
+        auto at=[&](double q){return v[std::min(v.size()-1,std::size_t(v.size()*q))];};
+        char text[96];std::snprintf(text,sizeof(text),"p25 %.0f median %.0f p75 %.0f ms",at(.25),at(.5),at(.75));return std::string(text);
+    };
+    Log("== root transform (what the overlay reads), moving players %.0f+ deg off axis ==",OffAxis);
+    Log("samples %u, root changes %u, time between changes %s, held %.0f+ ms for %.1f s in all",rootStat.samples,
+        rootStat.changes,spread(rootStat.gaps).c_str(),HeldFor*1000,rootStat.heldTime);
+    struct Ranked {const std::string* label;const Stat* s;double share;};
+    std::vector<Ranked> ranked;
+    for(const auto& [label,s]:stats)if(s.samples>=200&&s.changes>=10)ranked.push_back({&label,&s,s.heldTime>0?s.changedWhileHeld/s.heldTime:0});
+    std::sort(ranked.begin(),ranked.end(),[](const auto& a,const auto& b){return a.share>b.share;});
+    std::size_t fresher=0;
+    for(const auto& r:ranked)if(r.share>=20&&r.s->heldTime>=1&&r.s->strays&&r.s->straySum<.5*r.s->stepSum)++fresher;
+    Log("== fields that move with off-axis players, most changes while the root was held %.0f+ ms first (%zu fields; %zu look like a fresher copy: 20+ changes per held second and follow the root's path) ==",HeldFor*1000,ranked.size(),fresher);
+    Log("columns: changes per second while the root was held (held seconds) | changes per root change | time between changes | path stray vs root step (avg cm per root update) | lead: where the root lands vs the field just before (avg cm; the root step is what holding misses by) | avg distance from root | players | center samples changed");
+    for(std::size_t i=0;i<ranked.size()&&i<40;++i){
+        const auto& s=*ranked[i].s;
+        Log("%s [%s]: %.1f/s (%.1f s) | %.2f | %s | %.1f vs %.1f cm | lead %.1f cm | %.0f cm | %zu | %.0f%% of %u",ranked[i].label->c_str(),s.isFloat?"float":"double",
+            ranked[i].share,s.heldTime,s.rootChanges?double(s.changes)/s.rootChanges:0.,spread(s.gaps).c_str(),
+            s.strays?s.straySum/s.strays:0.,s.strays?s.stepSum/s.strays:0.,s.strays?s.leadSum/s.strays:0.,s.samples?s.distanceSum/s.samples:0.,s.players.size(),
+            s.centerSamples?100.*s.centerChanges/s.centerSamples:0.,s.centerSamples);
+    }
+    if(ranked.empty())Log("none - no field moved with an off-axis moving player often enough to judge (need 200+ samples and 10+ changes).");
+    Log("probe passes: %u",passes);
+    return 0;
+}
 // --find-clock [--seconds=N] [--radius=M] [--actors=N] (2026-11-20): solo,
 // firing-range-friendly render-time hunt. The live-match --watch-visible run
 // showed no clock-like float in mesh+0x100..0xC00, so this mode stops
@@ -4807,6 +5043,7 @@ static int Usage(){
         "--watch-sound       hunt sound/movement correlates [--seconds=N --players=N --focus=name --csv=off]",
         "--probe-weapon      one-shot weapon-resolution dump (tag + class fallback)",
         "--probe-life        compare the pawn life-tag fallback with the verified PlayerState tag [--seconds=N]",
+        "--probe-movement    look for player position copies fresher than the root [--seconds=N --players=N]",
         "--find-clock        solo render-time hunt: world clock, then fields equal to it [--seconds=N --radius=M --actors=N]",
         "--check-render      validate render stamps vs our camera view [--seconds=N --players=N --focus=name --scenes=f6|off]",
         "--find-keystate    locate the win32k async-key array (target-PC keybinds)",
@@ -4866,6 +5103,7 @@ int main(int argc,char** argv){
     if(argc>1&&std::string_view(argv[1])=="--verify-downed") return VerifyDownedMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--watch-visible") return WatchVisibleMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--watch-sound") return WatchSoundMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--probe-movement") return ProbeMovementMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--probe-weapon") return ProbeWeaponMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--probe-life") return ProbeLifeMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--find-clock") return FindClockMode(argc,argv);
