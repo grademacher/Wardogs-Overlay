@@ -5,6 +5,7 @@
 // which looks up the type of each actor once and the name of each type once;
 // the motion reader then reads each indexed actor's position every frame.
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -41,10 +42,25 @@ struct ProjectileEntry {std::uint64_t actor{},root{};ProjectileKind kind{};};
 struct ProjectileIndex {std::uint64_t world{};std::vector<ProjectileEntry> entries;};
 // Address of the root's world-space position (Transform translation).
 inline std::uint64_t ProjectilePositionAddress(const ProjectileEntry& e){return e.root+Offsets::ProjectileWorldTransform+offsetof(Transform,translation);}
-inline constexpr double ProjectilePlausibleCm=300*100.;
-inline bool ProjectileActive(Vector position,Vector local){
+// Farther than this is a bad read, not a projectile. Shells climb 250-500 m
+// (capture 2026-12-10), so they get a wider limit: the 300 m one would hide a
+// shell aimed at the player until its last ~5 s of flight.
+inline constexpr double ProjectilePlausibleCm=300*100.,ShellPlausibleCm=3000*100.;
+inline bool ProjectileActive(Vector position,Vector local,ProjectileKind kind=ProjectileKind::Grenade){
     if(!position.Valid()||(position.x==0&&position.y==0&&position.z==0))return false;
-    return (position-local).Length()<=ProjectilePlausibleCm;
+    return (position-local).Length()<=(kind==ProjectileKind::MortarShell?ShellPlausibleCm:ProjectilePlausibleCm);
+}
+// A ring on flat ground as screen segments {ax,ay,bx,by}, clipped at the
+// camera's near plane and the viewport: a shell landing beside the player
+// still gets the part of its ring in view.
+inline std::vector<std::array<double,4>> GroundRing(const ProjectionContext& projection,Vector center,double radius,int points=32){
+    std::vector<std::array<double,4>> out;
+    auto at=[&](int i){const double a=2*3.14159265358979*i/points;return Vector{center.x+radius*std::cos(a),center.y+radius*std::sin(a),center.z};};
+    for(int i=0;i<points;++i){
+        std::array<double,4> s{};
+        if(projection.ProjectSegment(at(i),at(i+1),s[0],s[1],s[2],s[3]))out.push_back(s);
+    }
+    return out;
 }
 
 class ProjectileIndexer {
@@ -91,6 +107,9 @@ public:
         for(const auto a:actors)if(a&&!seen_.contains(a))out.push_back(a);
         return out;
     }
+    // Forget everything (the index was withdrawn): the next Update rebuilds
+    // and reports a change.
+    void Reset(){seen_.clear();types_.clear();index_={};}
     const ProjectileIndex& Index() const {return index_;}
     std::size_t NameLookups() const {return nameLookups_;}
     // Projectile-looking type names that matched no row since the last call.

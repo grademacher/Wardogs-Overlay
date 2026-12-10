@@ -106,6 +106,15 @@ inline void ProjectileIndexChecks(){
         ix.Update(1,one,typeOf,rootOf,nameOf);reset();
         Expect(ix.Update(2,one,typeOf,rootOf,nameOf)&&nameCalls==1&&typeCalls==1&&ix.Index().world==2&&ix.Index().entries.size()==1,"IndexerResetsOnWorldChange: caches kept across worlds");
     }
+    {   // IndexerRepublishesAfterReset: after the ESP toggles off (index
+        // withdrawn), the next pass rebuilds and reports a change even when no
+        // projectile came or went (C4 on a vehicle stays for minutes).
+        ProjectileIndexer ix;std::vector<std::uint64_t> one{0x9000};
+        ix.Update(1,one,typeOf,rootOf,nameOf);
+        Expect(!ix.Update(1,one,typeOf,rootOf,nameOf),"IndexerRepublishesAfterReset: unchanged pass reported a change");
+        ix.Reset();
+        Expect(ix.Update(1,one,typeOf,rootOf,nameOf)&&ix.Index().entries.size()==1,"IndexerRepublishesAfterReset: no change reported after reset");
+    }
     {   // UnseenListsOnlyNewActors: what the index thread batch-reads.
         ProjectileIndexer ix;std::vector<std::uint64_t> two{0x9000,0xC000};typeOfActor[0xC000]=0x40;
         Expect(ix.Unseen(two)==two,"UnseenListsOnlyNewActors: fresh indexer hides actors");
@@ -125,6 +134,21 @@ inline void ProjectileIndexChecks(){
         Expect(!ProjectileActive({1000+1.37e6,2000,300},local),"ActiveFilter: 13.7 km object accepted");
         Expect(!ProjectileActive({0,0,0},local),"ActiveFilter: 0,0,0 accepted");
         Expect(!ProjectileActive({std::numeric_limits<double>::quiet_NaN(),0,0},local),"ActiveFilter: NaN accepted");
+        // Shells fly 250-500 m up: a shell 400 m above the player is live.
+        Expect(ProjectileActive({1000,2000,300+40000},local,ProjectileKind::MortarShell),"ActiveFilter: shell 400 m up rejected");
+        Expect(!ProjectileActive({1000,2000,300+40000},local,ProjectileKind::Grenade),"ActiveFilter: grenade 400 m away accepted");
+        Expect(!ProjectileActive({1000+1.37e6,2000,300},local,ProjectileKind::MortarShell),"ActiveFilter: shell 13.7 km away accepted");
+    }
+    {   // GroundRingClipsAtCamera: impact 2 m in front of and below a player
+        // looking ahead - part of the ring is behind the camera.
+        Camera camera;camera.location={0,0,170};camera.rotation={-10,0,0};camera.fov=90;
+        const ProjectionContext projection(camera,1920,1080);
+        const auto ring=GroundRing(projection,{200,0,0},500);
+        Expect(!ring.empty(),"GroundRingClipsAtCamera: no ring for a shell landing at the player's feet");
+        for(const auto& s:ring)for(double v:{s[0],s[2]})Expect(v>=-1&&v<=1921,"GroundRingClipsAtCamera: segment leaves the screen horizontally");
+        for(const auto& s:ring)for(double v:{s[1],s[3]})Expect(v>=-1&&v<=1081,"GroundRingClipsAtCamera: segment leaves the screen vertically");
+        camera.rotation={-10,180,0};
+        Expect(GroundRing(ProjectionContext(camera,1920,1080),{50000,0,0},500).empty(),"GroundRingClipsAtCamera: ring behind the camera drawn");
     }
     std::cout<<"PASS: projectile index marks frag, Molotov, C4 and mortar shells only, looks each actor and type up once, retries failed reads, drops removed actors, resets per world, reports unmatched explosive names; active filter rejects far, zero and invalid positions\n";
 }

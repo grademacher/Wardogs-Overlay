@@ -775,7 +775,7 @@ public:
         if(projectiles&&projectiles->world==seed.world)
             for(const auto& e:projectiles->entries){
                 Vector position{};
-                if(Read(ProjectilePositionAddress(e),position)&&ProjectileActive(position,frame.local.position))
+                if(Read(ProjectilePositionAddress(e),position)&&ProjectileActive(position,frame.local.position,e.kind))
                     frame.projectiles.push_back({e.actor,e.kind,position});
             }
         frame.status="Wardogs motion stream";return frame;

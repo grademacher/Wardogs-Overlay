@@ -343,6 +343,11 @@ static void Worker() {
                 return true;
             };
             Wardogs::ShellTracker shells;
+            // Per-projectile log (live check): first sighting, a shell's
+            // prediction every 0.5 s, and the end (a shell's last position
+            // against its last prediction = the impact error).
+            struct Seen {Wardogs::ProjectileKind kind{};double first{},lastPrediction{-1};Wardogs::Vector last{},predicted{};bool hasPrediction{};double secondsLeft{};};
+            std::unordered_map<std::uint64_t,Seen> seenProjectiles;
             while(running){
                 const auto trigger=readChannel.WaitTrigger(.1);
                 if(!trigger){if(!housekeeping())break;continue;}
@@ -371,6 +376,32 @@ static void Worker() {
                 if(frame.valid&&opts.esp&&opts.mortars)
                     frame.shellImpacts=shells.Update(frame.projectiles,frame.captureTime>0?frame.captureTime:Seconds(),frame.local.position.z-Wardogs::Offsets::PlayerFeetDrop);
                 else shells.Clear();
+                if(frame.valid){
+                    const auto at=frame.captureTime>0?frame.captureTime:Seconds();
+                    auto meters=[&](Wardogs::Vector p){return (p-frame.local.position).Length()/100.;};
+                    for(const auto& p:frame.projectiles){
+                        auto [it,isNew]=seenProjectiles.try_emplace(p.actor);
+                        if(isNew){it->second.kind=p.kind;it->second.first=at;
+                            Log("Projectile %llx: %s first seen %.0f m away",(unsigned long long)p.actor,p.kind==Wardogs::ProjectileKind::MortarShell?"shell":"grenade",meters(p.position));}
+                        it->second.last=p.position;
+                    }
+                    for(const auto& i:frame.shellImpacts){
+                        auto it=seenProjectiles.find(i.actor);if(it==seenProjectiles.end())continue;
+                        it->second.predicted=i.point;it->second.hasPrediction=true;it->second.secondsLeft=i.secondsLeft;
+                        if(at-it->second.lastPrediction>=.5){it->second.lastPrediction=at;
+                            Log("Projectile %llx: shell landing predicted %.0f m from you in %.1f s",(unsigned long long)i.actor,std::hypot(i.point.x-frame.local.position.x,i.point.y-frame.local.position.y)/100.,i.secondsLeft);}
+                    }
+                    for(auto it=seenProjectiles.begin();it!=seenProjectiles.end();){
+                        const bool present=std::any_of(frame.projectiles.begin(),frame.projectiles.end(),[&](const auto& p){return p.actor==it->first;});
+                        if(present){++it;continue;}
+                        const auto& e=it->second;
+                        if(e.kind==Wardogs::ProjectileKind::MortarShell)
+                            Log("Projectile %llx: shell gone after %.1f s, last seen %.0f m from you%s",(unsigned long long)it->first,at-e.first,meters(e.last),
+                                e.hasPrediction?(" | last prediction "+std::to_string(int(std::lround(std::hypot(e.predicted.x-e.last.x,e.predicted.y-e.last.y)/100.)))+" m from its last position, "+std::to_string(e.secondsLeft).substr(0,4)+" s before").c_str():" | never predicted");
+                        else Log("Projectile %llx: grenade gone after %.1f s, last seen %.0f m from you",(unsigned long long)it->first,at-e.first,meters(e.last));
+                        it=seenProjectiles.erase(it);
+                    }
+                }
                 const auto now=Seconds();
                 if(seed&&seed->valid&&motionStatus!=frame.status){motionStatus=frame.status;Log("Motion: %s",motionStatus.c_str());}
                 if((rosterOverdue||frame.resetVisual||frame.identityRejects||frame.lifeRejects)&&now-lastRescan>=2){rescan=true;lastRescan=now;}
@@ -494,7 +525,7 @@ static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
     while(running&&!stop.stop_requested()){
         const auto opts=GetSettings();
         if(!opts.esp||(!opts.grenades&&!opts.mortars)){
-            level=0;statusText.clear();publish(nullptr);
+            level=0;indexer.Reset();statusText.clear();publish(nullptr);
             std::this_thread::sleep_for(std::chrono::milliseconds(200));continue;
         }
         std::shared_ptr<const Wardogs::Frame> seed;{std::lock_guard lock(stateMutex);seed=discovery;}
@@ -518,7 +549,7 @@ static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
             if(!reader.ReadRaw(arr.data,actors.data(),take*8))actors.clear();
         }
         if(actors.empty()){
-            if(++listMisses>=5){level=0;publish(nullptr);}
+            if(++listMisses>=5){level=0;indexer.Reset();publish(nullptr);}
             std::this_thread::sleep_for(std::chrono::milliseconds(200));continue;
         }
         listMisses=0;std::erase(actors,0ull);
@@ -897,21 +928,19 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
      if(opts.mortars)for(const auto& impact:frame.shellImpacts){
         const Wardogs::Vector d=impact.point-frame.local.position;
         if(std::hypot(d.x,d.y)/100.>opts.mortarRadius)continue;
-        // Ground ring, 5 m radius, projected point by point; drawn only when
-        // every point is in front of the camera.
-        constexpr int Points=32;constexpr double Radius=500;
-        ImVec2 ring[Points];int shown=0;
-        for(int i=0;i<Points;++i){
-            const double a=2*3.14159265358979*i/Points;double x{},y{};
-            if(!projection.Project({impact.point.x+Radius*std::cos(a),impact.point.y+Radius*std::sin(a),impact.point.z},x,y))break;
-            ring[shown++]={float(x),float(y)};
-        }
-        if(shown==Points){
-            draw->AddPolyline(ring,Points,outline,ImDrawFlags_Closed,4.f*scale);
-            draw->AddPolyline(ring,Points,mortar,ImDrawFlags_Closed,2.f*scale);
-        }
+        // Ground ring, 5 m radius, clipped to the screen.
+        const auto ring=Wardogs::GroundRing(projection,impact.point,500);
+        for(const auto& g:ring)draw->AddLine({float(g[0]),float(g[1])},{float(g[2]),float(g[3])},outline,4.f*scale);
+        for(const auto& g:ring)draw->AddLine({float(g[0]),float(g[1])},{float(g[2]),float(g[3])},mortar,2.f*scale);
         double x{},y{};
-        if(!projection.Project(impact.point,x,y)||!onScreen(x,y))continue;
+        if(!projection.Project(impact.point,x,y)||!onScreen(x,y)){
+            // Landing on or right beside the player: the centre is out of view,
+            // so the countdown goes under the crosshair instead.
+            if(std::hypot(d.x,d.y)>1000)continue;
+            char label[24];std::snprintf(label,sizeof(label),"MORTAR %.1f s",impact.secondsLeft);
+            ClearLabel(draw,{width*.5f,height*.5f+60.f*scale},label,mortar,outline,labelSize,compact);
+            continue;
+        }
         draw->AddCircleFilled({float(x),float(y)},3.f*scale,mortar,12);
         char label[16];std::snprintf(label,sizeof(label),"%.1f s",impact.secondsLeft);
         ClearLabel(draw,{float(x),float(y)-labelSize-6.f*scale},label,mortar,outline,labelSize,compact);
