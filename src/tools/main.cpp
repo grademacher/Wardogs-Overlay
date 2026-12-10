@@ -4836,7 +4836,22 @@ static int WatchProjectileClassesMode(int seconds,double radius,const std::vecto
         auto it=typeNames.find(type);
         if(it!=typeNames.end())return it->second;
         std::string name;std::uint32_t id{};
-        if(type&&reader.Read(type+0x18,id)&&id)name=reader.Name(id);
+        // Name reads miss often on a cold pool page (2026-12-10: a placed
+        // claymore's type came back '?' in two runs of three): retry.
+        for(int attempt=0;attempt<5&&name.empty();++attempt){
+            if(attempt)memory.Clear(); // a failed page stays failed until the cache is cleared
+            reader.nameMissHold=0;
+            if(type&&reader.Read(type+0x18,id)&&id)name=reader.Name(id);
+        }
+        if(name.empty()){
+            const auto block=reader.Ptr(base+Wardogs::Offsets::GNames+0x10+std::uint64_t(id>>16)*8);
+            std::uint16_t header{};std::uint8_t first[16]{};
+            const bool headerRead=block&&reader.Read(block+std::uint64_t(id&0xFFFF)*8+8,header);
+            const bool bytesRead=block&&reader.ReadRaw(block+std::uint64_t(id&0xFFFF)*8,first,16);
+            Log("type-name-miss: type 0x%llX id 0x%X (block %u, block ptr 0x%llX, header %s 0x%04X len %d, entry bytes %s %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X)",
+                static_cast<unsigned long long>(type),id,id>>16,static_cast<unsigned long long>(block),headerRead?"read":"unread",header,header>>6,bytesRead?"read":"unread",
+                first[0],first[1],first[2],first[3],first[4],first[5],first[6],first[7],first[8],first[9],first[10],first[11],first[12],first[13],first[14],first[15]);
+        }
         return typeNames.emplace(type,name.empty()?std::string("?"):name).first->second;
     };
     constexpr std::uint64_t PosOffsets[]={0x108,0x320,0x500};
