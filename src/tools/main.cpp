@@ -4831,7 +4831,7 @@ static int WatchProjectileClassesMode(int seconds,double radius,const std::vecto
         if(!reader.ReadRaw(arr.data,out.data(),take*8)){out.clear();return false;}
         std::erase(out,0ull);return true;
     };
-    std::unordered_map<std::uint64_t,std::string> typeNames;
+    std::unordered_map<std::uint64_t,std::string> typeNames;std::unordered_set<std::uint64_t> missLogged;
     auto typeName=[&](std::uint64_t type)->const std::string&{
         auto it=typeNames.find(type);
         if(it!=typeNames.end())return it->second;
@@ -4843,11 +4843,19 @@ static int WatchProjectileClassesMode(int seconds,double radius,const std::vecto
             reader.nameMissHold=0;
             if(type&&reader.Read(type+0x18,id)&&id)name=reader.Name(id);
         }
-        if(name.empty()){
+        if(name.empty()&&!missLogged.count(type)){missLogged.insert(type);
             const auto block=reader.Ptr(base+Wardogs::Offsets::GNames+0x10+std::uint64_t(id>>16)*8);
             std::uint16_t header{};std::uint8_t first[16]{};
             const bool headerRead=block&&reader.Read(block+std::uint64_t(id&0xFFFF)*8+8,header);
             const bool bytesRead=block&&reader.ReadRaw(block+std::uint64_t(id&0xFFFF)*8,first,16);
+            // Is the page in RAM at all? A direct read (paging allowed) and a
+            // virtual-to-physical lookup, apart from the scatter cache.
+            const auto entryVa=block+std::uint64_t(id&0xFFFF)*8;
+            std::uint8_t direct[16]{};DWORD got=0;ULONG64 pa=0;
+            const bool directRead=block&&VMMDLL_MemReadEx(Dma::vmm,Dma::pid,entryVa,direct,16,&got,0)&&got==16;
+            const bool mapped=block&&VMMDLL_MemVirt2Phys(Dma::vmm,Dma::pid,entryVa,&pa);
+            Log("type-name-miss-page: id 0x%X entry 0x%llX direct read %s (len %d) | physical %s 0x%llX",id,static_cast<unsigned long long>(entryVa),
+                directRead?"ok":"failed",directRead?(*reinterpret_cast<std::uint16_t*>(direct+8))>>6:0,mapped?"yes":"no",static_cast<unsigned long long>(pa));
             Log("type-name-miss: type 0x%llX id 0x%X (block %u, block ptr 0x%llX, header %s 0x%04X len %d, entry bytes %s %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X)",
                 static_cast<unsigned long long>(type),id,id>>16,static_cast<unsigned long long>(block),headerRead?"read":"unread",header,header>>6,bytesRead?"read":"unread",
                 first[0],first[1],first[2],first[3],first[4],first[5],first[6],first[7],first[8],first[9],first[10],first[11],first[12],first[13],first[14],first[15]);
@@ -4924,7 +4932,7 @@ static int WatchProjectileClassesMode(int seconds,double radius,const std::vecto
             Log("projectile-present: actor 0x%llX '%s'",static_cast<unsigned long long>(a),nm.c_str());break;}
     }
     const auto deadline=Clock::now()+std::chrono::seconds(seconds);
-    double lastList=Seconds(),lastRoster=Seconds(),lastBeat=0;std::size_t cursor=0;bool f8Held=false;
+    double lastList=Seconds(),lastRoster=Seconds(),lastBeat=0,lastNameRetry=Seconds();std::size_t cursor=0;bool f8Held=false;
     while(running&&Clock::now()<deadline){
         memory.Clear();
         const double now=Seconds();
@@ -4939,7 +4947,18 @@ static int WatchProjectileClassesMode(int seconds,double radius,const std::vecto
             lastList=now;
             if(readList(actors)){
                 std::unordered_set<std::uint64_t> current(actors.begin(),actors.end());
-                for(const auto a:actors)if(!table.count(a)){addActor(a);
+                // Unnamed types are retried when a new actor of that type
+                // appears and every 2 s (2026-12-10: the claymore's name page was
+                // out of RAM; does placing one bring it back?).
+                auto retryName=[&](std::uint64_t type){
+                    auto it=typeNames.find(type);if(it==typeNames.end()||it->second!="?")return;
+                    typeNames.erase(it);
+                    if(const auto& nm=typeName(type);nm!="?")Log("type-name-late: type 0x%llX '%s' readable at t=%.1f",static_cast<unsigned long long>(type),nm.c_str(),now);
+                };
+                if(now-lastNameRetry>=2){lastNameRetry=now;std::vector<std::uint64_t> unnamed;
+                    for(const auto& [t,n]:typeNames)if(n=="?")unnamed.push_back(t);
+                    for(const auto t:unnamed)retryName(t);}
+                for(const auto a:actors)if(!table.count(a)){addActor(a);retryName(table[a].type);
                     const auto& nm=typeName(table[a].type);
                     Log("new-actor: 0x%llX '%s'",static_cast<unsigned long long>(a),nm.c_str());
                     // --track=: follow named types from the moment they appear,

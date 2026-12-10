@@ -27,7 +27,7 @@ inline constexpr std::array<ProjectileType,6> ProjectileTypes{{
     {"B_ThrowableC4_C",ProjectileKind::Grenade},
     {"BP_120x800mm_C",ProjectileKind::MortarShell},
     {"B_AT_Mine_C",ProjectileKind::Mine},   // capture 2026-12-10: static, world position at root+0x210
-    {"B_Claymore_C",ProjectileKind::Mine},  // capture 2026-12-10 (type name; position not yet checked)
+    {"B_Claymore_C",ProjectileKind::Mine},  // capture 2026-12-10: static, world position at root+0x210
 }};
 inline const ProjectileType* ClassifyProjectileType(std::string_view name){
     for(const auto& type:ProjectileTypes)if(name.find(type.pattern)!=std::string_view::npos)return &type;
