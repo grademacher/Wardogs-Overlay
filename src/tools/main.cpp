@@ -4808,12 +4808,17 @@ static int WatchProjectileClassesMode(int seconds,double radius){
     namespace O=Wardogs::Offsets;
     memory.Clear();
     auto frame=reader.Capture(ToolPolicy(false),false,false);
-    if(!frame.valid){Log("ERROR: roster unreadable (enter a match).");return 1;}
+    if(!frame.valid){Log("ERROR: roster unreadable (enter a match or the firing range).");return 1;}
     std::vector<std::uint64_t> pawnList;
     for(const auto& p:frame.players)if(p.pawn)pawnList.push_back(p.pawn);
+    if(frame.local.pawn&&std::find(pawnList.begin(),pawnList.end(),frame.local.pawn)==pawnList.end())pawnList.push_back(frame.local.pawn);
+    // Firing range: only the local pawn (and maybe a few) exists, so accept
+    // the array holding every pawn we know of, up to the usual 3.
+    const int needHits=std::min<int>(3,int(pawnList.size()));
     const auto world=reader.Ptr(base+O::GWorld);
     const auto path=FindActorArray(reader,world,pawnList);
-    if(path.pawnHits<3){Log("ERROR: actor array not found (run --find-actors first).");return 1;}
+    if(needHits<1||path.pawnHits<needHits){Log("ERROR: actor array not found (%d of %d pawns matched).",path.pawnHits,needHits);return 1;}
+    Log("actor array: World+0x%02zX/level+0x%02zX, %d actors, %d of %zu known pawns in it.",path.levelOffset,path.arrayOffset,path.count,path.pawnHits,pawnList.size());
     const auto level=reader.Ptr(world+path.levelOffset);
     Wardogs::Vector localPos=frame.local.position;
     auto readList=[&](std::vector<std::uint64_t>& out){
