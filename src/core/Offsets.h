@@ -56,6 +56,15 @@ namespace Wardogs::Offsets {
     inline constexpr std::uint64_t ProjectilePositionB = 0x0320; // live-verified 2026-11-14: second position copy
     inline constexpr std::uint64_t ProjectilePositionC = 0x0500; // live-verified 2026-11-14 (first match's grenade type): position offset varies by grenade class — try all three
     inline constexpr bool ProjectileOffsetsVerified = true;
+    // Grenade/mortar indicator (capture 2026-12-10, firing range, after that
+    // day's update; research/2026-12-10-projectile-capture.md). Throwables and
+    // mortar shells are new actors per throw/shot, identified by type name.
+    // Position: the root component's world transform (attached C4 keeps a fixed
+    // relative location; the world transform follows what it is stuck to).
+    inline constexpr std::uint64_t ProjectileWorldTransform = 0x0210; // live-verified 2026-12-10 via --watch-projectiles --classes --track: root+0x210 Transform equals the flight path of frag, C4 and BP_120x800mm_C; only valid candidate of 0x1D0/0x1E0/0x210
+    inline constexpr double ShellGravity = 980.;  // cm/s^2; live-fitted 2026-12-10 over three BP_120x800mm_C flights (90-599 m)
+    inline constexpr double ShellDrag = 4e-5;     // 1/cm, quadratic drag a=-k|v|v; live-fitted 2026-12-10 (landing replay error <=7 m at 10 s out)
+    inline constexpr double PlayerFeetDrop = 60.; // cm from the local read position down to the ground; live 2026-12-10 (grenades at rest 57-63 cm below)
     inline constexpr std::uint64_t GameStatePlayerArray = 0x02D0; // SDK 516586: AGameStateBase.PlayerArray (CppSDK\SDK\Engine_classes.hpp:33337)
     inline constexpr std::uint64_t UObjectClass = 0x10;
     inline constexpr std::uint64_t PawnPlayerState = 0x02D8; // SDK 516586: APawn.PlayerState (CppSDK\SDK\Engine_classes.hpp:27833)
