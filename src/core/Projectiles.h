@@ -81,6 +81,7 @@ public:
         if(world!=index_.world){seen_.clear();types_.clear();index_={world,{}};changed=true;}
         std::unordered_set<std::uint64_t> present(actors.begin(),actors.end());
         std::erase_if(seen_,[&](const auto& e){return !present.contains(e.first);});
+        std::unordered_set<std::uint64_t> failedNames; // one name read per type per pass
         const auto before=index_.entries.size();
         std::erase_if(index_.entries,[&](const auto& e){return !present.contains(e.actor);});
         changed|=index_.entries.size()!=before;
@@ -90,8 +91,9 @@ public:
             if(!type)continue; // retried next call
             auto known=types_.find(type);
             if(known==types_.end()){
+                if(failedNames.contains(type))continue;
                 const auto name=nameOf(type);
-                if(name.empty())continue; // name read failed: retried next call
+                if(name.empty()){failedNames.insert(type);continue;} // retried next call
                 ++nameLookups_;
                 const auto* match=ClassifyProjectileType(name);
                 if(!match&&LooksLikeProjectile(name))unmatched_.push_back(name);

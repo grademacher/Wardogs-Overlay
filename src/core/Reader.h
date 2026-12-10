@@ -481,6 +481,9 @@ public:
         }
         return {};
     }
+    // Seconds a failed name read is not retried. The projectile index thread
+    // sets it short: a type it misses must be retried on its next pass.
+    double nameMissHold=30.;
     std::string Name(std::uint32_t id) {
         if(auto it=names_.find(id);it!=names_.end()) return it->second;
         if((id>>16)>8191) return {};
@@ -489,7 +492,7 @@ public:
         // after 30 s so a briefly unreadable pool page can't stick.
         const double now=std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
         if(auto miss=nameMisses_.find(id);miss!=nameMisses_.end()){
-            if(now-miss->second<30.) return {};
+            if(now-miss->second<nameMissHold) return {};
             nameMisses_.erase(miss);
         }
         // A discovered layout preference decodes first; the rest stay as

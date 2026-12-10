@@ -514,6 +514,7 @@ static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
     Dma::FrameMemory memory;
     Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
         [&](const auto& ranges){memory.Prefetch(ranges);});
+    reader.nameMissHold=0.5; // capture 2026-12-10: a placed claymore's type name missed one run in two
     namespace O=Wardogs::Offsets;
     constexpr double ListInterval=0.1,GraceSeconds=20,MineRefresh=2;double lastMineRefresh=0;
     Wardogs::ProjectileIndexer indexer;

@@ -1,6 +1,7 @@
 #pragma once
 // Grenade and mortar indicator: projectile index and mortar impact fit.
 #include "OptimizationChecks.h"
+#include "DiscoveryChecks.h"
 #include "../src/core/Projectiles.h"
 #include "../src/overlay/ShellTracker.h"
 #include <cmath>
@@ -66,6 +67,24 @@ inline void CaptureProjectileChecks(){
     Expect(none.valid&&none.projectiles.empty(),"CaptureReadsProjectilesInSameBatch: projectiles without an index");
     std::cout<<"PASS: capture reads indexed projectile positions in its single batch, keeps only nearby readable ones\n";
 }
+// The index thread retries a failed type-name read on its next pass (100 ms):
+// a grenade type whose first name read fails must not stay unmarked for the
+// reader's default 30 s miss hold (2026-12-10: 46 of 99 names missed in one run).
+inline void NameMissRetryChecks(){
+    using namespace OptimizationTests::Discovery;
+    constexpr std::uint32_t id=77;
+    for(const double hold:{30.,0.}){
+        Memory mem;PutAt(mem,base+Offsets::GNames+Offsets::NamePoolBlocks,nameBlock);
+        Reader reader(base,[&](auto a,auto d,auto n){return mem.Read(a,d,n);});
+        reader.nameMissHold=hold;
+        Expect(reader.Name(id).empty(),"NameMissRetry: unreadable name returned text");
+        PutName(mem,id,"B_Claymore_C");
+        const auto again=reader.Name(id);
+        if(hold>0)Expect(again.empty(),"NameMissRetry: default hold no longer caches misses");
+        else Expect(again=="B_Claymore_C","NameMissRetry: short hold did not retry the name");
+    }
+    std::cout<<"PASS: a failed name read is retried at once when the miss hold is short, held 30 s by default\n";
+}
 inline void ProjectileIndexChecks(){
     {   // ClassifiesKnownTypes
         for(const char* n:{"B_FragGrenade_C","B_Molotov_C","B_ThrowableC4_C"})
@@ -110,6 +129,13 @@ inline void ProjectileIndexChecks(){
         failRoot=true;ix.Update(1,one,typeOf,rootOf,nameOf);failRoot=false;
         Expect(ix.Index().entries.empty(),"IndexerRetriesFailedLookups: indexed without its reads");
         Expect(ix.Update(1,one,typeOf,rootOf,nameOf)&&ix.Index().entries.size()==1&&ix.Index().entries[0].kind==ProjectileKind::MortarShell,"IndexerRetriesFailedLookups: not indexed once reads succeed");
+    }
+    {   // FailedNameReadOncePerPass: 50 actors of a type whose name read
+        // fails cost one name read per pass, not 50.
+        ProjectileIndexer ix;failName=true;reset();ix.Update(1,actors,typeOf,rootOf,nameOf);failName=false;
+        Expect(nameCalls==2,"FailedNameReadOncePerPass: failed type name re-read for every actor");
+        reset();ix.Update(1,actors,typeOf,rootOf,nameOf);
+        Expect(nameCalls==2&&ix.Unseen(actors).empty(),"FailedNameReadOncePerPass: failed types not retried next pass");
     }
     {   // IndexerResetsOnWorldChange
         ProjectileIndexer ix;std::vector<std::uint64_t> one{0x9000};
