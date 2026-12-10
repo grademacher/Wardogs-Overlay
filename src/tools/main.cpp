@@ -27,6 +27,30 @@
 #include "overlay/MotionReader.h"
 // Diagnostics capture everyone: no team filtering, 1000 m range.
 static Wardogs::DrawPolicy ToolPolicy(bool bones){Wardogs::DrawPolicy p;p.bones=bones;p.boneDistance=1000;p.teamCheck=false;p.showDowned=true;p.healthBars=true;return p;}
+// TLB hygiene for every mode (2026-12-09). VMM background refresh is off, so
+// like the overlay (30 s, main.cpp housekeeping) the tools must drop cached
+// address translations themselves: without it a mode that outlives a match is
+// left reading the next match's memory through the old translations and every
+// read fails (live 2026-12-09: --watch-pose stuck on "Local position
+// unavailable" for 6 minutes after a new match). One background thread for all
+// modes; it and every handle close go through Dma::Transfer, so a refresh can
+// never touch a closed handle.
+static void CloseToolDma(){
+    bool closed=false;
+    Dma::Transfer(false,[&]{if(Dma::vmm){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;closed=true;}});
+    if(closed)Log("DMA handle closed.");
+}
+static std::jthread StartTlbRefresher(){
+    return std::jthread([](std::stop_token stop){
+        auto last=std::chrono::steady_clock::now();
+        while(!stop.stop_requested()){
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            if(std::chrono::steady_clock::now()-last<std::chrono::seconds(30))continue;
+            last=std::chrono::steady_clock::now();
+            Dma::Transfer(false,[]{if(Dma::vmm&&Dma::pid)VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_TLB,1);});
+        }
+    });
+}
 // --verify-anchors / --dump-offsets: console-only DMA diagnostics, no overlay.
 // Verifies the global tables, and optionally reflects the live game to check
 // every member offset in Offsets.h. Optional second argument --objects=0x...
@@ -47,7 +71,7 @@ static int DumpMode(bool fullDump,int argc,char** argv){
     SetConsoleCtrlHandler(ConsoleControl,TRUE);
     Dma::vmm=OpenDma();
     if(!Dma::vmm)return 1;
-    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    struct CloseVmm {~CloseVmm(){CloseToolDma();}} close;
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
@@ -161,7 +185,7 @@ static int ProbeMode(int argc,char** argv){
     SetConsoleCtrlHandler(ConsoleControl,TRUE);
     Dma::vmm=OpenDma();
     if(!Dma::vmm)return 1;
-    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    struct CloseVmm {~CloseVmm(){CloseToolDma();}} close;
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
@@ -206,7 +230,7 @@ static int ProbeAddrMode(int argc,char** argv){
     SetConsoleCtrlHandler(ConsoleControl,TRUE);
     Dma::vmm=OpenDma();
     if(!Dma::vmm)return 1;
-    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    struct CloseVmm {~CloseVmm(){CloseToolDma();}} close;
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
@@ -250,7 +274,7 @@ static int ProbeObjMode(int argc,char** argv){
     SetConsoleCtrlHandler(ConsoleControl,TRUE);
     Dma::vmm=OpenDma();
     if(!Dma::vmm)return 1;
-    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    struct CloseVmm {~CloseVmm(){CloseToolDma();}} close;
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
@@ -319,7 +343,7 @@ static int ScanBlocksMode(int argc,char** argv){
     SetConsoleCtrlHandler(ConsoleControl,TRUE);
     Dma::vmm=OpenDma();
     if(!Dma::vmm)return 1;
-    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    struct CloseVmm {~CloseVmm(){CloseToolDma();}} close;
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
@@ -417,7 +441,7 @@ static int FindPoolMode(int argc,char** argv){
     SetConsoleCtrlHandler(ConsoleControl,TRUE);
     Dma::vmm=OpenDma();
     if(!Dma::vmm)return 1;
-    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    struct CloseVmm {~CloseVmm(){CloseToolDma();}} close;
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
@@ -520,7 +544,7 @@ static int VadScanMode(int argc,char** argv){
     SetConsoleCtrlHandler(ConsoleControl,TRUE);
     Dma::vmm=OpenDma();
     if(!Dma::vmm)return 1;
-    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    struct CloseVmm {~CloseVmm(){CloseToolDma();}} close;
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
@@ -758,7 +782,7 @@ static int FindRefsMode(int argc,char** argv){
     SetConsoleCtrlHandler(ConsoleControl,TRUE);
     Dma::vmm=OpenDma();
     if(!Dma::vmm)return 1;
-    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    struct CloseVmm {~CloseVmm(){CloseToolDma();}} close;
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
@@ -890,7 +914,7 @@ static int FindPatternMode(int argc,char** argv){
     SetConsoleCtrlHandler(ConsoleControl,TRUE);
     Dma::vmm=OpenDma();
     if(!Dma::vmm)return 1;
-    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    struct CloseVmm {~CloseVmm(){CloseToolDma();}} close;
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
@@ -1011,7 +1035,7 @@ static int NameTestMode(int argc,char** argv){
     SetConsoleCtrlHandler(ConsoleControl,TRUE);
     Dma::vmm=OpenDma();
     if(!Dma::vmm)return 1;
-    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    struct CloseVmm {~CloseVmm(){CloseToolDma();}} close;
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
@@ -1109,7 +1133,7 @@ static int WalkPoolMode(int argc,char** argv){
     SetConsoleCtrlHandler(ConsoleControl,TRUE);
     Dma::vmm=OpenDma();
     if(!Dma::vmm)return 1;
-    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    struct CloseVmm {~CloseVmm(){CloseToolDma();}} close;
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
@@ -1186,7 +1210,7 @@ static int DumpVadsMode(int argc,char** argv){
     SetConsoleCtrlHandler(ConsoleControl,TRUE);
     Dma::vmm=OpenDma();
     if(!Dma::vmm)return 1;
-    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    struct CloseVmm {~CloseVmm(){CloseToolDma();}} close;
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
@@ -1241,7 +1265,7 @@ static int FindCompPoolMode(int argc,char** argv){
     SetConsoleCtrlHandler(ConsoleControl,TRUE);
     Dma::vmm=OpenDma();
     if(!Dma::vmm)return 1;
-    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    struct CloseVmm {~CloseVmm(){CloseToolDma();}} close;
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
@@ -1324,7 +1348,7 @@ static int FindNameBlocksMode(int argc,char** argv){
     SetConsoleCtrlHandler(ConsoleControl,TRUE);
     Dma::vmm=OpenDma();
     if(!Dma::vmm)return 1;
-    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    struct CloseVmm {~CloseVmm(){CloseToolDma();}} close;
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
@@ -1422,7 +1446,7 @@ static int FindTeamsMode(int argc,char** argv){
     SetConsoleCtrlHandler(ConsoleControl,TRUE);
     Dma::vmm=OpenDma();
     if(!Dma::vmm)return 1;
-    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    struct CloseVmm {~CloseVmm(){CloseToolDma();}} close;
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
@@ -1630,7 +1654,7 @@ static int WatchHealthMode(int argc,char** argv){
     SetConsoleCtrlHandler(ConsoleControl,TRUE);
     Dma::vmm=OpenDma();
     if(!Dma::vmm)return 1;
-    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    struct CloseVmm {~CloseVmm(){CloseToolDma();}} close;
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
@@ -1715,7 +1739,7 @@ static int DumpFactionsMode(int argc,char** argv){
     SetConsoleCtrlHandler(ConsoleControl,TRUE);
     Dma::vmm=OpenDma();
     if(!Dma::vmm)return 1;
-    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    struct CloseVmm {~CloseVmm(){CloseToolDma();}} close;
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
@@ -1792,7 +1816,7 @@ static int DumpBonesMode(int argc,char** argv){
     SetConsoleCtrlHandler(ConsoleControl,TRUE);
     Dma::vmm=OpenDma();
     if(!Dma::vmm)return 1;
-    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    struct CloseVmm {~CloseVmm(){CloseToolDma();}} close;
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
@@ -1903,7 +1927,7 @@ static int DumpSkeletonsMode(int argc,char** argv){
     SetConsoleCtrlHandler(ConsoleControl,TRUE);
     Dma::vmm=OpenDma();
     if(!Dma::vmm)return 1;
-    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    struct CloseVmm {~CloseVmm(){CloseToolDma();}} close;
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
@@ -2005,7 +2029,7 @@ static int DumpSkeletonsMode(int argc,char** argv){
 static int ProbeHealthMode(int argc,char** argv){
     Dma::vmm=OpenDma();
     if(!Dma::vmm)return 1;
-    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    struct CloseVmm {~CloseVmm(){CloseToolDma();}} close;
     std::uint64_t base{};
     for(int tries=0;tries<300&&!base;++tries){
         DWORD pid{};
@@ -2115,7 +2139,7 @@ static int WatchLifeMode(int argc,char** argv){
     SetConsoleCtrlHandler(ConsoleControl,TRUE);
     Dma::vmm=OpenDma();
     if(!Dma::vmm)return 1;
-    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    struct CloseVmm {~CloseVmm(){CloseToolDma();}} close;
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
@@ -2240,7 +2264,7 @@ static FILE* OpenCsv(const char* mode){
     return f;
 }
 struct CsvFile {FILE* f=nullptr;~CsvFile(){if(f)std::fclose(f);}};
-struct VmmCloser {~VmmCloser(){if(Dma::vmm){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}}};
+struct VmmCloser {~VmmCloser(){CloseToolDma();}};
 
 // --watch-visible: hunt for UPrimitiveComponent render-time fields, the offsets
 // behind a visibility check (a mesh that rendered recently is on someone's
@@ -3510,6 +3534,387 @@ static int CheckRenderMode(int argc,char** argv){
 // every change, then tallies (PlayerState tag | pawn+0x80C) pairs. Verdict:
 // the fallback is real only if pawn+0x80C decodes to the SAME vitality tag
 // as the PlayerState in every state seen (alive, critical, dead).
+// --life-tags [--index=0x<id>] [--radius=N]: decode the name ids around a
+// vitality tag id and list every State.Player.Vitality.* name found. Works
+// from the main menu (the name pool is loaded before any match). Confirms the
+// overlay's neighbor search (Reader::LearnLifeNeighbors, +-64 ids) reaches the
+// Critical and Dead tags from the Alive one on this build.
+static int LifeTagsMode(int argc,char** argv){
+    std::uint32_t center=0x21E69,radius=512;
+    for(int i=2;i<argc;++i){
+        const std::string_view a(argv[i]);
+        if(a.starts_with("--index="))center=static_cast<std::uint32_t>(std::strtoull(argv[i]+8,nullptr,0));
+        if(a.starts_with("--radius="))radius=static_cast<std::uint32_t>(std::strtoul(argv[i]+9,nullptr,0));
+    }
+    VmmCloser closer;
+    const std::uint64_t base=AttachGame();
+    if(!base)return 1;
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);});
+    const std::uint32_t block=center&~0xFFFFu,low=center&0xFFFF;
+    const std::uint32_t first=low>radius?low-radius:0,last=std::min<std::uint32_t>(low+radius,0xFFFF);
+    Log("Decoding name ids 0x%X..0x%X around 0x%X.",block|first,block|last,center);
+    std::map<std::string,std::uint32_t> found;int decoded=0;
+    for(std::uint32_t offset=first;offset<=last&&running;++offset){
+        const std::uint32_t id=block|offset;
+        const auto name=reader.Name(id);
+        if(name.empty())continue;
+        ++decoded;
+        if(name.starts_with("State.Player.Vitality")){found[name]=id;Log("  0x%X  %s  (%+d from 0x%X)",id,name.c_str(),int(id)-int(center),center);}
+    }
+    Log("%d of %u ids decoded to a name.",decoded,last-first+1);
+    const char* wanted[]={"State.Player.Vitality.Alive","State.Player.Vitality.Critical","State.Player.Vitality.Dead"};
+    bool all=true;
+    for(auto name:wanted)if(!found.contains(name)){all=false;Log("MISSING: %s within +-%u of 0x%X",name,radius,center);}
+    if(all){
+        const auto alive=found[wanted[0]];
+        const auto reach=std::max(std::abs(int(found[wanted[1]])-int(alive)),std::abs(int(found[wanted[2]])-int(alive)));
+        Log("%s: Critical and Dead are within %d ids of Alive (overlay searches +-64).",reach<=64?"PASS":"FAIL",reach);
+        return reach<=64?0:2;
+    }
+    return 2;
+}
+
+// --watch-pose [--seconds=N] [--players=N] [--range=M]: the downed-skeleton
+// snap-back hunt (roadmap Bugs). The overlay poses each player from the first
+// plausible bone array among mesh+0xA18/0x630/0x620 (0x620/0x630 look like a
+// double-buffered pair). This samples all three side by side on the nearest
+// players at ~60 Hz and reports, per array: how often it is readable, how often
+// its pelvis changes, its data-pointer swaps, whether it disagrees with the
+// others, and whether it shows an upright pose (head over pelvis) in each life
+// state. A downed player whose array still shows an upright pose is the stale
+// standing skeleton. Any life-tag change (a down, revive or death) is logged as
+// an event with all three arrays at 10 Hz for 3 s. Works on alive players too:
+// an array that stalls while the others move is suspect without anyone downed.
+static int WatchPoseMode(int argc,char** argv){
+    int seconds=180,maxPlayers=6;double range=150;
+    for(int i=2;i<argc;++i){
+        const std::string_view a(argv[i]);
+        if(a.starts_with("--seconds="))seconds=std::atoi(argv[i]+10);
+        if(a.starts_with("--players="))maxPlayers=std::max(1,std::atoi(argv[i]+10));
+        if(a.starts_with("--range="))range=std::atof(argv[i]+8);
+    }
+    VmmCloser closer;
+    const std::uint64_t base=AttachGame();
+    if(!base)return 1;
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
+        [&](const auto& ranges){memory.Prefetch(ranges);});
+    constexpr std::array<std::uint64_t,3> offsets{0xA18,0x630,0x620};
+    constexpr const char* lifeNames[]={"alive","downed","dead","unknown"};
+    struct Copy {std::uint64_t data{};int count{};Wardogs::Vector pelvisLocal{},headLocal{},pelvis{},head{};bool ok{},reference{};const char* why="";double distance{};};
+    struct Stat {
+        long samples{},ok{},changed{},frozen{},pointerSwaps{},upright{},flat{},divergent{},reference{};
+        double headOverPelvis{};
+    };
+    struct Track {
+        Wardogs::Player p;int pelvis=-1,head=-1;bool haveRoot{};Wardogs::Vector lastRoot{};
+        std::array<Copy,3> last{};std::uint32_t lifeId{};int lifeKind=-1;
+        std::array<std::array<Stat,3>,4> stat{}; // [life kind or 3 unknown][array]
+        std::array<std::map<std::string,long>,3> why{};int firstKind=-1;std::uint64_t firstMesh{};
+        double eventUntil=-1,eventNextLog=0;
+    };
+    std::unordered_map<std::uint64_t,Track> tracks;
+    std::array<std::uint32_t,3> lifeTags{};
+    auto kindOf=[&](std::uint32_t id){for(int k=0;k<3;++k)if(id&&lifeTags[k]==id)return k;return 3;};
+    Log("Watching bone arrays 0xA18 / 0x630 / 0x620 on the %d nearest players within %.0f m for %d s. Life changes are logged as events.",maxPlayers,range,seconds);
+    const double start=Seconds();
+    double nextRoster=0,nextSummary=start+20,lastWait=0;long sampleCount=0;Wardogs::Vector localPos{};
+    auto summary=[&](const char* title){
+        Log("== %s: %ld samples (%.0f/s), %zu players tracked; tag ids alive %x downed %x dead %x",title,sampleCount,sampleCount/std::max(1.,Seconds()-start),tracks.size(),lifeTags[0],lifeTags[1],lifeTags[2]);
+        for(int k=0;k<4;++k){
+            std::array<Stat,3> sum{};
+            for(const auto& [pawn,t]:tracks)for(int o=0;o<3;++o){
+                const auto& s=t.stat[k][o];auto& d=sum[o];
+                d.samples+=s.samples;d.ok+=s.ok;d.changed+=s.changed;d.frozen+=s.frozen;d.pointerSwaps+=s.pointerSwaps;
+                d.upright+=s.upright;d.flat+=s.flat;d.reference+=s.reference;d.divergent+=s.divergent;d.headOverPelvis+=s.headOverPelvis;
+            }
+            if(!sum[0].samples)continue;
+            for(int o=0;o<3;++o){
+                const auto& d=sum[o];
+                Log("  %-7s 0x%03llX: readable %5.1f%% | pelvis changed %5.1f%% of samples, frozen while root moved %ld | pointer swaps %ld | upright %ld flat %ld (head over pelvis avg %.0f cm) | reference pose %ld | >30 cm off the other arrays %ld",
+                    lifeNames[k],static_cast<unsigned long long>(offsets[o]),100.*d.ok/std::max(1L,d.samples),100.*d.changed/std::max(1L,d.ok),d.frozen,d.pointerSwaps,
+                    d.upright,d.flat,d.ok?d.headOverPelvis/d.ok:0.,d.reference,d.divergent);
+            }
+        }
+        for(const auto& [pawn,t]:tracks){
+            std::string text;
+            for(int o=0;o<3;++o){
+                long n=0,ok=0;for(int k=0;k<4;++k){n+=t.stat[k][o].samples;ok+=t.stat[k][o].ok;}
+                char b[96];std::snprintf(b,sizeof b," | 0x%03llX %ld/%ld",static_cast<unsigned long long>(offsets[o]),ok,n);text+=b;
+                for(const auto& [why,count]:t.why[o]){char w[80];std::snprintf(w,sizeof w," %s:%ld",why.c_str(),count);text+=w;}
+            }
+            Log("  player %s (%s, now %s, array 0x%X)%s",t.p.name.empty()?"?":t.p.name.c_str(),lifeNames[t.firstKind<0?3:t.firstKind],lifeNames[t.lifeKind],t.p.motion?t.p.motion->poseOffset:-1,text.c_str());
+        }
+        std::map<int,int> picks;
+        for(const auto& [pawn,t]:tracks)if(t.p.motion)++picks[t.p.motion->poseOffset];
+        std::string text;for(auto [o,n]:picks){char b[48];std::snprintf(b,sizeof b," 0x%X: %d",o,n);text+=b;}
+        Log("  overlay's chosen array per tracked player:%s",text.c_str());
+    };
+    while(running&&Seconds()-start<seconds){
+        const double now=Seconds();
+        if(now>=nextRoster){
+            nextRoster=now+3;
+            memory.Clear();
+            const auto frame=reader.Capture(ToolPolicy(true),true,false);
+            if(!frame.valid){if(now-lastWait>=5){Log("waiting: %s",frame.status.c_str());lastWait=now;}std::this_thread::sleep_for(std::chrono::milliseconds(200));nextRoster=0;continue;}
+            lifeTags=frame.lifeTags;localPos=frame.local.position;
+            std::vector<const Wardogs::Player*> nearby;
+            for(const auto& p:frame.players){
+                if(!p.motion||!p.mesh||p.motion->componentTransform<0)continue;
+                const double d=(p.position-frame.local.position).Length()/100;
+                if(d<=range)nearby.push_back(&p);
+            }
+            std::sort(nearby.begin(),nearby.end(),[&](auto a,auto b){return (a->position-frame.local.position).Length()<(b->position-frame.local.position).Length();});
+            if(int(nearby.size())>maxPlayers)nearby.resize(maxPlayers);
+            std::unordered_set<std::uint64_t> keep;
+            for(auto p:nearby){
+                keep.insert(p->pawn);
+                auto& t=tracks[p->pawn];
+                const bool known=t.p.pawn==p->pawn;
+                if(known&&t.p.mesh&&p->mesh!=t.p.mesh)Log("%s: mesh changed %llx -> %llx (%s)",p->name.c_str(),(unsigned long long)t.p.mesh,(unsigned long long)p->mesh,lifeNames[kindOf(p->lifeId)]);
+                if(!known){t.firstKind=kindOf(p->lifeId);t.firstMesh=p->mesh;}
+                t.p=*p;
+                const auto& sel=p->motion->poseOffset>=0?p->motion->selected:Wardogs::FallbackBones;
+                t.pelvis=sel[5];t.head=sel[0];
+                if(!known){t.lifeId=p->lifeId;t.lifeKind=kindOf(p->lifeId);
+                    Log("tracking %s at %.0f m (%s), overlay array 0x%X",p->name.empty()?"?":p->name.c_str(),(p->position-frame.local.position).Length()/100,lifeNames[t.lifeKind],p->motion->poseOffset);}
+            }
+            for(auto it=tracks.begin();it!=tracks.end();)if(!keep.contains(it->first)&&it->second.eventUntil<now)it->second.p.mesh=0,++it;else ++it;
+        }
+        memory.Clear();
+        std::vector<Wardogs::Reader::Range> ranges;
+        for(auto& [pawn,t]:tracks){
+            if(!t.p.mesh)continue;
+            ranges.push_back({t.p.mesh+std::uint64_t(t.p.motion->componentTransform),sizeof(Wardogs::Transform)});
+            for(auto o:offsets)ranges.push_back({t.p.mesh+o,sizeof(Wardogs::Array)});
+            if(t.p.lifeAddress)ranges.push_back({t.p.lifeAddress,4});
+            if(t.p.motion->root)ranges.push_back({t.p.motion->root,0x280});
+        }
+        memory.Prefetch(ranges);ranges.clear();
+        struct Pending {Track* t;std::array<Wardogs::Array,3> headers{};Wardogs::Transform component{};bool componentOk{};Wardogs::Vector root{};bool rootOk{};std::uint32_t life{};};
+        std::vector<Pending> pending;
+        for(auto& [pawn,t]:tracks){
+            if(!t.p.mesh)continue;
+            Pending q{&t};
+            q.componentOk=reader.Read(t.p.mesh+std::uint64_t(t.p.motion->componentTransform),q.component)&&q.component.Valid();
+            for(int o=0;o<3;++o){
+                reader.Read(t.p.mesh+offsets[o],q.headers[o]);
+                const auto& h=q.headers[o];
+                if(Wardogs::Pointer(h.data)&&h.count>std::max(t.pelvis,t.head)&&h.count<=2048&&h.capacity>=h.count){
+                    ranges.push_back({h.data+std::uint64_t(t.pelvis)*sizeof(Wardogs::Transform),sizeof(Wardogs::Transform)});
+                    ranges.push_back({h.data+std::uint64_t(t.head)*sizeof(Wardogs::Transform),sizeof(Wardogs::Transform)});
+                }
+            }
+            if(t.p.lifeAddress)reader.Read(t.p.lifeAddress,q.life);
+            Wardogs::MotionSource source=*t.p.motion;
+            q.rootOk=reader.Position(t.p.pawn,q.root,&source);
+            pending.push_back(q);
+        }
+        memory.Prefetch(ranges);
+        const double sampleAt=Seconds();
+        for(auto& q:pending){
+            auto& t=*q.t;
+            if(q.life&&q.life!=t.lifeId){
+                const int was=kindOf(t.lifeId),is=kindOf(q.life);
+                Log("EVENT %s: life %s -> %s (tag %x -> %x) at %.0f m from you, overlay array 0x%X",t.p.name.empty()?"?":t.p.name.c_str(),lifeNames[was],lifeNames[is],t.lifeId,q.life,q.rootOk?(q.root-localPos).Length()/100:0.,t.p.motion->poseOffset);
+                t.lifeId=q.life;t.lifeKind=is;t.eventUntil=sampleAt+3;t.eventNextLog=0;
+            }
+            std::array<Copy,3> now{};
+            for(int o=0;o<3;++o){
+                const auto& h=q.headers[o];auto& c=now[o];c.data=h.data;c.count=h.count;
+                if(!q.componentOk){c.why="no component transform";continue;}
+                if(!Wardogs::Pointer(h.data)){c.why=h.count?"null data":"empty header";continue;}
+                if(h.count<=std::max(t.pelvis,t.head)||h.count>2048){c.why="count out of range";continue;}
+                Wardogs::Transform pelvis{},head{};
+                if(!reader.Read(h.data+std::uint64_t(t.pelvis)*sizeof(Wardogs::Transform),pelvis)||!pelvis.Valid()){c.why="pelvis unread/invalid";continue;}
+                if(!reader.Read(h.data+std::uint64_t(t.head)*sizeof(Wardogs::Transform),head)||!head.Valid()){c.why="head unread/invalid";continue;}
+                c.pelvisLocal=pelvis.translation;c.headLocal=head.translation;c.pelvis=q.component.Apply(pelvis.translation);c.head=q.component.Apply(head.translation);
+                if(!c.pelvis.Valid()||!c.head.Valid()){c.why="bad world point";continue;}
+                c.distance=q.rootOk?(c.pelvis-q.root).Length():0;
+                if(c.distance>=400){c.why="pelvis >4 m from root";continue;}
+                c.ok=true;
+                const auto& m=*t.p.motion;
+                c.reference=m.hasReference&&(c.pelvisLocal-m.reference[5]).Length()<=1&&(c.headLocal-m.reference[0]).Length()<=1;
+            }
+            const bool rootMoved=q.rootOk&&t.haveRoot&&(q.root-t.lastRoot).Length()>2;
+            auto& stats=t.stat[t.lifeKind];
+            for(int o=0;o<3;++o){
+                auto& s=stats[o];const auto& c=now[o];const auto& l=t.last[o];
+                ++s.samples;if(!c.ok){++t.why[o][c.why];continue;}++s.ok;
+                if(l.ok&&(c.pelvisLocal-l.pelvisLocal).Length()>.5)++s.changed;
+                else if(l.ok&&rootMoved)++s.frozen;
+                if(l.data&&c.data!=l.data)++s.pointerSwaps;
+                const double dz=c.head.z-c.pelvis.z;s.headOverPelvis+=dz;
+                if(dz>40)++s.upright;else if(dz<25)++s.flat;
+                if(c.reference)++s.reference;
+                for(int other=0;other<3;++other)if(other!=o&&now[other].ok&&(now[other].pelvis-c.pelvis).Length()>30){++s.divergent;break;}
+            }
+            if(t.eventUntil>=sampleAt&&sampleAt>=t.eventNextLog){
+                t.eventNextLog=sampleAt+.1;
+                std::string text;
+                for(int o=0;o<3;++o){
+                    char b[128];const auto& c=now[o];
+                    if(c.ok)std::snprintf(b,sizeof b," | 0x%03llX pelvis %+4.0f head %+4.0f cm vs root%s",static_cast<unsigned long long>(offsets[o]),c.pelvis.z-q.root.z,c.head.z-q.root.z,c.reference?" REFERENCE POSE":t.last[o].data&&c.data!=t.last[o].data?" (swapped)":"");
+                    else std::snprintf(b,sizeof b," | 0x%03llX unreadable: %s (count %d, %.0f cm)",static_cast<unsigned long long>(offsets[o]),c.why,c.count,c.distance);
+                    text+=b;
+                }
+                Log("  %s %+.1f s%s",t.p.name.empty()?"?":t.p.name.c_str(),3-(t.eventUntil-sampleAt),text.c_str());
+            }
+            t.last=now;if(q.rootOk){t.lastRoot=q.root;t.haveRoot=true;}
+        }
+        ++sampleCount;
+        if(Seconds()>=nextSummary){summary("summary");nextSummary=Seconds()+20;}
+        const double spent=Seconds()-now;
+        if(spent<1./60)std::this_thread::sleep_for(std::chrono::duration<double>(1./60-spent));
+    }
+    summary("final");
+    return 0;
+}
+
+// --find-pose-index [--seconds=N] [--players=N] [--range=M]: the downed
+// flicker (roadmap Bugs, live 2026-12-09: about 7% of downed poses on the
+// 0x630 bone array left the pose before by up to 175 cm for one read and came
+// back; alive players almost never). 0x620/0x630 look like the engine's
+// double-buffered component-space transforms, with an index saying which one
+// is current for reading. This samples mesh+0x600..0xC00 and both arrays on
+// the nearest players, keeps every 4-byte field that only ever holds 0 or 1,
+// and counts one-read flickers when the pose is taken from 0x630, from 0x620,
+// or from the array each candidate field points at (0 -> 0x620 or 0 -> 0x630).
+// The current-buffer index is the field whose pick removes the flickers.
+static int FindPoseIndexMode(int argc,char** argv){
+    int seconds=120,maxPlayers=8;double range=150;
+    for(int i=2;i<argc;++i){
+        const std::string_view a(argv[i]);
+        if(a.starts_with("--seconds="))seconds=std::atoi(argv[i]+10);
+        if(a.starts_with("--players="))maxPlayers=std::max(1,std::atoi(argv[i]+10));
+        if(a.starts_with("--range="))range=std::atof(argv[i]+8);
+    }
+    VmmCloser closer;
+    const std::uint64_t base=AttachGame();
+    if(!base)return 1;
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
+        [&](const auto& ranges){memory.Prefetch(ranges);});
+    constexpr std::uint64_t BlockStart=0x600,BlockSize=0x600;constexpr int Fields=int(BlockSize/4);
+    constexpr std::array<std::uint64_t,2> arrays{0x620,0x630};
+    constexpr std::array<int,6> slots{0,5,8,13,16,21};
+    constexpr double FlickerCm=8.;
+    using Pose=std::array<Wardogs::Vector,6>;
+    struct Seen {Pose pose{};bool ok{};};
+    // Choice 0: 0x630, 1: 0x620, then per field f: 2+2f (0 -> 0x620), 3+2f (0 -> 0x630).
+    constexpr int Choices=2+2*Fields;
+    struct Counts {long checked{},flickers{};};
+    std::vector<std::array<Counts,2>> counts(Choices); // [choice][alive, downed]
+    std::vector<bool> binary(Fields,true);std::vector<long> flips(Fields,0);
+    struct Track {Wardogs::Player p;std::array<int,6> bone{};std::vector<std::array<Seen,3>> ring;int filled{};std::vector<std::uint32_t> lastField;bool haveFields{};};
+    std::unordered_map<std::uint64_t,Track> tracks;
+    std::array<std::uint32_t,3> lifeTags{};
+    long samples=0,downedSamples=0;
+    auto gap=[](const Seen& a,const Seen& b){double worst=0;for(int k=0;k<6;++k)worst=std::max(worst,(a.pose[k]-b.pose[k]).Length());return worst;};
+    Log("Looking for the bone-array index on the %d nearest posed players within %.0f m for %d s (mesh+0x%llX..0x%llX, arrays 0x620/0x630).",
+        maxPlayers,range,seconds,(unsigned long long)BlockStart,(unsigned long long)(BlockStart+BlockSize));
+    const double start=Seconds();double nextRoster=0,nextSummary=start+20,lastWait=0;
+    auto summary=[&](const char* title){
+        Log("== %s: %ld player samples (%ld downed), %zu players tracked",title,samples,downedSamples,tracks.size());
+        auto rate=[&](int c,int life){const auto& n=counts[c][life];char b[64];std::snprintf(b,sizeof b,"%ld of %ld (%.2f%%)",n.flickers,n.checked,100.*n.flickers/std::max(1L,n.checked));return std::string(b);};
+        Log("  fixed 0x630: alive %s, downed %s",rate(0,0).c_str(),rate(0,1).c_str());
+        Log("  fixed 0x620: alive %s, downed %s",rate(1,0).c_str(),rate(1,1).c_str());
+        std::vector<int> ranked;
+        for(int f=0;f<Fields;++f)if(binary[f]&&flips[f]>0)for(int m=0;m<2;++m)ranked.push_back(2+2*f+m);
+        auto score=[&](int c){const auto& d=counts[c][1];const auto& a=counts[c][0];
+            return (d.flickers+a.flickers)/double(std::max(1L,d.checked+a.checked));};
+        std::sort(ranked.begin(),ranked.end(),[&](int a,int b){return score(a)<score(b);});
+        int fieldsLeft=0;for(int f=0;f<Fields;++f)fieldsLeft+=binary[f]&&flips[f]>0;
+        Log("  0/1 fields that changed: %d. Best picks (fewest flickers):",fieldsLeft);
+        for(std::size_t k=0;k<ranked.size()&&k<10;++k){
+            const int c=ranked[k],f=(c-2)/2;
+            Log("    mesh+0x%llX (0 -> 0x%X): changed %ld times | alive %s, downed %s",(unsigned long long)(BlockStart+4*f),(c-2)%2?0x630:0x620,flips[f],rate(c,0).c_str(),rate(c,1).c_str());
+        }
+    };
+    while(running&&Seconds()-start<seconds){
+        const double now=Seconds();
+        if(now>=nextRoster){
+            nextRoster=now+3;memory.Clear();
+            const auto frame=reader.Capture(ToolPolicy(true),true,false);
+            if(!frame.valid){if(now-lastWait>=5){Log("waiting: %s",frame.status.c_str());lastWait=now;}std::this_thread::sleep_for(std::chrono::milliseconds(200));nextRoster=0;continue;}
+            lifeTags=frame.lifeTags;
+            std::vector<const Wardogs::Player*> nearby;
+            for(const auto& p:frame.players)if(p.motion&&p.mesh&&p.motion->poseOffset>=0&&p.motion->componentTransform>=0&&!p.dead&&(p.position-frame.local.position).Length()/100<=range)nearby.push_back(&p);
+            // Downed players first: they are the ones that flicker.
+            std::sort(nearby.begin(),nearby.end(),[&](auto a,auto b){
+                const bool da=a->lifeKind==1,db=b->lifeKind==1;if(da!=db)return da;
+                return (a->position-frame.local.position).Length()<(b->position-frame.local.position).Length();});
+            if(int(nearby.size())>maxPlayers)nearby.resize(maxPlayers);
+            std::unordered_set<std::uint64_t> keep;
+            for(auto p:nearby){
+                keep.insert(p->pawn);auto& t=tracks[p->pawn];
+                if(t.p.mesh!=p->mesh){t.ring.assign(Choices,{});t.filled=0;t.haveFields=false;
+                    Log("tracking %s at %.0f m (%s)",p->name.empty()?"?":p->name.c_str(),(p->position-frame.local.position).Length()/100,p->lifeKind==1?"downed":"alive");}
+                t.p=*p;for(int k=0;k<6;++k)t.bone[k]=p->motion->selected[slots[k]];
+            }
+            std::erase_if(tracks,[&](const auto& pair){return !keep.contains(pair.first);});
+        }
+        memory.Clear();
+        std::vector<Wardogs::Reader::Range> ranges;
+        for(auto& [pawn,t]:tracks){ranges.push_back({t.p.mesh+BlockStart,BlockSize});if(t.p.lifeAddress)ranges.push_back({t.p.lifeAddress,4});}
+        memory.Prefetch(ranges);ranges.clear();
+        struct Pending {Track* t;std::vector<std::uint32_t> fields;std::array<Wardogs::Array,2> headers{};bool ok{};std::uint32_t life{};};
+        std::vector<Pending> pending;
+        for(auto& [pawn,t]:tracks){
+            Pending q{&t};q.fields.resize(Fields);
+            if(!reader.ReadRaw(t.p.mesh+BlockStart,q.fields.data(),BlockSize))continue;
+            for(int a=0;a<2;++a)std::memcpy(&q.headers[a],reinterpret_cast<const char*>(q.fields.data())+(arrays[a]-BlockStart),sizeof(Wardogs::Array));
+            if(t.p.lifeAddress)reader.Read(t.p.lifeAddress,q.life);
+            for(int a=0;a<2;++a){const auto& h=q.headers[a];
+                if(!Wardogs::Pointer(h.data)||h.count<10||h.count>2048)continue;
+                for(int k=0;k<6;++k)if(t.bone[k]>=0&&t.bone[k]<h.count)ranges.push_back({h.data+std::uint64_t(t.bone[k])*sizeof(Wardogs::Transform),sizeof(Wardogs::Transform)});}
+            pending.push_back(std::move(q));
+        }
+        memory.Prefetch(ranges);
+        for(auto& q:pending){
+            auto& t=*q.t;
+            std::array<Seen,2> pose{};
+            for(int a=0;a<2;++a){const auto& h=q.headers[a];
+                if(!Wardogs::Pointer(h.data)||h.count<10||h.count>2048)continue;
+                bool all=true;
+                for(int k=0;k<6&&all;++k){Wardogs::Transform bone{};
+                    all=t.bone[k]>=0&&t.bone[k]<h.count&&reader.Read(h.data+std::uint64_t(t.bone[k])*sizeof(Wardogs::Transform),bone)&&bone.Valid();
+                    if(all)pose[a].pose[k]=bone.translation;}
+                pose[a].ok=all;}
+            const int life=q.life&&q.life==lifeTags[1]?1:0;
+            ++samples;if(life)++downedSamples;
+            for(int f=0;f<Fields;++f){
+                const auto v=q.fields[f];
+                if(v>1)binary[f]=false;
+                if(t.haveFields&&v!=t.lastField[f])++flips[f];
+            }
+            t.lastField=q.fields;t.haveFields=true;
+            auto step=[&](int c,const Seen& now){
+                auto& ring=t.ring[c];ring[2]=ring[1];ring[1]=ring[0];ring[0]=now;
+                if(t.filled<2||!ring[0].ok||!ring[1].ok||!ring[2].ok)return;
+                ++counts[c][life].checked;
+                const double out=gap(ring[1],ring[2]),back=gap(ring[0],ring[1]),across=gap(ring[0],ring[2]);
+                if(out>FlickerCm&&back>FlickerCm&&across<.5*std::min(out,back))++counts[c][life].flickers;
+            };
+            // pose[0] is 0x620, pose[1] is 0x630.
+            step(0,pose[1]);step(1,pose[0]);
+            for(int f=0;f<Fields;++f){
+                if(!binary[f])continue;
+                const auto v=q.fields[f];
+                step(2+2*f,pose[v?1:0]);  // 0 -> 0x620
+                step(3+2*f,pose[v?0:1]);  // 0 -> 0x630
+            }
+            t.filled=std::min(t.filled+1,2);
+        }
+        if(Seconds()>=nextSummary){summary("summary");nextSummary=Seconds()+20;}
+        const double spent=Seconds()-now;
+        if(spent<1./120)std::this_thread::sleep_for(std::chrono::duration<double>(1./120-spent));
+    }
+    summary("final");
+    return 0;
+}
+
 static int ProbeLifeMode(int argc,char** argv){
     int seconds=60;
     for(int i=2;i<argc;++i)if(std::string_view(argv[i]).starts_with("--seconds="))seconds=std::atoi(argv[i]+10);
@@ -3582,7 +3987,7 @@ static int ProbeLifeMode(int argc,char** argv){
 static int ProbeWeaponMode(int argc,char** argv){
     const std::uint64_t base=AttachGame();
     if(!base)return 1;
-    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    struct CloseVmm {~CloseVmm(){CloseToolDma();}} close;
     Dma::FrameMemory memory;
     Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
         [&](const auto& ranges){memory.Prefetch(ranges);});
@@ -3627,7 +4032,7 @@ static int FindKeystateMode(int argc,char** argv){
     SetConsoleCtrlHandler(ConsoleControl,TRUE);
     Dma::vmm=OpenDma();
     if(!Dma::vmm)return 1;
-    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    struct CloseVmm {~CloseVmm(){CloseToolDma();}} close;
     std::uint64_t modBase=0;DWORD modSize=0;std::string modName;
     const std::string only=argc>2?argv[2]:""; // e.g. --find-keystate win32kfull.sys
     for(const char* name:{"win32kbase.sys","win32kfull.sys","win32k.sys"}){
@@ -3800,7 +4205,7 @@ static int WatchKeyaddrMode(int argc,char** argv){
     SetConsoleCtrlHandler(ConsoleControl,TRUE);
     Dma::vmm=OpenDma();
     if(!Dma::vmm)return 1;
-    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    struct CloseVmm {~CloseVmm(){CloseToolDma();}} close;
     std::uint64_t modBase=0;
     for(const char* name:{"win32kbase.sys","win32kfull.sys","win32k.sys"}){
         PVMMDLL_MAP_MODULEENTRY entry=nullptr;
@@ -3885,7 +4290,7 @@ static int ReadKernelMode(int argc,char** argv){
     SetConsoleCtrlHandler(ConsoleControl,TRUE);
     Dma::vmm=OpenDma();
     if(!Dma::vmm)return 1;
-    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    struct CloseVmm {~CloseVmm(){CloseToolDma();}} close;
     std::uint64_t modBase=0;
     for(const char* name:{"win32kbase.sys","win32kfull.sys","win32k.sys"}){
         PVMMDLL_MAP_MODULEENTRY entry=nullptr;
@@ -3929,7 +4334,7 @@ static int ReadExportMode(int argc,char** argv){
     SetConsoleCtrlHandler(ConsoleControl,TRUE);
     Dma::vmm=OpenDma();
     if(!Dma::vmm)return 1;
-    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    struct CloseVmm {~CloseVmm(){CloseToolDma();}} close;
     std::uint64_t modBase=0;DWORD modSize=0;
     PVMMDLL_MAP_MODULEENTRY entry=nullptr;
     if(VMMDLL_Map_GetModuleFromNameU(Dma::vmm,4,const_cast<char*>(modWant.c_str()),&entry,0)&&entry){
@@ -3997,7 +4402,7 @@ static int ScanModuleMode(int argc,char** argv){
     SetConsoleCtrlHandler(ConsoleControl,TRUE);
     Dma::vmm=OpenDma();
     if(!Dma::vmm)return 1;
-    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    struct CloseVmm {~CloseVmm(){CloseToolDma();}} close;
     std::uint64_t modBase=0;DWORD modSize=0;
     PVMMDLL_MAP_MODULEENTRY entry=nullptr;
     if(VMMDLL_Map_GetModuleFromNameU(Dma::vmm,4,const_cast<char*>(modWant.c_str()),&entry,0)&&entry){
@@ -4048,7 +4453,7 @@ static int ScanRiprefMode(int argc,char** argv){
     SetConsoleCtrlHandler(ConsoleControl,TRUE);
     Dma::vmm=OpenDma();
     if(!Dma::vmm)return 1;
-    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    struct CloseVmm {~CloseVmm(){CloseToolDma();}} close;
     std::uint64_t modBase=0;DWORD modSize=0;
     PVMMDLL_MAP_MODULEENTRY entry=nullptr;
     if(VMMDLL_Map_GetModuleFromNameU(Dma::vmm,4,const_cast<char*>(modWant.c_str()),&entry,0)&&entry){
@@ -4118,7 +4523,7 @@ static std::uint64_t AttachGame(){
     Log("Game found: PID %lu, module 0x%llX",Dma::pid,static_cast<unsigned long long>(base));
     return base;
 }
-struct VmmGuard {~VmmGuard(){if(Dma::vmm){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}}};
+struct VmmGuard {~VmmGuard(){CloseToolDma();}};
 static std::string LowerStr(std::string s){for(auto& c:s)c=char(std::tolower(static_cast<unsigned char>(c)));return s;}
 // Local PlayerState via the controller chain (same route as --find-teams).
 static std::uint64_t LocalPlayerState(Wardogs::Reader& reader,std::uint64_t world){
@@ -4824,7 +5229,7 @@ static int AnchorsMode(int argc,char** argv){
     SetConsoleCtrlHandler(ConsoleControl,TRUE);
     Dma::vmm=OpenDma();
     if(!Dma::vmm)return 1;
-    struct CloseVmm {~CloseVmm(){VMMDLL_Close(Dma::vmm);Dma::vmm=nullptr;Dma::pid=0;Log("DMA handle closed.");}} close;
+    struct CloseVmm {~CloseVmm(){CloseToolDma();}} close;
     std::uint64_t base{};
     for(int tries=0;running&&tries<300&&!base;++tries){
         DWORD pid{};
@@ -5025,6 +5430,9 @@ static int Usage(){
         "--find-refs=0x<a>   sweep memory for an absolute pointer value",
         "--find-pattern=<hex>[,<hex>]...  sweep VADs for byte patterns",
         "--name-test         validate pool block 0 [--block0=0x<a>]",
+        "--life-tags         find the vitality tag name ids (menu ok) [--index=0x<id> --radius=N]",
+        "--watch-pose        compare bone arrays 0xA18/0x630/0x620 on nearby players, log life changes [--seconds=N --players=N --range=M]",
+        "--find-pose-index   find the field that says which of the 0x620/0x630 bone arrays is current (downed flicker) [--seconds=N --players=N --range=M]",
         "--walk-pool         parse an FNamePool block chain [--block0=0x<a> --index=0x<N>]",
         "--find-nameblocks   structural FNamePool block hunt",
         "--dump-vads         print every VAD of the game process",
@@ -5076,6 +5484,7 @@ int main(int argc,char** argv){
     if(!Runtime())return 1;
     if(check){Log("Runtime passed; DMA not opened.");return 0;}
     PrepareConsole(L"Wardogs Tools - diagnostics");
+    const auto tlbRefresher=StartTlbRefresher(); // stops and joins when main returns
     if(argc>1&&std::string_view(argv[1])=="--check-dma"){
         auto handle=OpenDma();if(handle){VMMDLL_Close(handle);return 0;}return 1;
     }
@@ -5106,6 +5515,9 @@ int main(int argc,char** argv){
     if(argc>1&&std::string_view(argv[1])=="--probe-movement") return ProbeMovementMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--probe-weapon") return ProbeWeaponMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--probe-life") return ProbeLifeMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--life-tags") return LifeTagsMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--watch-pose") return WatchPoseMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--find-pose-index") return FindPoseIndexMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--find-clock") return FindClockMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--check-render") return CheckRenderMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--find-keystate") return FindKeystateMode(argc,argv);

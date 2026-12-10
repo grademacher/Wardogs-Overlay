@@ -129,7 +129,7 @@ static void SettingsFile(bool save) {
 }
 static void Discover(std::uint64_t base,std::stop_token stop) {
     Dma::transferThreadName="discovery";
-    double lastWeaponReport=Seconds();
+    double lastWeaponReport=Seconds(),lastMissReport=Seconds();
     Dma::FrameMemory memory;
     Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},[&](const auto& ranges){memory.Prefetch(ranges);});
     while(running&&!stop.stop_requested()){
@@ -146,6 +146,20 @@ static void Discover(std::uint64_t base,std::stop_token stop) {
             Log("Weapons: resolved %zu (tag) + %zu/%zu (class fallback) | inventory unavailable %zu | no held item %zu | tag read failed %zu | name unresolved %zu | non-weapon tag %zu",
                 counts[6],counts[7],counts[8],counts[1],counts[2],counts[3],counts[4],counts[5]);
             lastWeaponReport=Seconds();
+        }
+        // Skeleton setups that found no pose, by what each array showed
+        // (2026-12-09: on-screen enemies stayed 'no skeleton setup yet').
+        if(Seconds()-lastMissReport>=15){
+            lastMissReport=Seconds();
+            std::vector<std::pair<int,std::string>> misses;
+            for(const auto& [why,count]:reader.skeletonMisses)misses.push_back({count,why});
+            std::sort(misses.begin(),misses.end(),[](const auto& a,const auto& b){return a.first>b.first;});
+            if(!misses.empty()){
+                std::string text;
+                for(std::size_t k=0;k<misses.size()&&k<6;++k)text+=" | "+std::to_string(misses[k].first)+"x "+misses[k].second;
+                Log("Skeleton setups with no pose (per roster scan and player, what each bone array showed):%s",text.c_str());
+            }
+            reader.skeletonMisses.clear();
         }
         Status(frame.status);
         {
@@ -296,7 +310,7 @@ static void Worker() {
             Wardogs::RawHistory motion;
             const double started=Seconds();
             double lastReport=started,lastProcessCheck=started,lastRescan=0,lastGoodRead=started,lastStallReport=0,lastTlbRefresh=started,lastRead=0;
-            int processMisses=0,reads=0,cleanReads=0,spannedReads=0,unclockedReads=0;std::string motionStatus;
+            int processMisses=0,reads=0,lifeRejectsWindow=0,cleanReads=0,spannedReads=0,unclockedReads=0;std::string motionStatus;
             std::uint64_t captures=0;constexpr std::uint64_t ClockSampleEvery=8;
             Wardogs::Spread readSpread;
             // Recovery checks between reads. False: the game process is gone.
@@ -350,6 +364,7 @@ static void Worker() {
                 if(seed&&seed->valid&&motionStatus!=frame.status){motionStatus=frame.status;Log("Motion: %s",motionStatus.c_str());}
                 if((rosterOverdue||frame.resetVisual||frame.identityRejects||frame.lifeRejects)&&now-lastRescan>=2){rescan=true;lastRescan=now;}
                 const auto count=frame.players.size();const bool fresh=frame.valid;
+                lifeRejectsWindow+=frame.lifeRejects;
                 if(fresh){
                     lastGoodRead=now;++reads;readSpread.Add(readMs);
                     if(sampleClock)switch(Wardogs::ClassifyCapture(memory.clockBefore,memory.clockAfter)){
@@ -380,8 +395,9 @@ static void Worker() {
                     Log("Reader: %d reads (%.0f/s) | read %s | fresh players %zu | discovery %.0f ms | scatter batches %d / descriptors %d / bytes %zu / misses %d | pose cap hits %d | poses built %d of %d wanted, lost to bone-array moves %d | radar-only reads %d (light %d, full %d), skipped %d",
                         reads,reads/window,readSpread.Text("ms").c_str(),count,cost,memory.batches,memory.descriptors,memory.bytes,memory.failures,reader.poseBudgetHits,reader.posesBuilt,reader.posesWanted,reader.poseHeaderMoves,reader.radarOnlyRead,reader.radarOnlyLight,reader.radarOnlyFull,reader.radarOnlySkipped);
                     {const auto& f=reader.poseFailures;
-                     if(f.Total())Log("Skeleton reads not built: %d (header unread %d, header implausible %d, new header %d, no longer wanted %d, component transform %d, too few bones %d) | by distance: under 100 m %d, 100-200 m %d, 200+ m %d",
-                        f.Total(),f.headerUnread,f.headerInvalid,f.headerNew,f.notWanted,f.component,f.bones,f.byDistance[0],f.byDistance[1],f.byDistance[2]);}
+                     if(f.Total())Log("Skeleton reads not built: %d (header unread %d, header implausible %d, new header %d, no longer wanted %d, component transform %d, too few bones %d, reference pose %d [downed %d, other %d]) | by distance: under 100 m %d, 100-200 m %d, 200+ m %d",
+                        f.Total(),f.headerUnread,f.headerInvalid,f.headerNew,f.notWanted,f.component,f.bones,f.reference,f.referenceDowned,f.referenceOther,f.byDistance[0],f.byDistance[1],f.byDistance[2]);
+                     if(f.referenceHeld)Log("Downed reference poses drawn with the last real pose: %d",f.referenceHeld);}
                     {const auto& b=reader.badHeaders;
                      if(b.withCache||b.noCache){
                         std::string text;
@@ -391,9 +407,27 @@ static void Worker() {
                                 (unsigned long long)s.data,s.count,s.capacity,(unsigned long long)s.cachedData,s.cachedCount);
                             text+=one;
                         }
-                        Log("Implausible skeleton headers: %d with a cached array (kept; all-zero, posed from the cached array %d), %d without | next header back to the cached array %d, different %d | first%s",
+                        Log("Implausible skeleton headers: %d with a cached array (kept; empty, drawn with the last real pose or the old array %d), %d without | next header back to the cached array %d, different %d | first%s",
                             b.withCache,b.blankBuilt,b.noCache,b.recovered,b.changed,text.c_str());
                      }}
+                    {const auto& r=reader.referenceSpread;const auto& a=r.buckets[0];const auto& d=r.buckets[1];
+                     if(r.unknown||a[0]+a[1]+a[2]+a[3]+d[0]+d[1]+d[2]+d[3])
+                        Log("Pose vs reference pose (largest head/pelvis/hand/foot gap): alive <1 cm %d, 1-5 %d, 5-20 %d, 20+ %d | downed <1 cm %d, 1-5 %d, 5-20 %d, 20+ %d | no reference pose known %d",
+                            a[0],a[1],a[2],a[3],d[0],d[1],d[2],d[3],r.unknown);}
+                    {const auto& g=reader.blankGap;const auto& a=g.buckets[0];const auto& d=g.buckets[1];
+                     if(g.noLastPose||a[0]+a[1]+a[2]+a[3]+d[0]+d[1]+d[2]+d[3])
+                        Log("Empty skeleton headers, old array vs last real pose (largest head/pelvis/hand/foot gap; the last real pose is drawn): alive <1 cm %d, 1-5 %d, 5-20 %d, 20+ %d | downed <1 cm %d, 1-5 %d, 5-20 %d, 20+ %d | no real pose yet (old array drawn) %d",
+                            a[0],a[1],a[2],a[3],d[0],d[1],d[2],d[3],g.noLastPose);}
+                    {const auto& f=reader.poseFlicker;
+                     if(f.checked[0]+f.checked[1])
+                        Log("Skeleton flickers (a drawn pose more than %.0f cm off the one before, the next back within half): alive %d of %d poses (empty header %d, an older pose again %d, largest %.0f cm) | downed %d of %d (empty header %d, an older pose again %d, largest %.0f cm)",
+                            Wardogs::MotionReader::FlickerCm,f.flickers[0],f.checked[0],f.blank[0],f.stale[0],f.largest[0],f.flickers[1],f.checked[1],f.blank[1],f.stale[1],f.largest[1]);}
+                    {const auto& b=reader.bufferChoice;
+                     if(b.main+b.other+b.otherNew+b.otherBad+b.indexBad)
+                        Log("Skeleton buffer (the one the game reads this frame): cached array %d, other array %d, other array new (cached array drawn) %d, other array empty or bad (cached array drawn) %d, index unread or not 0/1 %d | named buffer >%.0f cm off the last pose: other buffer within %.0f cm drawn instead alive %d downed %d, both moved alive %d downed %d, far off %d reads in a row (named drawn) %d",
+                            b.main,b.other,b.otherNew,b.otherBad,b.indexBad,Wardogs::MotionReader::BufferJumpCm,Wardogs::MotionReader::BufferStayCm,b.swapped[0],b.swapped[1],b.bothMoved[0],b.bothMoved[1],Wardogs::MotionReader::BufferSwapRun+1,b.runLimit);}
+                    reader.blankGap={};reader.poseFlicker={};reader.bufferChoice={};
+                    reader.referenceSpread={};
                     reader.badHeaders={};
                     reader.poseFailures={};
                     reader.poseBudgetHits=reader.posesBuilt=reader.posesWanted=reader.poseHeaderMoves=reader.radarOnlyRead=reader.radarOnlyLight=reader.radarOnlyFull=reader.radarOnlySkipped=0;
@@ -408,7 +442,12 @@ static void Worker() {
                     if(timed)Log("Read timing (every 8th read): crossed a game frame %.0f%% (within one frame %d, crossed %d, clock unread %d; nothing is dropped)",
                         100.*spannedReads/std::max(1,cleanReads+spannedReads),cleanReads,spannedReads,unclockedReads);
                     Log("Metadata: names %zu/%zu | verified health %zu/%zu | skeletons %zu/%zu (full %zu) | enemies %zu friendlies %zu | squad %zu (guid %zu / array %zu, members %zu)",namedCount,count,healthCount,count,boneCount,count,fullBoneCount,enemyCount,friendlyCount,squadGuidCount+squadArrayCount,squadGuidCount,squadArrayCount,frame.squadMemberStates.size());
-                    reads=cleanReads=spannedReads=unclockedReads=0;readSpread.Clear();lastReport=now;
+                    {// Downed detection health: an unknown life state is drawn as alive.
+                     const auto lifeAlive=countIf([](const auto& p){return p.lifeKind==0;}),lifeDowned=countIf([](const auto& p){return p.lifeKind==1;});
+                     const auto lifeDead=countIf([](const auto& p){return p.lifeKind==2;}),lifeUnknown=countIf([](const auto& p){return p.lifeKind<0;});
+                     Log("Life: alive %zu downed %zu dead %zu unknown %zu (drawn as alive) | tag ids alive %x downed %x dead %x | unrecognized tag reads %d",
+                        lifeAlive,lifeDowned,lifeDead,lifeUnknown,frame.lifeTags[0],frame.lifeTags[1],frame.lifeTags[2],lifeRejectsWindow);}
+                    reads=lifeRejectsWindow=cleanReads=spannedReads=unclockedReads=0;readSpread.Clear();lastReport=now;
                 }
                 const double completedAt=memory.finishedAt>0?memory.finishedAt:now;
                 motion.Push(std::move(frame),completedAt);
@@ -1006,6 +1045,29 @@ static void LogNearbyRadar(const Wardogs::Frame* frame,const Wardogs::RawHistory
             p.retained?1:0,inNewest(p)?0:1,self?1:0);
     }
     if(!nearby)Log("  nobody within %.0f m",Range/100.);
+    // ESP section (2026-12-09 distance markers with no skeleton): every player
+    // the ESP draws, nearest first, with the angle from the view axis and what
+    // the motion reader did about the skeleton on its newest capture.
+    const auto policy=MakePolicy(opts);
+    std::vector<const Wardogs::Player*> esp;
+    for(const auto& p:frame->players)if(Wardogs::PolicyDrawable(*frame,p,policy))esp.push_back(&p);
+    std::sort(esp.begin(),esp.end(),[&](auto a,auto b){return (a->position-local.position).Length()<(b->position-local.position).Length();});
+    constexpr double Rad=3.14159265358979323846/180.;
+    const double pitch=frame->camera.rotation.x*Rad,yaw=frame->camera.rotation.y*Rad;
+    const Wardogs::Vector forward{std::cos(pitch)*std::cos(yaw),std::cos(pitch)*std::sin(yaw),std::sin(pitch)};
+    Log("ESP dump: %zu players drawn (skeletons %s, range %d m, half fov %.0f deg)",esp.size(),policy.bones?"on":"off",opts.range,frame->camera.fov*.5);
+    for(std::size_t k=0;k<esp.size()&&k<30;++k){
+        const auto& p=*esp[k];
+        const auto d=p.position-frame->camera.location;const double length=d.Length();
+        const double angle=length>0?std::acos(std::clamp((forward.x*d.x+forward.y*d.y+forward.z*d.z)/length,-1.,1.))/Rad:0;
+        auto note=p.poseNote;bool fresh=false;
+        if(newest)for(const auto& q:newest->players)if(q.pawn==p.pawn){note=q.poseNote;fresh=true;break;}
+        Log("  %.0f m, %.0f deg off the view axis | %s%s | skeleton drawn %d (%d bones) | newest read: %s%s | skeleton setup %s array 0x%X reference %d | pawn %llx",
+            (p.position-local.position).Length()/100.,angle,p.dead?"dead":p.downed?"downed":"alive",Wardogs::TeamRelation(local,p)==Wardogs::Relation::Enemy?" enemy":"",
+            p.hasBones?1:0,int(std::count(p.boneValid.begin(),p.boneValid.end(),true)),Wardogs::PoseNoteText(note),fresh?"":" (not in the newest read)",
+            p.motion&&p.motion->poseOffset>=0?"yes":"no",p.motion?unsigned(std::max(p.motion->poseOffset,0)):0u,p.motion&&p.motion->hasReference?1:0,
+            static_cast<unsigned long long>(p.pawn));
+    }
 }
 static void DrawRadar(const Wardogs::Frame* frame,const Settings& opts,float width,float height){
     if(!opts.radar)return;

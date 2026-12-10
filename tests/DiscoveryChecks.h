@@ -1,5 +1,6 @@
 #pragma once
 #include "OptimizationChecks.h"
+#include "fixtures/SkeletonTables.h"
 #include <cstring>
 
 // Discovery (Reader::Capture) and pure-logic checks over mock memory.
@@ -321,6 +322,94 @@ inline void DiscoveryChecks() {
         const auto* b3=find(back,three.pawn);
         Check(b3&&b3->hasBones&&b3->motion->poseOffset==a3->motion->poseOffset,"revived player not re-posed with carried offsets");
         PutLifeTag(mem,three,TagDead);
+    }
+    // Downed id known before anyone is downed: the Critical and Dead tag ids
+    // are found by name next to the Alive id, so the first downed player of a
+    // match is recognized by the motion stream instead of drawn as alive
+    // (the downed-skeleton flicker, 2026-11-26 / 2026-12-06).
+    {
+        Reader r(base,[&](auto a,auto d,auto n){return mem.Read(a,d,n);});
+        PutLifeTag(mem,two,TagAlive);PutLifeTag(mem,three,TagAlive);
+        const auto allAlive=r.Capture(TestPolicy(true),false,false);
+        Check(allAlive.valid,"all-alive capture failed");
+        Check(allAlive.lifeTags==std::array<std::uint32_t,3>{TagAlive,TagCritical,TagDead},
+            "critical/dead tag ids must be learned from names near the alive id before anyone is downed");
+        PutLifeTag(mem,two,TagCritical);PutLifeTag(mem,three,TagDead);
+    }
+
+    // Reference pose (downed snap-back, live 2026-12-09). Player 1 gets a real
+    // skeleton asset (the live 356-bone family) whose pose array holds exactly
+    // the reference pose: discovery must not pose it but must keep its bone
+    // setup and reference; once animated it is posed; and when a later scan
+    // cannot build the skeleton, the carried setup keeps the reference pose
+    // (it used to drop it, so the motion stream drew the reference pose).
+    {
+        const auto& bones=SkeletonFixture::Skel356;const int count=int(bones.size());
+        const std::uint64_t asset=0x4D000000,infos=0x4D100000,refPose=0x4D200000,pose=0x4D300000;
+        struct Info {std::uint32_t name,number;std::int32_t parent;};
+        std::vector<Info> table;std::vector<std::uint8_t> local(count*0x60),posed(count*0x60);
+        for(int i=0;i<count;++i){
+            table.push_back({0,0,bones[i].parent});
+            const Vector at{bones[i].x,bones[i].y,bones[i].z};
+            const Vector parent=bones[i].parent>=0?Vector{bones[bones[i].parent].x,bones[bones[i].parent].y,bones[bones[i].parent].z}:Vector{};
+            const auto l=TransformBytes(at-parent);std::memcpy(local.data()+i*0x60,l.data(),0x60);
+            const auto c=TransformBytes(at);std::memcpy(posed.data()+i*0x60,c.data(),0x60);
+        }
+        PutAt(mem,one.mesh+Offsets::SkinnedAsset,asset);
+        PutAt(mem,asset+Offsets::RawRefBoneInfo,Array{infos,count,count});
+        PutRaw(mem,infos,table.data(),table.size()*sizeof(Info));
+        PutAt(mem,asset+Offsets::RawRefBoneInfo+0x10,Array{refPose,count,count});
+        PutRaw(mem,refPose,local.data(),local.size());
+        PutAt(mem,one.mesh+0x630,Array{pose,count,count});
+        PutRaw(mem,pose,posed.data(),posed.size());
+        // The fixture's root bone sits at the origin and the pelvis 105 cm up;
+        // keep every bone within 4 m of the player by placing the mesh at the feet.
+        Reader r(base,[&](auto a,auto d,auto n){return mem.Read(a,d,n);});
+        const auto still=r.Capture(TestPolicy(true),false,false);
+        const auto* s1=find(still,one.pawn);
+        Check(s1&&!s1->hasBones,"reference pose must not be posed in discovery");
+        Check(s1->motion->poseOffset==0x630&&s1->motion->hasReference,"stuck reference pose must still keep the bone setup and reference");
+        {
+            const auto again=r.Capture(TestPolicy(true),false,false);const auto* s2=find(again,one.pawn);
+            Check(s2&&s2->motion->poseOffset==0x630,"a second scan with the pose still stuck must keep the bone setup (not wiped by the carry)");
+            // First seen without a setup (skeletons off), then stuck in the
+            // reference pose: the older scan's empty setup must not win.
+            Reader late(base,[&](auto a,auto d,auto n){return mem.Read(a,d,n);});
+            late.Capture(TestPolicy(false),false,false);
+            const auto stuck=late.Capture(TestPolicy(true),false,false);const auto* s3=find(stuck,one.pawn);
+            Check(s3&&s3->motion->poseOffset==0x630,"a stuck reference pose after a scan without a setup must keep the new bone setup");
+        }
+        Check(IsReferencePose([&]{std::array<Vector,22> a{};for(int slot=0;slot<22;++slot)if(s1->motion->selected[slot]>=0){const auto& b=bones[s1->motion->selected[slot]];a[slot]={b.x,b.y,b.z};}return a;}(),
+            [&]{std::array<bool,22> v{};for(int slot=0;slot<22;++slot)v[slot]=s1->motion->selected[slot]>=0;return v;}(),*s1->motion),"stored reference must equal the asset's reference pose");
+        for(int i=0;i<count;++i){ // animate: lie down (every bone rotated into the ground plane)
+            const auto c=TransformBytes(Vector{bones[i].z*.8,bones[i].y,bones[i].x*.2+20});std::memcpy(posed.data()+i*0x60,c.data(),0x60);
+        }
+        PutRaw(mem,pose,posed.data(),posed.size());
+        const auto moving=r.Capture(TestPolicy(true),false,false);
+        const auto* m1=find(moving,one.pawn);
+        Check(m1&&m1->hasBones&&m1->motion->hasReference,"animated pose must be posed and keep its reference");
+        // Skeleton setup reaches SetupMargin beyond skeleton range for a player
+        // with none yet (posed as soon as it walks into range), not further.
+        {
+            const double meters=(m1->position-moving.local.position).Length()/100;
+            auto at=[&](double boneDistance){Reader fresh(base,[&](auto a,auto d,auto n){return mem.Read(a,d,n);});
+                auto policy=TestPolicy(true);policy.boneDistance=boneDistance;
+                const auto frame=fresh.Capture(policy,false,false);const auto* p=find(frame,one.pawn);
+                return p&&p->motion&&p->motion->poseOffset==0x630;};
+            Check(at(meters-Reader::SetupMargin*.5),"a player just beyond skeleton range must get a skeleton setup");
+            Check(!at(meters-Reader::SetupMargin*1.5),"a player far beyond skeleton range must not get a skeleton setup");
+        }
+        // Skeletons off (F6 hides the ESP): the bone setup is still carried,
+        // so the skeleton is back on the first read after the ESP returns.
+        {
+            const auto off=r.Capture(TestPolicy(false),false,false);const auto* o1=find(off,one.pawn);
+            Check(o1&&o1->motion->poseOffset==0x630&&o1->motion->hasReference,"bone setup must be carried while skeletons are off");
+        }
+        PutAt(mem,one.mesh+0x1D0,std::array<std::uint8_t,0x60>{}); // component transform unreadable: the skeleton cannot be built
+        const auto carried=r.Capture(TestPolicy(true),false,false);
+        const auto* c1=find(carried,one.pawn);
+        Check(c1&&!c1->hasBones&&c1->motion->poseOffset==0x630,"carry must keep the pose offset");
+        Check(c1->motion->hasReference&&std::equal(c1->motion->reference.begin(),c1->motion->reference.end(),m1->motion->reference.begin(),[](Vector a,Vector b){return (a-b).Length()<1e-9;}),"carry must keep the reference pose");
     }
 
     std::cout<<"PASS: discovery capture over mock memory (roster, names, life tags, weapons, squads, bones, retention, faction carry, failure paths, world change)\n";

@@ -11,6 +11,8 @@
 #include <cstring>
 #include <functional>
 #include <string>
+#include <map>
+#include <cstdio>
 #include <unordered_map>
 #include <vector>
 #include <chrono>
@@ -127,7 +129,28 @@ struct MotionSource {
     int rootTransform=-1,componentTransform=-1,poseOffset=-1;
     std::array<int,22> selected{};
     std::vector<int> parents;
+    // Component-space reference (bind) pose of the selected bones, from the
+    // skeleton asset; empty when the asset's reference pose was unreadable.
+    std::array<Vector,22> reference{};bool hasReference=false;
 };
+// A pose array still holding the skeleton's reference pose is not animated:
+// live 2026-12-09 (--watch-pose, ~30 downs) downed players' bone arrays held
+// the standing reference pose for single reads or for seconds, identical to
+// the centimetre across players. Drawn, that is the downed skeleton flashing
+// to a standing one ~1 m up. Real animation never matches the bind pose at
+// head, pelvis, hands and feet together, so require all compared slots within
+// 1 cm (component space) and at least four of them.
+inline constexpr std::array<int,6> ReferenceCheckSlots{0,5,8,13,16,21}; // head, pelvis, foot_l, hand_l, foot_r, hand_r
+inline bool IsReferencePose(const std::array<Vector,22>& componentSpace,const std::array<bool,22>& valid,const MotionSource& source){
+    if(!source.hasReference)return false;
+    int compared=0;
+    for(int slot:ReferenceCheckSlots){
+        if(!valid[slot])continue;
+        if((componentSpace[slot]-source.reference[slot]).Length()>1.)return false;
+        ++compared;
+    }
+    return compared>=4;
+}
 inline constexpr std::array<int,22> FallbackBones{9,7,6,4,2,1,145,146,147,148,10,11,12,22,122,123,124,125,64,65,66,76};
 // Geometric, name-independent semantic bone mapping. Wardogs skeletons share a
 // fixed core (indices 0-9: root..head, a contiguous chain rising to the head);
@@ -227,6 +250,14 @@ inline std::vector<int> RequiredBones(const std::array<int,22>& selected,const s
     std::sort(indices.begin(),indices.end());indices.erase(std::unique(indices.begin(),indices.end()),indices.end());
     return indices;
 }
+// What the motion reader did about a player's skeleton on its latest capture
+// (diagnostics: the F6 ESP dump). BlankHeld: the bone array's header read
+// empty, drawn with the last real pose on the fresh component transform.
+enum class PoseNote : std::uint8_t {None,NotWanted,OffScreen,NoSetup,OverCap,HeaderUnread,HeaderInvalid,HeaderNew,NoLongerWanted,Component,TooFewBones,Reference,Built,BlankHeld,BlankFromArray,ReferenceHeld};
+inline const char* PoseNoteText(PoseNote note){
+    constexpr const char* text[]={"not read","not wanted (range/team/life)","off screen","no skeleton setup yet","over the pose byte cap","header unread","header implausible","new header (bones next read)","no longer wanted","component transform bad","too few bones","reference pose","built","empty header, last pose held","empty header, from the old array","reference pose, last real pose held"};
+    return text[static_cast<int>(note)];
+}
 struct Player {
     std::uint64_t pawn{},state{},mesh{};
     Vector position{};
@@ -251,6 +282,7 @@ struct Player {
     // The motion reader meant to draw this player's skeleton this capture
     // (in range, on screen, alive), whether or not the pose was built.
     bool poseWanted=false;
+    PoseNote poseNote=PoseNote::None;
     // Kept from the previous roster scan because this scan's read of the
     // player failed (Reader::Read retain); diagnostics only.
     bool retained=false;
@@ -488,7 +520,7 @@ public:
         if(!Read(base_+Offsets::GWorld,world)){frame.status="World read unavailable";return frame;}
         if(world&&!Pointer(world)){frame.status="World pointer invalid";return frame;}
         frame.world=world;
-        if(world!=world_) {lifeTags_={};finalDeaths_.clear();previousPlayers_.clear();previousLocal_={};names_.clear();nameMisses_.clear();maps_.clear();world_=world;}
+        if(world!=world_) {lifeTags_={};lifeProbed_.clear();finalDeaths_.clear();previousPlayers_.clear();previousLocal_={};names_.clear();nameMisses_.clear();maps_.clear();world_=world;}
         if(!world) return frame;
 
         auto controller=Controller(world);
@@ -654,13 +686,32 @@ public:
                     CarryFaction(player,old);
                 }
             }
-            if(player.mesh&&WantsPose(frame,player,policy))
-                player.hasBones=Skeleton(player,motion.get());
-            if(bones&&!player.hasBones)if(auto it=previousPlayers_.find(state);it!=previousPlayers_.end()){
+            // Skeleton setup also for players up to SetupMargin beyond skeleton
+            // range that have none yet, so a player walking into range between
+            // roster scans (1.5-5 s apart) is posed at once instead of after
+            // the next scan. A setup is carried to later scans, so this costs
+            // one setup per player.
+            bool hadSetup=false;
+            if(auto it=previousPlayers_.find(state);it!=previousPlayers_.end()){
                 const auto& old=it->second.player;
-                if(old.mesh==player.mesh&&old.motion&&old.motion->root==motion->root&&old.motion->type==motion->type){
+                hadSetup=old.mesh==player.mesh&&old.motion&&old.motion->root==motion->root&&old.motion->poseOffset>=0;
+            }
+            DrawPolicy setupPolicy=policy;setupPolicy.boneDistance+=SetupMargin;
+            if(player.mesh&&(WantsPose(frame,player,policy)||(!hadSetup&&WantsPose(frame,player,setupPolicy))))
+                player.hasBones=Skeleton(player,motion.get());
+            // Carried also while skeletons are off (F6 hides the ESP): live
+            // 2026-12-09 every player was 'no skeleton setup yet' right after
+            // F6 turned the ESP back on, until the next roster scan.
+            if(!player.hasBones)if(auto it=previousPlayers_.find(state);it!=previousPlayers_.end()){
+                const auto& old=it->second.player;
+                // Only a setup over none: a setup this scan kept for a player
+                // whose arrays all hold the reference pose must not be wiped
+                // by an older scan's empty one (live 2026-12-09: on-screen
+                // downed players stayed 'no skeleton setup yet').
+                if(old.mesh==player.mesh&&old.motion&&old.motion->root==motion->root&&old.motion->type==motion->type&&motion->poseOffset<0&&old.motion->poseOffset>=0){
                     motion->poseOffset=old.motion->poseOffset;motion->componentTransform=old.motion->componentTransform;
                     motion->selected=old.motion->selected;motion->parents=old.motion->parents;
+                    motion->reference=old.motion->reference;motion->hasReference=old.motion->hasReference;
                 }
             }
             player.motion=motion;
@@ -717,6 +768,11 @@ private:
     ReadFn read_;
     PrefetchFn prefetch_;
     std::array<std::uint32_t,3> lifeTags_{};
+    std::unordered_set<std::uint32_t> lifeProbed_; // anchor ids already probed for neighbor life tags (per world)
+public:
+    int lifeNeighborProbes_{}; // diagnostics: neighbor probes run
+    int referencePoses{}; // diagnostics: discovery skeletons skipped as the unanimated reference pose
+private:
     std::unordered_map<std::uint64_t,bool> finalDeaths_;
     Player previousLocal_;
     void CarryFaction(Player& p,const Player& old) const {
@@ -726,7 +782,7 @@ private:
     }
     struct PreviousPlayer {Player player;double time;};
     std::unordered_map<std::uint64_t,PreviousPlayer> previousPlayers_;
-    struct BoneMap {std::vector<int> parents;std::array<int,22> selected;};
+    struct BoneMap {std::vector<int> parents;std::array<int,22> selected;std::array<Vector,22> reference{};bool hasReference=false;};
     std::unordered_map<std::uint32_t,std::string> names_;
     std::unordered_map<std::uint32_t,double> nameMisses_;
     std::unordered_map<std::uint64_t,BoneMap> maps_;
@@ -757,6 +813,29 @@ private:
                 &&std::isfinite(candidate.fov)&&candidate.fov>1&&candidate.fov<160) {camera=candidate;if(managerOut)*managerOut=manager;if(offsetOut)*offsetOut=offset;return true;}
         }
         return false;
+    }
+    // The vitality tags are registered together, so their name ids sit close
+    // in the pool (live 2026-11-15: Critical 0x21E5E, Dead 0x21E64, Alive
+    // 0x21E69). Until now the Critical id was learned only once a downed
+    // player was read by name, so the first downed players of a match went
+    // unrecognized in the motion stream and were drawn as alive. Probe the
+    // ids around a recognized one by name, once per anchor id per world.
+    static constexpr std::uint32_t LifeNeighborRadius=64;
+    void LearnLifeNeighbors(std::uint32_t anchor) {
+        if((lifeTags_[0]&&lifeTags_[1]&&lifeTags_[2])||!lifeProbed_.insert(anchor).second) return;
+        const std::uint32_t low=anchor&0xFFFF,block=anchor&~0xFFFFu;
+        const std::uint32_t first=low>LifeNeighborRadius?low-LifeNeighborRadius:0;
+        const std::uint32_t last=std::min<std::uint32_t>(low+LifeNeighborRadius,0xFFFF);
+        constexpr std::array<const char*,3> names{"State.Player.Vitality.Alive","State.Player.Vitality.Critical","State.Player.Vitality.Dead"};
+        for(std::uint32_t offset=first;offset<=last;++offset) {
+            const std::uint32_t id=block|offset;
+            if(id==anchor) continue;
+            const auto text=Name(id);
+            for(std::size_t kind=0;kind<names.size();++kind)
+                if(!lifeTags_[kind]&&text==names[kind]) lifeTags_[kind]=id;
+            if(lifeTags_[0]&&lifeTags_[1]&&lifeTags_[2]) break;
+        }
+        ++lifeNeighborProbes_;
     }
     std::string Tag(std::uint64_t address) {
         std::uint32_t id{};return Read(address,id)?Name(id):std::string{};
@@ -820,7 +899,10 @@ private:
         // Retain the tag's address for fast change detection in the motion stream.
         p.lifeAddress=p.state?p.state+Offsets::PlayerStateLifeTag:0;
         if(p.lifeAddress)Read(p.lifeAddress,p.lifeId);
-        if(p.lifeId&&recognized(life))lifeTags_[life=="State.Player.Vitality.Alive"?0:life=="State.Player.Vitality.Critical"?1:2]=p.lifeId;
+        if(p.lifeId&&recognized(life)){
+            lifeTags_[life=="State.Player.Vitality.Alive"?0:life=="State.Player.Vitality.Critical"?1:2]=p.lifeId;
+            LearnLifeNeighbors(p.lifeId);
+        }
         // Name-independent tag learning: the bleedout byte plus health
         // positively identify the state a raw tag id accompanied, so remember
         // the association. The motion stream then classifies by id alone
@@ -862,6 +944,7 @@ private:
         std::vector<Info> infos(a.count);
         if(!read_(a.data,infos.data(),infos.size()*sizeof(Info))) return nullptr;
         BoneMap map;map.selected.fill(-1);
+        std::vector<Vector> referenceComponent; // reference pose in component space, for either mapping path
         // Preferred path: geometric classification from the reference pose.
         // Name-independent and adapts to every skeleton variant (the 356/448
         // families share a core but order limbs differently). RefBonePose sits
@@ -881,7 +964,10 @@ private:
                             p=local[parent].Apply(p);
                         component[i]=p;
                     }
+                    if(ok)referenceComponent=component;
                     if(ok&&ClassifyBones(map.parents,component,map.selected)){
+                        for(int slot=0;slot<22;++slot)if(map.selected[slot]>=0&&map.selected[slot]<a.count)map.reference[slot]=component[map.selected[slot]];
+                        map.hasReference=true;
                         if(maps_.size()>256) maps_.clear();
                         return &maps_.emplace(asset,std::move(map)).first->second;
                     }
@@ -908,23 +994,43 @@ private:
         for(std::size_t i=0;i<aliases.size();++i) for(const auto& name:aliases[i])
             if(auto it=lookup.find(name);it!=lookup.end()) {map.selected[i]=it->second;break;}
         if(map.selected[0]<0||map.selected[1]<0||map.selected[2]<0||map.selected[5]<0) return nullptr;
+        if(referenceComponent.size()==std::size_t(a.count)){
+            for(int slot=0;slot<22;++slot)if(map.selected[slot]>=0&&map.selected[slot]<a.count)map.reference[slot]=referenceComponent[map.selected[slot]];
+            map.hasReference=true;
+        }
         if(maps_.size()>256) maps_.clear();
         return &maps_.emplace(asset,std::move(map)).first->second;
     }
+    // Why the last Skeleton() call found no pose, per array tried (e.g.
+    // "0xA18 header 0/0, 0x630 bones 2 of 4 spine 0 cm"), and how often each
+    // such outcome happened since the caller last cleared the counts
+    // (2026-12-09: on-screen players stayed without a skeleton setup).
+public:
+    static constexpr double SetupMargin=150; // m beyond skeleton range, see Capture
+    std::string skeletonMiss;
+    std::map<std::string,int> skeletonMisses;
+private:
     bool Skeleton(Player& p,MotionSource* source=nullptr) {
+        std::string why;
+        auto miss=[&](std::string text){skeletonMiss=std::move(text);++skeletonMisses[skeletonMiss];if(skeletonMisses.size()>64)skeletonMisses.clear();};
         auto map=Map(p.mesh);
+        if(!map)why="no bone map, ";
         // Fixed semantic indices are explicitly supplied in some-offsets.txt.
         // Only use them for component-space arrays; local-space needs real parents.
         const auto& fallback=FallbackBones;
         Transform component{};bool componentValid=false;
         for(auto offset:{0x1D0,0x1E0,0x210})
             if(Read(p.mesh+offset,component)&&component.Valid()&&(component.translation-p.position).Length()<500) {componentValid=true;if(source)source->componentTransform=offset;break;}
-        if(!componentValid) return false;
+        if(!componentValid){miss(why+"component transform unread or not at the player");return false;}
+        int referenceOffset=-1; // first array that is a plausible pose but still the reference pose
+        std::array<int,22> referenceSelected{};
         for(auto offset:{0xA18,0x630,0x620,0xA08}) {
             if(offset==0xA08&&!map) continue;
             Array array{};
-            if(!Read(p.mesh+offset,array)||!Pointer(array.data)||array.count<10||array.count>1024||array.capacity<array.count) continue;
-            if(!map&&array.count<149) continue;
+            char tag[96];
+            if(!Read(p.mesh+offset,array)||!Pointer(array.data)||array.count<10||array.count>1024||array.capacity<array.count){
+                std::snprintf(tag,sizeof tag,"0x%X header%s, ",offset,array.count?" bad":" empty");why+=tag;continue;}
+            if(!map&&array.count<149){std::snprintf(tag,sizeof tag,"0x%X %d bones without a map, ",offset,array.count);why+=tag;continue;}
             std::vector<Transform> transforms(array.count);
             std::vector<bool> readOk(array.count);
             const auto& selected=map?map->selected:fallback;
@@ -936,6 +1042,7 @@ private:
             }
             for(int index:required)readOk[index]=Read(array.data+std::uint64_t(index)*sizeof(Transform),transforms[index]);
             p.bones={};p.boneValid={};
+            std::array<Vector,22> componentSpace{};
             for(std::size_t slot=0;slot<selected.size();++slot) {
                 int index=selected[slot];
                 if(index<0||index>=array.count||!readOk[index]||!transforms[index].Valid()) continue;
@@ -947,16 +1054,39 @@ private:
                         point=transforms[parent].Apply(point);
                     }
                 }
+                const Vector local=point;
                 point=component.Apply(point);
                 if(!valid||!point.Valid()||(point-p.position).Length()>400) continue;
-                p.bones[slot]=point;p.boneValid[slot]=true;
+                p.bones[slot]=point;p.boneValid[slot]=true;componentSpace[slot]=local;
             }
             double spine=(p.bones[0]-p.bones[5]).Length();
             if(p.boneValid[0]&&p.boneValid[1]&&p.boneValid[2]&&p.boneValid[5]&&spine>=15&&spine<=200) {
-                if(source) {source->poseOffset=offset;source->selected=selected;if(offset==0xA08)source->parents=map->parents;}
+                MotionSource reference;
+                if(map){reference.reference=map->reference;reference.hasReference=map->hasReference;}
+                // Not animated (still the bind pose): try the next array.
+                if(IsReferencePose(componentSpace,p.boneValid,reference)){
+                    ++referencePoses;{char r[32];std::snprintf(r,sizeof r,"0x%X reference pose, ",offset);why+=r;}
+                    if(referenceOffset<0){referenceOffset=offset;referenceSelected=selected;}
+                    continue;
+                }
+                if(source) {source->poseOffset=offset;source->selected=selected;if(offset==0xA08)source->parents=map->parents;
+                    source->reference=reference.reference;source->hasReference=reference.hasReference;}
                 return true;
             }
+            const int core=int(p.boneValid[0])+p.boneValid[1]+p.boneValid[2]+p.boneValid[5];
+            char result[96];std::snprintf(result,sizeof result,"0x%X %d of 4 core bones%s, ",offset,core,core==4?" but spine length off":"");why+=result;
         }
+        // Every plausible array is still the reference pose (e.g. a downed
+        // player the game has not animated yet): not drawn now, but keep the
+        // bone setup so the motion stream poses the player as soon as the
+        // array animates, instead of waiting for the next roster scan.
+        if(source&&referenceOffset>=0&&map){
+            source->poseOffset=referenceOffset;source->selected=referenceSelected;
+            if(referenceOffset==0xA08)source->parents=map->parents;
+            source->reference=map->reference;source->hasReference=map->hasReference;
+        }
+        if(why.size()>=2)why.resize(why.size()-2);
+        miss(why.empty()?"no array":why);
         p.bones={};p.boneValid={};return false;
     }
 };

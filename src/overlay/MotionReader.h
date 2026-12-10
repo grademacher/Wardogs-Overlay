@@ -26,7 +26,18 @@ class MotionReader {
     // header is cached and the player stays unposed for that one capture.
     // An entry is only used while the source's bone map (poseOffset, selected
     // bones, ancestors) still implies exactly the cached indices.
-    struct PoseCache { std::uint64_t mesh{}; Array array{}; std::vector<int> indices; int poseOffset=-1; };
+    // last/lastValid: the last pose built from a plausible header, in
+    // component space (held through empty headers, see the build loop).
+    // sibling: the other buffer of a double-buffered pose (see
+    // Offsets::CurrentReadComponentTransforms), cached like array; the indices
+    // serve both (same skeleton, same count).
+    struct PoseCache { std::uint64_t mesh{}; Array array{}; Array sibling{}; std::vector<int> indices; int poseOffset=-1;
+        std::array<Vector,22> last{}; std::array<bool,22> lastValid{}; bool hasLast=false; int swapRun=0; };
+    // The last few drawn component-space poses per pawn, newest first, for
+    // the one-read flicker count (see PoseFlicker).
+    struct RecentPose {std::array<Vector,22> local{};std::array<bool,22> valid{};bool blank{};};
+    std::unordered_map<std::uint64_t,std::array<RecentPose,4>> recentPoses_;
+    std::unordered_map<std::uint64_t,int> recentCount_;
     std::unordered_map<std::uint64_t,PoseCache> poseCache_;
     // Pawns whose last header read was implausible while cached: their next
     // plausible header counts as recovered (back to the cache) or changed.
@@ -110,6 +121,38 @@ class MotionReader {
         if(half>=3.14159265358979323846/2)return true;
         const double cosAngle=(forward.x*d.x+forward.y*d.y+forward.z*d.z)/distance;
         return cosAngle>=std::cos(half);
+    }
+    // A pose read from one of the two double-buffered arrays: the other one
+    // is read too, with the game's current-buffer index, so the build can
+    // take the buffer the game reads this frame.
+    static bool DoubleBuffered(int poseOffset){return poseOffset==int(Offsets::ComponentTransformsBuffer0)||poseOffset==int(Offsets::ComponentTransformsBuffer1);}
+    static int SiblingOffset(int poseOffset){return poseOffset==int(Offsets::ComponentTransformsBuffer0)?int(Offsets::ComponentTransformsBuffer1):int(Offsets::ComponentTransformsBuffer0);}
+    static bool SiblingUsable(const PoseCache& cache){return Pointer(cache.sibling.data)&&cache.sibling.count==cache.array.count;}
+    // Largest head/pelvis/hand/foot gap between two component-space poses;
+    // -1 when fewer than four of those bones are valid in both.
+    static double PoseGap(const std::array<Vector,22>& a,const std::array<bool,22>& aValid,const std::array<Vector,22>& b,const std::array<bool,22>& bValid){
+        double worst=0;int compared=0;
+        for(int slot:ReferenceCheckSlots)if(aValid[slot]&&bValid[slot]){worst=std::max(worst,(a[slot]-b[slot]).Length());++compared;}
+        return compared>=4?worst:-1.;
+    }
+    // A drawn pose joins the pawn's recent poses; the one before it counts as
+    // a flicker when it left its predecessor and this pose came back.
+    void CountFlicker(const Player& p,const std::array<Vector,22>& local,bool blank){
+        auto& ring=recentPoses_[p.pawn];int& n=recentCount_[p.pawn];
+        for(std::size_t k=ring.size()-1;k>0;--k)ring[k]=ring[k-1];
+        ring[0]={local,p.boneValid,blank};n=std::min(n+1,int(ring.size()));
+        if(n<3)return;
+        const int life=p.downed?1:0;
+        const double out=PoseGap(ring[1].local,ring[1].valid,ring[2].local,ring[2].valid);
+        const double back=PoseGap(ring[0].local,ring[0].valid,ring[1].local,ring[1].valid);
+        const double across=PoseGap(ring[0].local,ring[0].valid,ring[2].local,ring[2].valid);
+        if(out<0||back<0||across<0)return;
+        ++poseFlicker.checked[life];
+        if(out<=FlickerCm||back<=FlickerCm||across>=.5*std::min(out,back))return;
+        ++poseFlicker.flickers[life];
+        if(ring[1].blank)++poseFlicker.blank[life];
+        if(n>=4)if(const double older=PoseGap(ring[1].local,ring[1].valid,ring[3].local,ring[3].valid);older>=0&&older<2)++poseFlicker.stale[life];
+        poseFlicker.largest[life]=std::max(poseFlicker.largest[life],std::min(out,back));
     }
     IdentityResult Identity(const Player& p,bool checkState=true) const {
         if(!p.motion)return IdentityResult::Changed;
@@ -198,10 +241,48 @@ public:
     // all of them by distance from the local player (under 100 m, 100-200 m,
     // 200 m and more).
     struct PoseFailures {
-        int headerUnread{},headerInvalid{},headerNew{},notWanted{},component{},bones{};
+        int headerUnread{},headerInvalid{},headerNew{},notWanted{},component{},bones{},reference{};
+        int referenceDowned{},referenceOther{}; // split of 'reference' by life state (not in Total twice)
+        int referenceHeld{}; // downed reference poses drawn with the last real pose instead (built, not in Total)
         std::array<int,3> byDistance{};
-        int Total() const {return headerUnread+headerInvalid+headerNew+notWanted+component+bones;}
+        int Total() const {return headerUnread+headerInvalid+headerNew+notWanted+component+bones+reference;}
     } poseFailures;
+    // How close built poses come to the skeleton's reference pose (largest
+    // head/pelvis/hand/foot deviation), alive vs downed; poses whose source has
+    // no reference pose are counted apart. Tunes the 1 cm reference check.
+    struct ReferenceSpread {
+        std::array<std::array<int,4>,2> buckets{}; // [alive, downed][<1, 1-5, 5-20, >=20 cm]
+        int unknown{};
+    } referenceSpread;
+    // Empty bone-array headers on the cached array (reset by the caller): the
+    // old array's memory vs the last real pose (largest head/pelvis/hand/foot
+    // gap), alive vs downed. The last real pose is what gets drawn.
+    struct BlankGap {
+        std::array<std::array<int,4>,2> buckets{}; // [alive, downed][<1, 1-5, 5-20, >=20 cm]
+        int noLastPose{};
+    } blankGap;
+    // One-read flickers in drawn poses (reset by the caller): a pose that left
+    // the pose before it by more than FlickerCm and the next pose came back
+    // within half that. Per [alive, downed]: poses checked, flickers, and of
+    // those: on an empty header, matching an older pose (within 2 cm of the
+    // pose 2 or 3 reads back: a stale buffer), and the largest gap.
+    static constexpr double FlickerCm=8.;
+    // Double-buffered poses by the buffer drawn (reset by the caller): the
+    // main cached buffer was current, the other buffer was current and
+    // cached, the other was current but new (cached now, main drawn), the
+    // other was current but empty or implausible (main drawn), or the index
+    // was unread or not 0/1 (main drawn).
+    // swapped / bothMoved [alive, downed]: the named buffer was more than
+    // BufferJumpCm off the last drawn pose; the other one was within
+    // BufferStayCm and drawn instead, or was far off too.
+    // runLimit: the named buffer stayed far off for more than BufferSwapRun
+    // reads in a row and was drawn.
+    static constexpr double BufferJumpCm=30,BufferStayCm=10;static constexpr int BufferSwapRun=2;
+    struct BufferChoice {int main{},other{},otherNew{},otherBad{},indexBad{},runLimit{};std::array<int,2> swapped{},bothMoved{};} bufferChoice;
+    struct PoseFlicker {
+        std::array<int,2> checked{},flickers{},blank{},stale{};
+        std::array<double,2> largest{};
+    } poseFlicker;
     // Implausible pose headers (reset by the caller): with or without a cache
     // entry (the cache is kept: a transient bad read must not cost a re-cache
     // capture), how many came back to the cached array on the pawn's next
@@ -248,7 +329,7 @@ public:
     MotionReader(std::uint64_t base,Reader::ReadFn read,Reader::PrefetchFn prefetch,std::function<double()> sampledAt={}):read_(std::move(read)),prefetch_(std::move(prefetch)),sampledAt_(std::move(sampledAt)),base_(base){}
     Frame Capture(const Frame& seed,const DrawPolicy& policy) {
         if(!seed.valid||!seed.local.motion||!Pointer(seed.controller)||!Pointer(seed.cameraManager)||seed.cameraOffset<0) return {};
-        if(world_!=seed.world){lastLife_.clear();poseMarks_.clear();poseCache_.clear();badPending_.clear();lastSeen_.clear();lightCount_.clear();hasLastLocal_=false;hasLastCamera_=false;world_=seed.world;}
+        if(world_!=seed.world){lastLife_.clear();poseMarks_.clear();poseCache_.clear();badPending_.clear();lastSeen_.clear();lightCount_.clear();recentPoses_.clear();recentCount_.clear();hasLastLocal_=false;hasLastCamera_=false;world_=seed.world;}
         std::unordered_set<std::uint64_t> roster;
         for(const auto& p:seed.players)roster.insert(p.pawn);
         std::erase_if(lastLife_,[&](const auto& pair){return !roster.contains(pair.first);});
@@ -257,6 +338,8 @@ public:
         std::erase_if(badPending_,[&](const auto& pair){return !roster.contains(pair.first);});
         std::erase_if(lastSeen_,[&](const auto& pair){return !roster.contains(pair.first);});
         std::erase_if(lightCount_,[&](const auto& pair){return !roster.contains(pair.first);});
+        std::erase_if(recentPoses_,[&](const auto& pair){return !roster.contains(pair.first);});
+        std::erase_if(recentCount_,[&](const auto& pair){return !roster.contains(pair.first);});
         ++captureIndex_;
         Frame frame=seed;
         frame.unreadPlayers.clear();frame.identityRejects=frame.lifeRejects=0;frame.captureTime=0;
@@ -287,8 +370,9 @@ public:
                 if(auto seen=lastSeen_.find(p.pawn);seen!=lastSeen_.end()){p.position=seen->second.position;p.dead=seen->second.dead;p.downed=seen->second.downed;}
                 wantHealth=WantsHealth(frame,p,policy);wantPose=WantsPose(frame,p,policy);
                 const bool espDrawn=policy.espDrawn&&PolicyDrawable(frame,p,policy);
+                p.poseNote=PoseNote::NotWanted;
                 if(offscreenCulling&&(wantPose||wantHealth)&&!OnScreen(p.position)){
-                    if(wantPose){wantPose=false;++posesCulled;}
+                    if(wantPose){wantPose=false;++posesCulled;p.poseNote=PoseNote::OffScreen;}
                     wantHealth=policy.squadPanel&&IsSquadMember(frame,p);
                 }
                 plans_[i].wantPose=wantPose;
@@ -315,6 +399,7 @@ public:
                 if(plans_[i].rootOnly)LightIdentityRanges(ranges,p);else IdentityRanges(ranges,p);
                 tag(PageKind::Identity);
                 PositionRange(ranges,source);tag(PageKind::Position);
+                if(wantPose)p.poseNote=source.poseOffset>=0&&source.componentTransform>=0?PoseNote::OverCap:PoseNote::NoSetup;
                 if(wantPose&&source.poseOffset>=0&&source.componentTransform>=0) {
                     const auto cache=poseCache_.find(p.pawn);
                     bool cached=cache!=poseCache_.end()&&cache->second.mesh==p.mesh&&cache->second.poseOffset==source.poseOffset;
@@ -325,7 +410,8 @@ public:
                         cached=indexScratch_==cache->second.indices;
                     }
                     plans_[i].cached=cached;
-                    const std::size_t bytes=sizeof(Array)+sizeof(Transform)+(cached?cache->second.indices.size()*sizeof(Transform):0);
+                    std::size_t bytes=sizeof(Array)+sizeof(Transform)+(cached?cache->second.indices.size()*sizeof(Transform):0);
+                    if(DoubleBuffered(source.poseOffset))bytes+=sizeof(Array)+sizeof(std::int32_t)+(cached&&SiblingUsable(cache->second)?cache->second.indices.size()*sizeof(Transform):0);
                     const auto mark=poseMarks_.find(p.pawn);
                     const double age=mark==poseMarks_.end()?1000.:double(mark->second.age);
                     const double moved=mark==poseMarks_.end()?0.:std::min((judged-mark->second.position).Length(),5000.);
@@ -364,9 +450,16 @@ public:
             plans_[i].pose=true;
             ranges.push_back({p.mesh+source.poseOffset,sizeof(Array)});
             ranges.push_back({p.mesh+source.componentTransform,sizeof(Transform)});
+            const bool doubled=DoubleBuffered(source.poseOffset);
+            if(doubled){
+                ranges.push_back({p.mesh+SiblingOffset(source.poseOffset),sizeof(Array)});
+                ranges.push_back({p.mesh+Offsets::CurrentReadComponentTransforms,sizeof(std::int32_t)});
+            }
             if(!plans_[i].cached)continue;
             const auto& cache=poseCache_.find(p.pawn)->second;
             for(int index:cache.indices) ranges.push_back({cache.array.data+std::uint64_t(index)*sizeof(Transform),sizeof(Transform)});
+            if(doubled&&SiblingUsable(cache))
+                for(int index:cache.indices) ranges.push_back({cache.sibling.data+std::uint64_t(index)*sizeof(Transform),sizeof(Transform)});
         }
         tag(PageKind::Pose);
         // Age every mark; a player's mark resets to 0 below only once a pose
@@ -497,19 +590,22 @@ public:
             ++posesWanted;
             const auto& source=*p.motion;
             const double meters=(p.position-frame.local.position).Length()/100.;
-            auto fail=[&](int& reason){++reason;++poseFailures.byDistance[meters<100?0:meters<200?1:2];};
+            auto fail=[&](int& reason,PoseNote note){++reason;++poseFailures.byDistance[meters<100?0:meters<200?1:2];p.poseNote=note;recentCount_[p.pawn]=0;};
             Array header{};
             // An unread header proves nothing about the cache: keep it.
-            if(!Read(p.mesh+source.poseOffset,header)){fail(poseFailures.headerUnread);continue;}
+            if(!Read(p.mesh+source.poseOffset,header)){fail(poseFailures.headerUnread,PoseNote::HeaderUnread);continue;}
             auto entry=poseCache_.find(p.pawn);
             const bool cachedArray=plans_[i].cached&&entry!=poseCache_.end()&&entry->second.mesh==p.mesh;
             const bool hit=cachedArray&&header.data==entry->second.array.data&&header.count==entry->second.array.count;
             // All-zero header: live (2026-12-06) every implausible header was
             // all zero and the next read had the cached array again. Emptied
             // header: count 0 on the cached array (live 2026-12-07, in bursts in
-            // big fights). The cached array's transforms are already in this
-            // batch: build from them (the component and per-bone distance
-            // checks still apply).
+            // big fights). The player stays posed: drawn with the last real
+            // pose on this read's component transform. The old array's memory
+            // is no longer the game's pose (live 2026-12-09: empty headers came
+            // only with downed players around, and their skeletons flickered to
+            // a slightly different pose); it is still read, for the BlankGap
+            // log, and drawn only when no real pose is known yet.
             const bool blank=cachedArray&&!header.count&&((!header.data&&!header.capacity)||header.data==entry->second.array.data);
             if(blank){
                 ++badHeaders.withCache;++badHeaders.blankBuilt;badPending_[p.pawn]=true;
@@ -526,28 +622,54 @@ public:
                     if(kept){++badHeaders.withCache;badPending_[p.pawn]=true;}else ++badHeaders.noCache;
                     if(badHeaders.samples.size()<BadHeaders::MaxSamples)
                         badHeaders.samples.push_back({header.data,kept?entry->second.array.data:0,header.count,header.capacity,kept?entry->second.array.count:0});
-                    fail(poseFailures.headerInvalid);continue;
+                    fail(poseFailures.headerInvalid,PoseNote::HeaderInvalid);continue;
                 }
                 if(badPending_.erase(p.pawn))++badHeaders.changed;
                 if(entry!=poseCache_.end()&&entry->second.mesh==p.mesh)++poseHeaderMoves;
-                auto& cache=poseCache_[p.pawn];cache.mesh=p.mesh;cache.array=header;cache.poseOffset=source.poseOffset;
+                auto& cache=poseCache_[p.pawn];if(cache.mesh!=p.mesh)cache.hasLast=false;cache.mesh=p.mesh;cache.array=header;cache.poseOffset=source.poseOffset;
                 PoseIndices(source,header,cache.indices);
-                fail(poseFailures.headerNew);
+                fail(poseFailures.headerNew,PoseNote::HeaderNew);
                 continue; // transforms for this header arrive next capture
             }
             if(!blank&&badPending_.erase(p.pawn))++badHeaders.recovered;
-            const auto& cache=entry->second;
+            auto& cache=entry->second;
             // Fresh position and life: a player that died or left range this
             // capture is not posed from transforms queued on the seed.
-            if(cache.indices.empty()||!p.poseWanted){fail(poseFailures.notWanted);continue;}
+            if(cache.indices.empty()||!p.poseWanted){fail(poseFailures.notWanted,PoseNote::NoLongerWanted);continue;}
             // Raised translation tolerance 500->800 to tolerate fast movement.
             Transform component{};
-            if(!Read(p.mesh+source.componentTransform,component)||!component.Valid()||(component.translation-p.position).Length()>800){fail(poseFailures.component);continue;}
+            if(!Read(p.mesh+source.componentTransform,component)||!component.Valid()||(component.translation-p.position).Length()>800){fail(poseFailures.component,PoseNote::Component);continue;}
+            // Double-buffered pose: take the buffer the game reads this frame
+            // (Offsets::CurrentReadComponentTransforms). The other buffer is
+            // cached like the main one: a new or moved one is recorded now and
+            // read from the next capture; meanwhile the main buffer is used.
+            std::uint64_t arrayData=cache.array.data,alternateData=0;bool fromSibling=false;
+            if(DoubleBuffered(source.poseOffset)){
+                std::int32_t current=-1;Array other{};
+                const int currentOffset=Read(p.mesh+Offsets::CurrentReadComponentTransforms,current)&&(current==0||current==1)
+                    ?int(current?Offsets::ComponentTransformsBuffer1:Offsets::ComponentTransformsBuffer0):-1;
+                if(currentOffset<0)++bufferChoice.indexBad;
+                else if(currentOffset==source.poseOffset){
+                    ++bufferChoice.main;
+                    if(plans_[i].cached&&SiblingUsable(cache)&&Read(p.mesh+SiblingOffset(source.poseOffset),other)&&other.data==cache.sibling.data&&other.count==cache.sibling.count)
+                        alternateData=other.data;
+                }
+                else if(Read(p.mesh+SiblingOffset(source.poseOffset),other)&&Pointer(other.data)&&other.count==cache.array.count&&other.capacity>=other.count){
+                    if(plans_[i].cached&&SiblingUsable(cache)&&other.data==cache.sibling.data){arrayData=other.data;fromSibling=true;++bufferChoice.other;if(hit)alternateData=cache.array.data;}
+                    else{cache.sibling=other;++bufferChoice.otherNew;}
+                }
+                else ++bufferChoice.otherBad;
+            }
+            const bool blankHold=blank&&!fromSibling;
             const auto needed=static_cast<std::size_t>(cache.indices.back()+1);
             auto& transforms=transforms_;auto& valid=transformValid_;
+            // Pose from one bone array: world bones, their validity and the
+            // component-space points.
+            auto build=[&](std::uint64_t data,std::array<Vector,22>& bones,std::array<bool,22>& ok,std::array<Vector,22>& local){
+            bones={};ok={};local={};
             transforms.resize(needed);valid.resize(needed);
             std::fill(valid.begin(),valid.end(),std::uint8_t{0});
-            for(int index:cache.indices) valid[index]=Read(cache.array.data+std::uint64_t(index)*sizeof(Transform),transforms[index])&&transforms[index].Valid();
+            for(int index:cache.indices) valid[index]=Read(data+std::uint64_t(index)*sizeof(Transform),transforms[index])&&transforms[index].Valid();
             for(size_t slot=0;slot<22;++slot) {
                 int index=source.selected[slot];if(index<0||index>=int(needed)||!valid[index])continue;
                 Vector point=transforms[index].translation;bool complete=true;
@@ -558,12 +680,91 @@ public:
                         point=transforms[parent].Apply(point);
                     }
                 }
+                const Vector at=point;
                 point=component.Apply(point);
-                if(complete&&point.Valid()&&(point-p.position).Length()<=400){p.bones[slot]=point;p.boneValid[slot]=true;}
+                if(complete&&point.Valid()&&(point-p.position).Length()<=400){bones[slot]=point;ok[slot]=true;local[slot]=at;}
             }
-            const double spine=(p.bones[0]-p.bones[5]).Length();
-            p.hasBones=p.boneValid[0]&&p.boneValid[1]&&p.boneValid[2]&&p.boneValid[5]&&spine>=15&&spine<=200;
-            if(p.hasBones){poseMarks_[p.pawn]={p.position,0};++posesBuilt;}else fail(poseFailures.bones);
+            };
+            std::array<Vector,22> componentSpace{};
+            build(arrayData,p.bones,p.boneValid,componentSpace);
+            auto posed=[&]{const double spine=(p.bones[0]-p.bones[5]).Length();
+                return p.boneValid[0]&&p.boneValid[1]&&p.boneValid[2]&&p.boneValid[5]&&spine>=15&&spine<=200;};
+            p.hasBones=posed();
+            // The buffer the index names jumped far off the last drawn pose
+            // while the other buffer stayed on it: the index and the bones came
+            // from different game frames (live 2026-12-09: downed skeletons
+            // still flickered by up to 230 cm for one read after following the
+            // index; nothing animates a bone 30 cm in one frame). Draw the
+            // other buffer. Both far off: a real change, drawn as read.
+            bool swapped=false;
+            if(p.hasBones&&!blankHold&&alternateData&&cache.hasLast){
+                const double gap=PoseGap(componentSpace,p.boneValid,cache.last,cache.lastValid);
+                // At most BufferSwapRun reads in a row: a lasting change in
+                // the named buffer is real and is drawn after that.
+                if(gap>BufferJumpCm&&cache.swapRun>=BufferSwapRun)++bufferChoice.runLimit;
+                else if(gap>BufferJumpCm){
+                    std::array<Vector,22> otherBones{},otherLocal{};std::array<bool,22> otherOk{};
+                    build(alternateData,otherBones,otherOk,otherLocal);
+                    const double otherGap=PoseGap(otherLocal,otherOk,cache.last,cache.lastValid);
+                    if(otherGap>=0&&otherGap<BufferStayCm){p.bones=otherBones;p.boneValid=otherOk;componentSpace=otherLocal;p.hasBones=posed();++bufferChoice.swapped[p.downed?1:0];swapped=true;}
+                    else ++bufferChoice.bothMoved[p.downed?1:0];
+                }
+            }
+            cache.swapRun=swapped?cache.swapRun+1:0;
+            bool held=false;
+            if(blankHold) {
+                if(!cache.hasLast)++blankGap.noLastPose;
+                else {
+                    if(p.hasBones)if(const double gap=PoseGap(componentSpace,p.boneValid,cache.last,cache.lastValid);gap>=0)
+                        ++blankGap.buckets[p.downed?1:0][gap<1?0:gap<5?1:gap<20?2:3];
+                    p.bones={};p.boneValid={};componentSpace={};
+                    for(size_t slot=0;slot<22;++slot) {
+                        if(!cache.lastValid[slot])continue;
+                        const Vector point=component.Apply(cache.last[slot]);
+                        if(point.Valid()&&(point-p.position).Length()<=400){p.bones[slot]=point;p.boneValid[slot]=true;componentSpace[slot]=cache.last[slot];}
+                    }
+                    p.hasBones=posed();held=true;
+                }
+            }
+            // Still the skeleton's reference pose: the array is not animated
+            // (the downed snap-back). Unposed, so the draw holds the last real
+            // pose up to PoseHold and then hides the skeleton.
+            if(p.hasBones){
+                if(!source.hasReference)++referenceSpread.unknown;
+                else{
+                    double worst=0;int compared=0;
+                    for(int slot:ReferenceCheckSlots)if(p.boneValid[slot]){worst=std::max(worst,(componentSpace[slot]-source.reference[slot]).Length());++compared;}
+                    if(compared>=4)++referenceSpread.buckets[p.downed?1:0][worst<1?0:worst<5?1:worst<20?2:3];
+                }
+            }
+            // Downed only: an alive player in the reference pose is one the
+            // game does not animate (live 2026-12-09: ~1-2 alive players at a
+            // time, 80+ m, left with a marker and no skeleton); standing is
+            // the right guess for them.
+            if(p.hasBones&&p.downed&&IsReferencePose(componentSpace,p.boneValid,source)){
+                // The game stopped animating a downed player it showed before:
+                // they barely move, so their last real pose is drawn on this
+                // read's component transform (live 2026-12-09: on-screen
+                // downed players with a marker and no skeleton).
+                if(cache.hasLast){
+                    p.bones={};p.boneValid={};componentSpace={};
+                    for(size_t slot=0;slot<22;++slot) {
+                        if(!cache.lastValid[slot])continue;
+                        const Vector point=component.Apply(cache.last[slot]);
+                        if(point.Valid()&&(point-p.position).Length()<=400){p.bones[slot]=point;p.boneValid[slot]=true;componentSpace[slot]=cache.last[slot];}
+                    }
+                    p.hasBones=posed();
+                    if(p.hasBones){++poseFailures.referenceHeld;poseMarks_[p.pawn]={p.position,0};++posesBuilt;p.poseNote=PoseNote::ReferenceHeld;CountFlicker(p,componentSpace,true);continue;}
+                }
+                p.hasBones=false;p.bones={};p.boneValid={};
+                ++(p.downed?poseFailures.referenceDowned:poseFailures.referenceOther);
+                fail(poseFailures.reference,PoseNote::Reference);continue;
+            }
+            if(!p.hasBones){fail(poseFailures.bones,PoseNote::TooFewBones);continue;}
+            poseMarks_[p.pawn]={p.position,0};++posesBuilt;
+            p.poseNote=held?PoseNote::BlankHeld:blankHold?PoseNote::BlankFromArray:PoseNote::Built;
+            if(!blankHold){cache.last=componentSpace;cache.lastValid=p.boneValid;cache.hasLast=true;}
+            CountFlicker(p,componentSpace,blankHold);
         }
         frame.status="Wardogs motion stream";return frame;
     }

@@ -80,5 +80,15 @@ namespace Wardogs::Offsets {
     // camera frames are timed by the game frame that produced them.
     inline constexpr std::uint64_t WorldClock = 0x180;
     inline constexpr std::uint64_t RawRefBoneInfo = 0x2E0;
+    // Double-buffered component-space bone transforms: two TArray<FTransform>
+    // at mesh+0x620 (buffer 0) and mesh+0x630 (buffer 1), and the index of the
+    // one the game currently reads (CurrentReadComponentTransforms; its
+    // editable twin sits at +0x684 holding the other value). Live 2026-12-09
+    // (--find-pose-index, 48k samples): the index flips nearly every game
+    // frame; reading a fixed buffer flickered on 5% of downed reads (up to
+    // 175 cm), the buffer this index names on none, alive or downed.
+    inline constexpr std::uint64_t ComponentTransformsBuffer0 = 0x620;
+    inline constexpr std::uint64_t ComponentTransformsBuffer1 = 0x630;
+    inline constexpr std::uint64_t CurrentReadComponentTransforms = 0x688;
     inline constexpr std::uint64_t NamePoolBlocks = 0x20; // SDK 516586: Basic.hpp / GObjects-Dump.txt, build 516586
 }

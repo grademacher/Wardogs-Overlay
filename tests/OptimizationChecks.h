@@ -295,6 +295,88 @@ inline void SinglePhaseChecks(){
         const auto emptied=rig.Capture(rig.seed,policy);
         Check(posed(emptied)==12&&emptied.players[4].hasBones&&rig.reader.poseFailures.Total()==0,"BadHeader: an emptied header on the cached array must still pose the player");
         Check(rig.reader.badHeaders.blankBuilt==1,"BadHeader: a pose built through an emptied header must be counted");
+        Check(emptied.players[4].poseNote==PoseNote::BlankHeld&&emptied.players[3].poseNote==PoseNote::Built,"BadHeader: an emptied header with a known pose must be noted as held");
+        // The old array's memory moved on (live 2026-12-09: downed skeletons
+        // flickered to a slightly different pose on empty headers): the last
+        // real pose is drawn, on this read's component transform, and the old
+        // array's gap from it is logged.
+        {
+            auto shift=[&](double dz){for(int j=0;j<22;++j){Transform bone;rig.memory.Read(good.data+j*sizeof(Transform),&bone,sizeof(bone));bone.translation.z+=dz;rig.memory.Put(good.data+j*sizeof(Transform),bone);}};
+            const auto& who=rig.seed.players[4];
+            Transform component;rig.memory.Read(who.mesh+who.motion->componentTransform,&component,sizeof(component));
+            shift(30);
+            Transform moved=component;moved.translation.x+=50;rig.memory.Put(who.mesh+who.motion->componentTransform,moved);
+            rig.reader.blankGap={};
+            const auto stale=rig.Capture(rig.seed,policy);
+            Check(stale.players[4].hasBones&&stale.players[4].bones[0].z==emptied.players[4].bones[0].z&&stale.players[4].bones[0].x==emptied.players[4].bones[0].x+50,
+                "BadHeader: an emptied header must draw the last real pose on the fresh component transform, not the old array");
+            Check(rig.reader.blankGap.buckets[0][3]==1,"BadHeader: the old array's gap from the last real pose must be logged");
+            shift(-30);rig.memory.Put(who.mesh+who.motion->componentTransform,component);
+        }
+        // Flicker count: one read off the poses around it and back again.
+        {
+            rig.memory.Put(at,good);
+            rig.Capture(rig.seed,policy);rig.Capture(rig.seed,policy);
+            rig.reader.poseFlicker={};
+            for(int j=0;j<22;++j){Transform bone;bone.translation={0,0,90.-j*5.+20};rig.memory.Put(good.data+j*sizeof(Transform),bone);}
+            rig.Capture(rig.seed,policy);
+            for(int j=0;j<22;++j){Transform bone;bone.translation={0,0,90.-j*5.};rig.memory.Put(good.data+j*sizeof(Transform),bone);}
+            rig.Capture(rig.seed,policy);
+            Check(rig.reader.poseFlicker.flickers[0]==1&&rig.reader.poseFlicker.blank[0]==0&&rig.reader.poseFlicker.largest[0]==20,"Flicker: a pose that leaves and comes back on the next read must count once");
+            rig.Capture(rig.seed,policy);
+            Check(rig.reader.poseFlicker.flickers[0]==1,"Flicker: steady poses must not count");
+        }
+        // Double-buffered pose (live 2026-12-09): drawn from the buffer the
+        // game's current-read index names; the other buffer is cached on first
+        // sight (main buffer drawn meanwhile), a bad index draws the main one.
+        {
+            const auto& who=rig.seed.players[4];
+            const std::uint64_t other=who.pawn+0x9000,index=who.mesh+Offsets::CurrentReadComponentTransforms;
+            for(int j=0;j<22;++j){Transform bone;bone.translation={0,0,90.-j*5.+12};rig.memory.Put(other+j*sizeof(Transform),bone);}
+            rig.memory.Put(who.mesh+Offsets::ComponentTransformsBuffer0,Array{other,22,22});
+            rig.memory.Put(index,std::int32_t{0});
+            rig.reader.bufferChoice={};
+            const auto first=rig.Capture(rig.seed,policy);
+            Check(first.players[4].hasBones&&first.players[4].bones[0].z==90.&&rig.reader.bufferChoice.otherNew==1,"Buffer: a new other buffer must be cached and the main one drawn meanwhile");
+            const auto second=rig.Capture(rig.seed,policy);
+            Check(second.players[4].hasBones&&second.players[4].bones[0].z==102.&&rig.reader.bufferChoice.other==1,"Buffer: the buffer the index names must be drawn");
+            // The named buffer jumps far off the last pose for one read while
+            // the other one sits on it: the other one is drawn.
+            {
+                auto fill=[&](std::uint64_t data,double dz){for(int j=0;j<22;++j){Transform bone;bone.translation={0,0,90.-j*5.+dz};rig.memory.Put(data+j*sizeof(Transform),bone);}};
+                fill(good.data,12);fill(other,150);
+                const auto jumped=rig.Capture(rig.seed,policy);
+                Check(jumped.players[4].bones[0].z==102.&&rig.reader.bufferChoice.swapped[0]==1,"Buffer: a one-read jump of the named buffer must draw the other buffer");
+                const auto again=rig.Capture(rig.seed,policy);
+                Check(again.players[4].bones[0].z==102.&&rig.reader.bufferChoice.swapped[0]==2,"Buffer: a second read off must still draw the other buffer");
+                const auto lasting=rig.Capture(rig.seed,policy);
+                Check(lasting.players[4].bones[0].z==240.&&rig.reader.bufferChoice.runLimit==1,"Buffer: a named buffer off for longer than the swap run must be drawn");
+                fill(other,0);
+                const auto moved=rig.Capture(rig.seed,policy);
+                Check(moved.players[4].bones[0].z==90.&&rig.reader.bufferChoice.bothMoved[0]==1,"Buffer: both buffers far off must draw the named one");
+                fill(good.data,0);fill(other,12);
+                rig.Capture(rig.seed,policy);
+            }
+            rig.memory.Put(index,std::int32_t{1});
+            const int before=rig.reader.bufferChoice.indexBad; // the other players have no index set
+            const auto third=rig.Capture(rig.seed,policy);
+            const int perCapture=rig.reader.bufferChoice.indexBad-before;
+            Check(third.players[4].bones[0].z==90.,"Buffer: index 1 must draw the 0x630 buffer");
+            rig.memory.Put(index,std::int32_t{7});
+            const int bad=rig.reader.bufferChoice.indexBad;
+            const auto fourth=rig.Capture(rig.seed,policy);
+            Check(fourth.players[4].bones[0].z==90.&&rig.reader.bufferChoice.indexBad==bad+perCapture+1,"Buffer: an index other than 0/1 must draw the main buffer");
+            // Main buffer emptied while the index names the other one: drawn
+            // from the other one, not held.
+            rig.memory.Put(index,std::int32_t{0});
+            rig.memory.Put(at,Array{good.data,0,good.capacity});
+            const auto fifth=rig.Capture(rig.seed,policy);
+            Check(fifth.players[4].bones[0].z==102.&&fifth.players[4].poseNote==PoseNote::Built,"Buffer: an emptied main buffer must not hold the pose when the index names the other");
+            rig.memory.Put(at,good);
+            rig.memory.Put(who.mesh+Offsets::ComponentTransformsBuffer0,Array{0,0,0});
+            rig.memory.Put(index,std::int32_t{1});
+            rig.Capture(rig.seed,policy);
+        }
         // Emptied header on another array: not the cached one, not posed.
         rig.memory.Put(at,Array{good.data+0x10000,0,good.capacity});
         rig.reader.poseFailures={};rig.reader.badHeaders={};
@@ -522,6 +604,66 @@ inline void SinglePhaseChecks(){
             sawLight=true;Check(p->downed,"light read keeps life: downed state lost on a light read");
         }
         Check(sawLight,"light read keeps life: no light read observed");
+    }
+    // Reference-pose rejection (downed snap-back, live 2026-12-09): a pose
+    // array still holding the skeleton's bind pose is not animated and must
+    // not be drawn; a real pose next to it still is.
+    {
+        Check(!IsReferencePose({},{},MotionSource{}),"no reference: never a reference pose");
+        MotionSource ref;ref.hasReference=true;
+        std::array<Vector,22> pose{};std::array<bool,22> valid{};
+        for(int slot=0;slot<22;++slot){ref.reference[slot]={1,2,90.-slot*5.};pose[slot]=ref.reference[slot];valid[slot]=true;}
+        Check(IsReferencePose(pose,valid,ref),"exact bind pose must be recognized");
+        auto moved=pose;moved[13].x+=5;
+        Check(!IsReferencePose(moved,valid,ref),"one hand 5 cm off the bind pose is animation");
+        auto few=valid;few[8]=few[13]=few[16]=false;
+        Check(!IsReferencePose(pose,few,ref),"fewer than four compared slots must not reject a pose");
+
+        MotionRig rig(4,base);
+        auto& target=rig.seed.players[2];
+        auto source=std::make_shared<MotionSource>(*target.motion);
+        source->hasReference=true;
+        for(int j=0;j<22;++j)source->reference[j]={0,0,90.-j*5.}; // the scene's pose is this bind pose
+        target.motion=source;
+        // The target is downed: the reference pose is a standing skeleton,
+        // wrong for a downed player. An alive player in the reference pose
+        // (the game does not animate it) is drawn standing.
+        constexpr std::uint32_t aliveTag=0x111,downedTag=0x222;
+        rig.seed.lifeTags={aliveTag,downedTag};
+        target.lifeAddress=target.state+0x900;target.lifeId=downedTag;target.lifeKind=-1;
+        rig.memory.Put(target.lifeAddress,downedTag);
+        auto& standing=rig.seed.players[0];
+        auto still=std::make_shared<MotionSource>(*standing.motion);
+        still->hasReference=true;
+        for(int j=0;j<22;++j)still->reference[j]={0,0,90.-j*5.};
+        standing.motion=still;
+        auto& animated=rig.seed.players[1];
+        auto other=std::make_shared<MotionSource>(*animated.motion);
+        other->hasReference=true;
+        for(int j=0;j<22;++j)other->reference[j]={0,3,90.-j*5.}; // 3 cm off everywhere: animated
+        animated.motion=other;
+        auto policy=CompatibilityPolicy(true);policy.showDowned=true;
+        rig.Capture(rig.seed,policy); // warms the pose cache
+        rig.reader.poseFailures={};
+        const auto f=rig.Capture(rig.seed,policy);
+        const auto find=[&](std::uint64_t pawn)->const Player*{for(const auto& p:f.players)if(p.pawn==pawn)return &p;return nullptr;};
+        Check(find(target.pawn)&&find(target.pawn)->downed&&!find(target.pawn)->hasBones,"downed bind-pose skeleton must not be drawn");
+        Check(find(standing.pawn)&&find(standing.pawn)->hasBones,"alive bind-pose skeleton must be drawn (standing)");
+        Check(find(animated.pawn)&&find(animated.pawn)->hasBones,"animated skeleton next to the bind pose must still be drawn");
+        Check(rig.reader.poseFailures.reference==1&&rig.reader.poseFailures.referenceDowned==1,"reference-pose rejection must be counted");
+        // Seen animated, then the game stops animating the downed player: the
+        // last real pose is drawn, not the reference pose and not nothing.
+        {
+            auto put=[&](double dz){for(int j=0;j<22;++j){Transform bone;bone.translation={0,0,90.-j*5.+dz};rig.memory.Put(target.pawn+0x8000+j*sizeof(Transform),bone);}};
+            put(20);
+            const auto lying=rig.Capture(rig.seed,policy);
+            const Player* a=nullptr;for(const auto& p:lying.players)if(p.pawn==target.pawn)a=&p;
+            Check(a&&a->hasBones&&a->bones[0].z==110.,"animated downed pose must be drawn");
+            put(0);rig.reader.poseFailures={};
+            const auto frozen=rig.Capture(rig.seed,policy);
+            const Player* b=nullptr;for(const auto& p:frozen.players)if(p.pawn==target.pawn)b=&p;
+            Check(b&&b->hasBones&&b->bones[0].z==110.&&b->poseNote==PoseNote::ReferenceHeld&&rig.reader.poseFailures.referenceHeld==1,"downed reference pose after a real one must draw the last real pose");
+        }
     }
     // Off-screen culling: a player outside the previous read's camera view
     // (with margin) gets no pose and no health-bar read; position is still
