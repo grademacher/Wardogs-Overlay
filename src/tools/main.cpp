@@ -4808,7 +4808,10 @@ static int WatchProjectileClassesMode(int seconds,double radius){
     namespace O=Wardogs::Offsets;
     memory.Clear();
     auto frame=reader.Capture(ToolPolicy(false),false,false);
-    if(!frame.valid){Log("ERROR: roster unreadable (enter a match or the firing range).");return 1;}
+    for(int tries=0;!frame.valid&&tries<30&&running;++tries){ // first read after attach, or still loading
+        if(tries%5==0)Log("waiting for the player read: %s",frame.status.c_str());
+        std::this_thread::sleep_for(std::chrono::seconds(1));memory.Clear();frame=reader.Capture(ToolPolicy(false),false,false);}
+    if(!frame.valid){Log("ERROR: %s (enter a match or the firing range).",frame.status.c_str());return 1;}
     std::vector<std::uint64_t> pawnList;
     for(const auto& p:frame.players)if(p.pawn)pawnList.push_back(p.pawn);
     if(frame.local.pawn&&std::find(pawnList.begin(),pawnList.end(),frame.local.pawn)==pawnList.end())pawnList.push_back(frame.local.pawn);
