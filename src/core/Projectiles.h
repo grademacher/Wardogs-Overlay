@@ -21,11 +21,12 @@ struct ProjectileType {std::string_view pattern;ProjectileKind kind;};
 // smoke or signal grenades). Matched as substrings of the type name; the
 // related B_Molotov_TriggerVolume_C / B_Molotov_FireField_C do not contain
 // "B_Molotov_C".
-inline constexpr std::array<ProjectileType,4> ProjectileTypes{{
+inline constexpr std::array<ProjectileType,5> ProjectileTypes{{
     {"B_FragGrenade_C",ProjectileKind::Grenade},
     {"B_Molotov_C",ProjectileKind::Grenade},
     {"B_ThrowableC4_C",ProjectileKind::Grenade},
     {"BP_120x800mm_C",ProjectileKind::MortarShell},
+    {"B_AT_Mine_C",ProjectileKind::Mine}, // seen in the 2026-12-10 capture
 }};
 inline const ProjectileType* ClassifyProjectileType(std::string_view name){
     for(const auto& type:ProjectileTypes)if(name.find(type.pattern)!=std::string_view::npos)return &type;
@@ -34,11 +35,13 @@ inline const ProjectileType* ClassifyProjectileType(std::string_view name){
 // Names worth a log line when no table row matches them: a renamed or new
 // explosive after a game update.
 inline bool LooksLikeProjectile(std::string_view name){
-    for(const std::string_view word:{"Grenade","Molotov","C4","Mortar","Shell","Projectile","mm_C"})
+    for(const std::string_view word:{"Grenade","Molotov","C4","Mortar","Shell","Projectile","mm_C","Mine","Claymore"})
         if(name.find(word)!=std::string_view::npos)return true;
     return false;
 }
-struct ProjectileEntry {std::uint64_t actor{},root{};ProjectileKind kind{};};
+// position: mines only, read on the index thread (they don't move once
+// placed); 0,0,0 until the first read.
+struct ProjectileEntry {std::uint64_t actor{},root{};ProjectileKind kind{};Vector position{};};
 struct ProjectileIndex {std::uint64_t world{};std::vector<ProjectileEntry> entries;};
 // Address of the root's world-space position (Transform translation).
 inline std::uint64_t ProjectilePositionAddress(const ProjectileEntry& e){return e.root+Offsets::ProjectileWorldTransform+offsetof(Transform,translation);}
@@ -67,6 +70,7 @@ class ProjectileIndexer {
 public:
     using PointerOf=std::function<std::uint64_t(std::uint64_t)>; // 0 on read failure
     using NameOf=std::function<std::string(std::uint64_t type)>;  // "" on failure
+    using PositionOf=std::function<bool(std::uint64_t address,Vector& out)>;
     // Feed the current actor list. Types are looked up only for actors not
     // seen before (a failed lookup is retried next call), names once per type,
     // roots only for matched actors. A world change clears everything first.
@@ -107,6 +111,22 @@ public:
         for(const auto a:actors)if(a&&!seen_.contains(a))out.push_back(a);
         return out;
     }
+    // Mine position addresses to read: those not read yet, or all (refresh).
+    void MineAddresses(bool all,std::vector<std::uint64_t>& out) const {
+        out.clear();
+        for(const auto& e:index_.entries)if(e.kind==ProjectileKind::Mine&&(all||IsZero(e.position)))out.push_back(ProjectilePositionAddress(e));
+    }
+    // Read mine positions (same choice as MineAddresses). True when one changed.
+    bool RefreshMines(const PositionOf& read,bool all){
+        bool changed=false;
+        for(auto& e:index_.entries){
+            if(e.kind!=ProjectileKind::Mine||!(all||IsZero(e.position)))continue;
+            Vector p{};
+            if(!read(ProjectilePositionAddress(e),p)||!p.Valid()||IsZero(p))continue;
+            if((p-e.position).Length()>1){e.position=p;changed=true;}
+        }
+        return changed;
+    }
     // Forget everything (the index was withdrawn): the next Update rebuilds
     // and reports a change.
     void Reset(){seen_.clear();types_.clear();index_={};}
@@ -115,6 +135,7 @@ public:
     // Projectile-looking type names that matched no row since the last call.
     std::vector<std::string> TakeUnmatched(){return std::exchange(unmatched_,{});}
 private:
+    static bool IsZero(Vector p){return p.x==0&&p.y==0&&p.z==0;}
     ProjectileIndex index_;
     std::unordered_map<std::uint64_t,bool> seen_;
     std::unordered_map<std::uint64_t,const ProjectileType*> types_;

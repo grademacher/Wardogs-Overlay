@@ -480,7 +480,7 @@ public:
         // Grenades and mortar shells: one fixed address per indexed actor (its
         // root's world position), no pointer reads (design 2026-12-10).
         if(projectiles&&projectiles->world==seed.world)
-            for(const auto& e:projectiles->entries)ranges.push_back({ProjectilePositionAddress(e),sizeof(Vector)});
+            for(const auto& e:projectiles->entries)if(e.kind!=ProjectileKind::Mine)ranges.push_back({ProjectilePositionAddress(e),sizeof(Vector)});
         tag(PageKind::Base);
         CountPages(ranges);
         prefetch_(ranges);ranges.clear();
@@ -774,8 +774,8 @@ public:
         }
         if(projectiles&&projectiles->world==seed.world)
             for(const auto& e:projectiles->entries){
-                Vector position{};
-                if(Read(ProjectilePositionAddress(e),position)&&ProjectileActive(position,frame.local.position,e.kind))
+                Vector position=e.position; // mines: read on the index thread
+                if((e.kind==ProjectileKind::Mine||Read(ProjectilePositionAddress(e),position))&&ProjectileActive(position,frame.local.position,e.kind))
                     frame.projectiles.push_back({e.actor,e.kind,position});
             }
         frame.status="Wardogs motion stream";return frame;

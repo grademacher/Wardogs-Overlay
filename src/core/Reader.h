@@ -63,7 +63,8 @@ struct Array { std::uint64_t data{}; std::int32_t count{}, capacity{}; };
 static_assert(sizeof(Array)==16);
 struct Camera { Vector location{},rotation{}; float fov{}; };
 // Grenade and mortar indicator (design 2026-12-10): what a capture carries.
-enum class ProjectileKind : std::uint8_t {Grenade,MortarShell};
+// Mine: placed AT mines and claymores; static once placed.
+enum class ProjectileKind : std::uint8_t {Grenade,MortarShell,Mine};
 // A projectile read this capture inside the plausibility distance.
 struct ActiveProjectile {std::uint64_t actor{};ProjectileKind kind{};Vector position{};};
 // Predicted landing of a mortar shell; secondsLeft > 0.

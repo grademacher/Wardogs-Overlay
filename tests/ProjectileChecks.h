@@ -52,6 +52,16 @@ inline void CaptureProjectileChecks(){
     for(const auto& e:index.entries)Expect(rig.Queued(ProjectilePositionAddress(e)),"CaptureReadsProjectilesInSameBatch: projectile position not queued");
     Expect(frame.projectiles.size()==1&&frame.projectiles[0].actor==0x71000000&&frame.projectiles[0].kind==ProjectileKind::Grenade
         &&(frame.projectiles[0].position-near.translation).Length()<1e-6,"CaptureReadsProjectilesInSameBatch: wrong projectiles kept");
+    {   // A mine is carried with its indexed position, with no per-frame read.
+        ProjectileIndex mines;mines.world=rig.seed.world;
+        ProjectileEntry mine{0x74000000,0x74100000,ProjectileKind::Mine};mine.position={local.x+1000,local.y,local.z};
+        ProjectileEntry unread{0x75000000,0x75100000,ProjectileKind::Mine}; // position not read yet
+        mines.entries={mine,unread};
+        rig.memory.batches.clear();
+        const auto withMine=rig.reader.Capture(rig.seed,OptimizationTests::CompatibilityPolicy(true),&mines);
+        Expect(!rig.Queued(ProjectilePositionAddress(mine)),"CaptureCarriesMines: mine read per frame");
+        Expect(withMine.projectiles.size()==1&&withMine.projectiles[0].kind==ProjectileKind::Mine&&withMine.projectiles[0].position.x==mine.position.x,"CaptureCarriesMines: mine not carried");
+    }
     const auto none=rig.reader.Capture(rig.seed,OptimizationTests::CompatibilityPolicy(true));
     Expect(none.valid&&none.projectiles.empty(),"CaptureReadsProjectilesInSameBatch: projectiles without an index");
     std::cout<<"PASS: capture reads indexed projectile positions in its single batch, keeps only nearby readable ones\n";
@@ -149,6 +159,25 @@ inline void ProjectileIndexChecks(){
         for(const auto& s:ring)for(double v:{s[1],s[3]})Expect(v>=-1&&v<=1081,"GroundRingClipsAtCamera: segment leaves the screen vertically");
         camera.rotation={-10,180,0};
         Expect(GroundRing(ProjectionContext(camera,1920,1080),{50000,0,0},500).empty(),"GroundRingClipsAtCamera: ring behind the camera drawn");
+    }
+    {   // MinesClassifiedAndRefreshedSlowly: placed mines don't move; their
+        // position is read on the index thread, not per frame.
+        Expect(ClassifyProjectileType("B_AT_Mine_C")&&ClassifyProjectileType("B_AT_Mine_C")->kind==ProjectileKind::Mine,"Mines: AT mine not a mine");
+        ProjectileIndexer ix;std::vector<std::uint64_t> one{0xE000};nameOfType[0x60]="B_AT_Mine_C";typeOfActor[0xE000]=0x60;rootOfActor[0xE000]=0xEE00;
+        ix.Update(1,one,typeOf,rootOf,nameOf);
+        Expect(ix.Index().entries.size()==1&&ix.Index().entries[0].kind==ProjectileKind::Mine,"Mines: mine not indexed");
+        int reads=0;Vector at{500,600,700};bool fail=false;
+        const ProjectileIndexer::PositionOf read=[&](std::uint64_t address,Vector& out){++reads;
+            Expect(address==0xEE00+Offsets::ProjectileWorldTransform+offsetof(Transform,translation),"Mines: wrong position address");
+            if(fail)return false;out=at;return true;};
+        fail=true;Expect(!ix.RefreshMines(read,false)&&ix.Index().entries[0].position.x==0,"Mines: failed read stored");
+        fail=false;Expect(ix.RefreshMines(read,false)&&ix.Index().entries[0].position.x==500,"Mines: first position not stored");
+        reads=0;Expect(!ix.RefreshMines(read,false)&&reads==0,"Mines: known position read again before the refresh");
+        at.x=900;Expect(ix.RefreshMines(read,true)&&ix.Index().entries[0].position.x==900,"Mines: refresh did not pick up a moved mine");
+        Expect(!ix.RefreshMines(read,true),"Mines: unchanged refresh reported a change");
+        std::vector<std::uint64_t> addresses;ix.MineAddresses(false,addresses);
+        Expect(addresses.empty(),"Mines: known mines listed for the first read");
+        ix.MineAddresses(true,addresses);Expect(addresses.size()==1,"Mines: mine missing from the refresh list");
     }
     std::cout<<"PASS: projectile index marks frag, Molotov, C4 and mortar shells only, looks each actor and type up once, retries failed reads, drops removed actors, resets per world, reports unmatched explosive names; active filter rejects far, zero and invalid positions\n";
 }
