@@ -4798,7 +4798,7 @@ static int FindActorsMode(int argc,char** argv){
 // back to the pool, leaves the list or comes to rest, the slabs are searched
 // for a stored target point (a vector that never changes and sits near the
 // end point) and a velocity field (a vector matching the measured velocity).
-static int WatchProjectileClassesMode(int seconds,double radius){
+static int WatchProjectileClassesMode(int seconds,double radius,const std::vector<std::string>& trackNames){
     const std::uint64_t base=AttachGame();
     if(!base)return 1;
     VmmGuard guard;
@@ -4863,7 +4863,7 @@ static int WatchProjectileClassesMode(int seconds,double radius){
     }
     Log("actor array live: %zu actors, %zu types. Watching %d s, radius %.0f m.",table.size(),typeNames.size(),seconds,radius);
     Log("PROTOCOL: throw each grenade type and fire mortar shells (F8 at each release/launch); one shell onto flat ground next to you; one launcher round if available.");
-    struct Track {std::uint64_t type{},root{};std::size_t slot{};std::uint64_t addr{};double started{},lastMove{};
+    struct Track {std::uint64_t type{},root{};std::size_t slot{};std::uint64_t addr{};double started{},lastMove{};bool named{};
         std::vector<double> times;std::vector<Wardogs::Vector> positions;std::vector<std::array<std::uint8_t,0x800>> slabs;};
     std::unordered_map<std::uint64_t,Track> tracked;
     auto slotName=[&](std::size_t s){static char buf[24];if(s==RootSlot)std::snprintf(buf,sizeof(buf),"root+0x%llX",static_cast<unsigned long long>(O::SceneRelativeLocation));
@@ -4916,7 +4916,14 @@ static int WatchProjectileClassesMode(int seconds,double radius){
             if(readList(actors)){
                 std::unordered_set<std::uint64_t> current(actors.begin(),actors.end());
                 for(const auto a:actors)if(!table.count(a)){addActor(a);
-                    Log("new-actor: 0x%llX '%s'",static_cast<unsigned long long>(a),typeName(table[a].type).c_str());}
+                    const auto& nm=typeName(table[a].type);
+                    Log("new-actor: 0x%llX '%s'",static_cast<unsigned long long>(a),nm.c_str());
+                    // --track=: follow named types from the moment they appear,
+                    // whether or not they move (shell flights, stuck C4).
+                    for(const auto& want:trackNames)if(nm.find(want)!=std::string::npos&&table[a].root){
+                        auto& t=tracked[a];t.type=table[a].type;t.root=table[a].root;t.slot=RootSlot;
+                        t.addr=table[a].root+O::SceneRelativeLocation;t.started=now;t.lastMove=now;t.named=true;
+                        Log("projectile-born: actor 0x%llX '%s'",static_cast<unsigned long long>(a),nm.c_str());break;}}
                 for(auto it=tracked.begin();it!=tracked.end();){
                     if(!current.count(it->first)){finish(it->first,it->second,"vanished");it=tracked.erase(it);}else ++it;}
                 std::erase_if(table,[&](const auto& e){return !current.count(e.first);});
@@ -4925,7 +4932,7 @@ static int WatchProjectileClassesMode(int seconds,double radius){
         }
         // Sweep a third of the table per 0.1 s tick, one batch.
         std::vector<Wardogs::Reader::Range> ranges;std::vector<std::uint64_t> chunk;
-        const std::size_t take=actors.size()/3+1;
+        const std::size_t take=trackNames.empty()?actors.size()/3+1:0; // named tracking only: no motion sweep, full 10 Hz
         for(std::size_t k=0;k<take&&!actors.empty();++k){
             if(cursor>=actors.size())cursor=0;
             const auto a=actors[cursor++];
@@ -4980,9 +4987,9 @@ static int WatchProjectileClassesMode(int seconds,double radius){
                 if(t.root&&reader.Read(t.root+off,tr)&&tr.Valid()){std::snprintf(b,sizeof(b)," world+0x%X %.0f,%.0f,%.0f",off,tr.translation.x,tr.translation.y,tr.translation.z);world+=b;
                     if(!haveWorld){judged=tr.translation;haveWorld=true;}}}
             p=judged;
-            if(!t.positions.empty()&&(p-t.positions.back()).Length()/100.>100){finish(a,t,"snap");it=tracked.erase(it);continue;}
+            if(!t.named&&!t.positions.empty()&&(p-t.positions.back()).Length()/100.>100){finish(a,t,"snap");it=tracked.erase(it);continue;}
             if(t.positions.empty()||(p-t.positions.back()).Length()>1)t.lastMove=now;
-            if(now-t.lastMove>(haveWorld?3.:1.)){finish(a,t,"still");it=tracked.erase(it);continue;}
+            if(t.named?now-t.started>120:now-t.lastMove>(haveWorld?3.:1.)){finish(a,t,"still");it=tracked.erase(it);continue;}
             float fFC{};std::memcpy(&fFC,slab.data()+0xFC,4);
             Wardogs::Vector rel{};reader.Read(t.addr,rel);
             world+=" rel "+std::to_string(long(rel.x))+","+std::to_string(long(rel.y))+","+std::to_string(long(rel.z));
@@ -5000,10 +5007,14 @@ static int WatchProjectileClassesMode(int seconds,double radius){
 static int WatchProjectilesMode(int argc,char** argv){
     int seconds=300;double radius=60;std::uint64_t hotClass=0;std::uint64_t hotPosOff=0x500;
     for(int i=2;i<argc;++i)if(std::string_view(argv[i])=="--classes"){
+        std::vector<std::string> trackNames;
         for(int k=2;k<argc;++k){const std::string_view arg(argv[k]);
+            if(arg.starts_with("--track=")){std::string list(arg.substr(8));std::size_t at=0;
+                while(at<=list.size()){const auto comma=list.find(',',at);const auto part=list.substr(at,comma==std::string::npos?std::string::npos:comma-at);
+                    if(!part.empty())trackNames.push_back(part);if(comma==std::string::npos)break;at=comma+1;}}
             if(arg.starts_with("--seconds="))seconds=std::atoi(std::string(arg.substr(10)).c_str());
             if(arg.starts_with("--radius="))radius=std::atof(std::string(arg.substr(9)).c_str());}
-        return WatchProjectileClassesMode(seconds,radius);
+        return WatchProjectileClassesMode(seconds,radius,trackNames);
     }
     for(int i=2;i<argc;++i){
         const std::string_view arg(argv[i]);
