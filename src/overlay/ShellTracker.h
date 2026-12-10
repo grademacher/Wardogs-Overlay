@@ -1,8 +1,10 @@
 #pragma once
-// Mortar impact prediction (design 2026-12-10, section 4). Each active shell's
-// recent positions are fitted: x and y linear in time, z quadratic (constant
-// gravity, fitted rather than assumed). The impact is where the fitted z
-// comes down to the given ground height on the descending branch.
+// Mortar impact prediction (design 2026-12-10, section 4; model from the
+// 2026-12-10 capture). Shells follow gravity plus quadratic air drag
+// (Offsets::ShellGravity, Offsets::ShellDrag): a plain parabola was 10-110 m
+// off 10 s before impact. Each shell's position and velocity are estimated
+// from its last second of reads (quadratic least squares per axis), then
+// the model is stepped forward until the shell comes down to the ground height.
 #include <array>
 #include <cmath>
 #include <unordered_map>
@@ -12,10 +14,11 @@
 namespace Wardogs {
 class ShellTracker {
 public:
-    static constexpr double Window=2.0;      // seconds of samples kept per shell (1 s jittered ~3 m frame to frame under 30 cm noise)
+    static constexpr double Window=1.0;      // seconds of samples kept per shell for the state estimate (0.5 s jittered >2 m under 30 cm noise)
     static constexpr int MinSamples=6;       // distinct positions before predicting
-    static constexpr double MinSpan=0.15;    // seconds covered before predicting
-    static constexpr double MinGravity=100.; // cm/s^2; weaker fitted gravity = no prediction
+    static constexpr double MinSpan=0.3;     // seconds covered before predicting
+    static constexpr double Step=0.02;       // model integration step, seconds
+    static constexpr double MaxFlight=60.;   // give up stepping after this long
 
     std::vector<ShellImpact> Update(const std::vector<ActiveProjectile>& active,double time,double groundZ){
         std::vector<ShellImpact> out;
@@ -74,17 +77,26 @@ private:
         if(int(s.size())<MinSamples||s.back().time-s.front().time<MinSpan)return false;
         const double t0=s.back().time;
         std::array<double,3> x{},y{},z{};
-        if(!Fit(s,t0,1,[](Vector v){return v.x;},x)||!Fit(s,t0,1,[](Vector v){return v.y;},y)||!Fit(s,t0,2,[](Vector v){return v.z;},z))return false;
-        const double a=z[2],b=z[1],c=z[0]-groundZ;
-        if(!(a<=-MinGravity/2))return false;
-        const double disc=b*b-4*a*c;
-        if(!(disc>=0))return false;
-        const double tau=(-b-std::sqrt(disc))/(2*a); // larger root, since a < 0
-        const double left=tau-(time-t0);
-        if(!(left>0)||!std::isfinite(left))return false;
-        impact.point={x[0]+x[1]*tau,y[0]+y[1]*tau,groundZ};
-        impact.secondsLeft=left;
-        return true;
+        if(!Fit(s,t0,2,[](Vector v){return v.x;},x)||!Fit(s,t0,2,[](Vector v){return v.y;},y)||!Fit(s,t0,2,[](Vector v){return v.z;},z))return false;
+        Vector p{x[0],y[0],z[0]},v{x[1],y[1],z[1]};
+        if(!p.Valid()||!std::isfinite(v.x)||!std::isfinite(v.y)||!std::isfinite(v.z))return false;
+        double tau=0;
+        while(tau<MaxFlight){
+            const double speed=v.Length();
+            const Vector a{-Offsets::ShellDrag*speed*v.x,-Offsets::ShellDrag*speed*v.y,-Offsets::ShellGravity-Offsets::ShellDrag*speed*v.z};
+            const Vector n{p.x+v.x*Step+.5*a.x*Step*Step,p.y+v.y*Step+.5*a.y*Step*Step,p.z+v.z*Step+.5*a.z*Step*Step};
+            const double vz=v.z+a.z*Step;
+            if(vz<0&&n.z<=groundZ){
+                const double k=p.z==n.z?0.:(p.z-groundZ)/(p.z-n.z);
+                const double left=tau+Step*k-(time-t0);
+                if(!(left>0)||!std::isfinite(left))return false; // already at or below the ground
+                impact.point={p.x+(n.x-p.x)*k,p.y+(n.y-p.y)*k,groundZ};
+                impact.secondsLeft=left;
+                return true;
+            }
+            p=n;v={v.x+a.x*Step,v.y+a.y*Step,vz};tau+=Step;
+        }
+        return false;
     }
 };
 }
