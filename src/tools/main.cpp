@@ -4863,7 +4863,7 @@ static int WatchProjectileClassesMode(int seconds,double radius){
     }
     Log("actor array live: %zu actors, %zu types. Watching %d s, radius %.0f m.",table.size(),typeNames.size(),seconds,radius);
     Log("PROTOCOL: throw each grenade type and fire mortar shells (F8 at each release/launch); one shell onto flat ground next to you; one launcher round if available.");
-    struct Track {std::uint64_t type{};std::size_t slot{};std::uint64_t addr{};double started{},lastMove{};
+    struct Track {std::uint64_t type{},root{};std::size_t slot{};std::uint64_t addr{};double started{},lastMove{};
         std::vector<double> times;std::vector<Wardogs::Vector> positions;std::vector<std::array<std::uint8_t,0x800>> slabs;};
     std::unordered_map<std::uint64_t,Track> tracked;
     auto slotName=[&](std::size_t s){static char buf[24];if(s==RootSlot)std::snprintf(buf,sizeof(buf),"root+0x%llX",static_cast<unsigned long long>(O::SceneRelativeLocation));
@@ -4960,7 +4960,7 @@ static int WatchProjectileClassesMode(int seconds,double radius){
                 Log("projectile-moving: actor 0x%llX type '%s' (0x%llX) pooled=%s posoff %s speed %.0f dist %.0f fuseFC %.2f fuse104 %.2f",
                     static_cast<unsigned long long>(a),typeName(info.type).c_str(),static_cast<unsigned long long>(info.type),
                     atStart.count(a)?"yes":"no",slotName(slot).c_str(),speed,dist,fFC,f104);
-                auto& t=tracked[a];t.type=info.type;t.slot=slot;t.addr=slot==RootSlot?info.root+O::SceneRelativeLocation:a+PosOffsets[slot];
+                auto& t=tracked[a];t.type=info.type;t.root=info.root;t.slot=slot;t.addr=slot==RootSlot?info.root+O::SceneRelativeLocation:a+PosOffsets[slot];
                 t.started=now;t.lastMove=now;
                 break;
             }
@@ -4972,11 +4972,21 @@ static int WatchProjectileClassesMode(int seconds,double radius){
             Wardogs::Vector p{};
             const bool got=reader.ReadRaw(a,slab.data(),slab.size())&&reader.Read(t.addr,p)&&p.Valid();
             if(!got){++it;continue;}
+            // World transform of the root (the player reader tries 0x1D0/0x1E0/0x210):
+            // follows an attached projectile (stuck C4) where the relative location
+            // does not, so motion is judged on it when one is readable.
+            std::string world;Wardogs::Vector judged=p;bool haveWorld=false;
+            for(const int off:{0x1D0,0x1E0,0x210}){Wardogs::Transform tr{};char b[80];
+                if(t.root&&reader.Read(t.root+off,tr)&&tr.Valid()){std::snprintf(b,sizeof(b)," world+0x%X %.0f,%.0f,%.0f",off,tr.translation.x,tr.translation.y,tr.translation.z);world+=b;
+                    if(!haveWorld){judged=tr.translation;haveWorld=true;}}}
+            p=judged;
             if(!t.positions.empty()&&(p-t.positions.back()).Length()/100.>100){finish(a,t,"snap");it=tracked.erase(it);continue;}
             if(t.positions.empty()||(p-t.positions.back()).Length()>1)t.lastMove=now;
-            if(now-t.lastMove>1){finish(a,t,"still");it=tracked.erase(it);continue;}
+            if(now-t.lastMove>(haveWorld?3.:1.)){finish(a,t,"still");it=tracked.erase(it);continue;}
             float fFC{};std::memcpy(&fFC,slab.data()+0xFC,4);
-            Log("projectile-track: actor 0x%llX t=%.2f pos %.0f,%.0f,%.0f fuseFC %.2f",static_cast<unsigned long long>(a),now-t.started,p.x,p.y,p.z,fFC);
+            Wardogs::Vector rel{};reader.Read(t.addr,rel);
+            world+=" rel "+std::to_string(long(rel.x))+","+std::to_string(long(rel.y))+","+std::to_string(long(rel.z));
+            Log("projectile-track: actor 0x%llX t=%.2f pos %.0f,%.0f,%.0f fuseFC %.2f%s",static_cast<unsigned long long>(a),now-t.started,p.x,p.y,p.z,fFC,world.c_str());
             t.times.push_back(now);t.positions.push_back(p);
             if(t.slabs.size()<200)t.slabs.push_back(slab);
             ++it;
