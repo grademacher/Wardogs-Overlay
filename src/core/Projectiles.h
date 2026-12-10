@@ -21,12 +21,13 @@ struct ProjectileType {std::string_view pattern;ProjectileKind kind;};
 // smoke or signal grenades). Matched as substrings of the type name; the
 // related B_Molotov_TriggerVolume_C / B_Molotov_FireField_C do not contain
 // "B_Molotov_C".
-inline constexpr std::array<ProjectileType,5> ProjectileTypes{{
+inline constexpr std::array<ProjectileType,6> ProjectileTypes{{
     {"B_FragGrenade_C",ProjectileKind::Grenade},
     {"B_Molotov_C",ProjectileKind::Grenade},
     {"B_ThrowableC4_C",ProjectileKind::Grenade},
     {"BP_120x800mm_C",ProjectileKind::MortarShell},
-    {"B_AT_Mine_C",ProjectileKind::Mine}, // seen in the 2026-12-10 capture
+    {"B_AT_Mine_C",ProjectileKind::Mine},   // capture 2026-12-10: static, world position at root+0x210
+    {"B_Claymore_C",ProjectileKind::Mine},  // capture 2026-12-10 (type name; position not yet checked)
 }};
 inline const ProjectileType* ClassifyProjectileType(std::string_view name){
     for(const auto& type:ProjectileTypes)if(name.find(type.pattern)!=std::string_view::npos)return &type;

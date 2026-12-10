@@ -4899,6 +4899,15 @@ static int WatchProjectileClassesMode(int seconds,double radius,const std::vecto
         }
         if(!constants&&!velocities)Log("projectile-field: actor 0x%llX none",static_cast<unsigned long long>(a));
     };
+    // --track= also follows matching actors already in the level (placed
+    // mines and claymores), logged as projectile-present.
+    for(const auto& [a,e]:table){
+        const auto& nm=typeName(e.type);
+        for(const auto& want:trackNames)if(nm.find(want)!=std::string::npos&&e.root){
+            auto& t=tracked[a];t.type=e.type;t.root=e.root;t.slot=RootSlot;
+            t.addr=e.root+O::SceneRelativeLocation;t.started=Seconds();t.lastMove=t.started;t.named=true;
+            Log("projectile-present: actor 0x%llX '%s'",static_cast<unsigned long long>(a),nm.c_str());break;}
+    }
     const auto deadline=Clock::now()+std::chrono::seconds(seconds);
     double lastList=Seconds(),lastRoster=Seconds(),lastBeat=0;std::size_t cursor=0;bool f8Held=false;
     while(running&&Clock::now()<deadline){

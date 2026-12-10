@@ -163,6 +163,7 @@ inline void ProjectileIndexChecks(){
     {   // MinesClassifiedAndRefreshedSlowly: placed mines don't move; their
         // position is read on the index thread, not per frame.
         Expect(ClassifyProjectileType("B_AT_Mine_C")&&ClassifyProjectileType("B_AT_Mine_C")->kind==ProjectileKind::Mine,"Mines: AT mine not a mine");
+        Expect(ClassifyProjectileType("B_Claymore_C")&&ClassifyProjectileType("B_Claymore_C")->kind==ProjectileKind::Mine,"Mines: claymore not a mine");
         ProjectileIndexer ix;std::vector<std::uint64_t> one{0xE000};nameOfType[0x60]="B_AT_Mine_C";typeOfActor[0xE000]=0x60;rootOfActor[0xE000]=0xEE00;
         ix.Update(1,one,typeOf,rootOf,nameOf);
         Expect(ix.Index().entries.size()==1&&ix.Index().entries[0].kind==ProjectileKind::Mine,"Mines: mine not indexed");
