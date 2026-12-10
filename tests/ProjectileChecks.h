@@ -106,6 +106,13 @@ inline void ProjectileIndexChecks(){
         ix.Update(1,one,typeOf,rootOf,nameOf);reset();
         Expect(ix.Update(2,one,typeOf,rootOf,nameOf)&&nameCalls==1&&typeCalls==1&&ix.Index().world==2&&ix.Index().entries.size()==1,"IndexerResetsOnWorldChange: caches kept across worlds");
     }
+    {   // UnseenListsOnlyNewActors: what the index thread batch-reads.
+        ProjectileIndexer ix;std::vector<std::uint64_t> two{0x9000,0xC000};typeOfActor[0xC000]=0x40;
+        Expect(ix.Unseen(two)==two,"UnseenListsOnlyNewActors: fresh indexer hides actors");
+        ix.Update(1,two,typeOf,rootOf,nameOf);
+        std::vector<std::uint64_t> three{0x9000,0xC000,0xD000};
+        Expect(ix.Unseen(three)==std::vector<std::uint64_t>{0xD000},"UnseenListsOnlyNewActors: seen actors listed again");
+    }
     {   // UnmatchedProjectileNamesReported once
         ProjectileIndexer ix;std::vector<std::uint64_t> two{0xB000,0xB008};typeOfActor[0xB000]=typeOfActor[0xB008]=0x50;
         ix.Update(1,two,typeOf,rootOf,nameOf);

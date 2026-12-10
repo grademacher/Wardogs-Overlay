@@ -85,6 +85,12 @@ public:
         }
         return changed;
     }
+    // Actors Update would look up: lets the caller batch their type reads.
+    std::vector<std::uint64_t> Unseen(const std::vector<std::uint64_t>& actors) const {
+        std::vector<std::uint64_t> out;
+        for(const auto a:actors)if(a&&!seen_.contains(a))out.push_back(a);
+        return out;
+    }
     const ProjectileIndex& Index() const {return index_;}
     std::size_t NameLookups() const {return nameLookups_;}
     // Projectile-looking type names that matched no row since the last call.
