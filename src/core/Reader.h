@@ -379,6 +379,10 @@ struct Frame {
     // Robust squad signal for matchmade squads, whose shared-Guid behaviour is
     // unverified; pre-made squads also match by Guid (Player.squad).
     std::vector<std::uint64_t> squadMemberStates;
+    // Grenades and mortar shells read this capture (index from the projectile
+    // thread), and mortar landing predictions made from them (motion thread).
+    std::vector<ActiveProjectile> projectiles;
+    std::vector<ShellImpact> shellImpacts;
 };
 // What the ESP will actually draw. Readers use it to skip poses and health for
 // players that would be filtered out anyway.

@@ -1,5 +1,6 @@
 #pragma once
 // Grenade and mortar indicator: projectile index and mortar impact fit.
+#include "OptimizationChecks.h"
 #include "../src/core/Projectiles.h"
 #include "../src/overlay/ShellTracker.h"
 #include <cmath>
@@ -33,6 +34,28 @@ inline ActiveProjectile Shell(Vector p,ProjectileKind kind=ProjectileKind::Morta
     return {0x5000,kind,p};}
 inline std::size_t SampleAt(double t){return std::size_t(std::lround(t*100));}
 
+// Capture reads indexed projectiles in its one scatter batch and keeps the
+// ones near the player.
+inline void CaptureProjectileChecks(){
+    constexpr std::uint64_t base=0x10000000;
+    OptimizationTests::MotionRig rig(3,base);
+    const Vector local=rig.seed.local.position;
+    ProjectileIndex index;index.world=rig.seed.world;
+    index.entries={{0x71000000,0x71100000,ProjectileKind::Grenade},{0x72000000,0x72100000,ProjectileKind::MortarShell},{0x73000000,0x73100000,ProjectileKind::Grenade}};
+    Transform near;near.translation={local.x+2000,local.y,local.z};rig.memory.Put(0x71100000+Offsets::ProjectileWorldTransform,near);
+    Transform far;far.translation={local.x+1.37e6,local.y,local.z};rig.memory.Put(0x72100000+Offsets::ProjectileWorldTransform,far);
+    // 0x73000000's root is unreadable (detonated between index and read).
+    rig.memory.batches.clear();
+    const auto frame=rig.reader.Capture(rig.seed,OptimizationTests::CompatibilityPolicy(true),&index);
+    Expect(rig.memory.batches.size()==1&&rig.memory.strayReads==0,"CaptureReadsProjectilesInSameBatch: projectile read outside the one batch");
+    Expect(frame.valid,"CaptureReadsProjectilesInSameBatch: frame invalid");
+    for(const auto& e:index.entries)Expect(rig.Queued(ProjectilePositionAddress(e)),"CaptureReadsProjectilesInSameBatch: projectile position not queued");
+    Expect(frame.projectiles.size()==1&&frame.projectiles[0].actor==0x71000000&&frame.projectiles[0].kind==ProjectileKind::Grenade
+        &&(frame.projectiles[0].position-near.translation).Length()<1e-6,"CaptureReadsProjectilesInSameBatch: wrong projectiles kept");
+    const auto none=rig.reader.Capture(rig.seed,OptimizationTests::CompatibilityPolicy(true));
+    Expect(none.valid&&none.projectiles.empty(),"CaptureReadsProjectilesInSameBatch: projectiles without an index");
+    std::cout<<"PASS: capture reads indexed projectile positions in its single batch, keeps only nearby readable ones\n";
+}
 inline void ProjectileIndexChecks(){
     {   // ClassifiesKnownTypes
         for(const char* n:{"B_FragGrenade_C","B_Molotov_C","B_ThrowableC4_C"})
