@@ -10,6 +10,7 @@
 #include "AnchorsChecks.h"
 #include "BoneChecks.h"
 #include "RawChecks.h"
+#include "ProjectileChecks.h"
 
 using namespace Wardogs;
 static void Require(bool ok,const char* message){if(!ok)throw std::runtime_error(message);}
@@ -76,6 +77,7 @@ int main(){
         OptimizationTests::AnchorsTests::AnchorsChecks();
         OptimizationTests::BoneTests::BoneChecks();
         OptimizationTests::RawTests::RawHistoryChecks();OptimizationTests::RawTests::ReadChannelChecks();OptimizationTests::RawTests::ScreenJumpsChecks();OptimizationTests::RawTests::SmoothingChecks();OptimizationTests::RawTests::WorldJumpsChecks();OptimizationTests::RawTests::StepFillChecks();
+        OptimizationTests::ProjectileTests::ShellTrackerChecks();
         std::cout<<"PASS: all checks\n";
         return 0;
     }catch(const std::exception& e){std::cerr<<"FAIL: "<<e.what()<<"\n";return 1;}
