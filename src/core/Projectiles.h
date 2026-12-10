@@ -1,13 +1,99 @@
 #pragma once
-// Grenade and mortar indicator (design 2026-12-10): projectile kinds and the
-// per-frame shapes carried on Frame.
+// Grenade and mortar indicator (design 2026-12-10). Throwables and mortar
+// shells are new actors per throw/shot (capture 2026-12-10), told apart by
+// type name. The index thread feeds the level actor list to ProjectileIndexer,
+// which looks up the type of each actor once and the name of each type once;
+// the motion reader then reads each indexed actor's position every frame.
+#include <array>
 #include <cstdint>
+#include <functional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 #include "core/Reader.h"
 
 namespace Wardogs {
-enum class ProjectileKind : std::uint8_t {Grenade,MortarShell};
-// A projectile read this frame and judged active. fuse is NaN when the kind has none.
-struct ActiveProjectile {std::uint64_t actor{};ProjectileKind kind{};Vector position{};float fuse{};};
-// Predicted landing of a mortar shell; secondsLeft > 0.
-struct ShellImpact {std::uint64_t actor{};Vector point{};double secondsLeft{};};
+struct ProjectileType {std::string_view pattern;ProjectileKind kind;};
+// Marked types (Garrett 2026-12-10: frag, Molotov, C4 and mortar shells; not
+// smoke or signal grenades). Matched as substrings of the type name; the
+// related B_Molotov_TriggerVolume_C / B_Molotov_FireField_C do not contain
+// "B_Molotov_C".
+inline constexpr std::array<ProjectileType,4> ProjectileTypes{{
+    {"B_FragGrenade_C",ProjectileKind::Grenade},
+    {"B_Molotov_C",ProjectileKind::Grenade},
+    {"B_ThrowableC4_C",ProjectileKind::Grenade},
+    {"BP_120x800mm_C",ProjectileKind::MortarShell},
+}};
+inline const ProjectileType* ClassifyProjectileType(std::string_view name){
+    for(const auto& type:ProjectileTypes)if(name.find(type.pattern)!=std::string_view::npos)return &type;
+    return nullptr;
+}
+// Names worth a log line when no table row matches them: a renamed or new
+// explosive after a game update.
+inline bool LooksLikeProjectile(std::string_view name){
+    for(const std::string_view word:{"Grenade","Molotov","C4","Mortar","Shell","Projectile","mm_C"})
+        if(name.find(word)!=std::string_view::npos)return true;
+    return false;
+}
+struct ProjectileEntry {std::uint64_t actor{},root{};ProjectileKind kind{};};
+struct ProjectileIndex {std::uint64_t world{};std::vector<ProjectileEntry> entries;};
+// Address of the root's world-space position (Transform translation).
+inline std::uint64_t ProjectilePositionAddress(const ProjectileEntry& e){return e.root+Offsets::ProjectileWorldTransform+offsetof(Transform,translation);}
+inline constexpr double ProjectilePlausibleCm=300*100.;
+inline bool ProjectileActive(Vector position,Vector local){
+    if(!position.Valid()||(position.x==0&&position.y==0&&position.z==0))return false;
+    return (position-local).Length()<=ProjectilePlausibleCm;
+}
+
+class ProjectileIndexer {
+public:
+    using PointerOf=std::function<std::uint64_t(std::uint64_t)>; // 0 on read failure
+    using NameOf=std::function<std::string(std::uint64_t type)>;  // "" on failure
+    // Feed the current actor list. Types are looked up only for actors not
+    // seen before (a failed lookup is retried next call), names once per type,
+    // roots only for matched actors. A world change clears everything first.
+    // Returns true when the index changed.
+    bool Update(std::uint64_t world,const std::vector<std::uint64_t>& actors,const PointerOf& typeOf,const PointerOf& rootOf,const NameOf& nameOf){
+        bool changed=false;
+        if(world!=index_.world){seen_.clear();types_.clear();index_={world,{}};changed=true;}
+        std::unordered_set<std::uint64_t> present(actors.begin(),actors.end());
+        std::erase_if(seen_,[&](const auto& e){return !present.contains(e.first);});
+        const auto before=index_.entries.size();
+        std::erase_if(index_.entries,[&](const auto& e){return !present.contains(e.actor);});
+        changed|=index_.entries.size()!=before;
+        for(const auto actor:actors){
+            if(!actor||seen_.contains(actor))continue;
+            const auto type=typeOf(actor);
+            if(!type)continue; // retried next call
+            auto known=types_.find(type);
+            if(known==types_.end()){
+                const auto name=nameOf(type);
+                if(name.empty())continue; // name read failed: retried next call
+                ++nameLookups_;
+                const auto* match=ClassifyProjectileType(name);
+                if(!match&&LooksLikeProjectile(name))unmatched_.push_back(name);
+                known=types_.emplace(type,match).first;
+            }
+            if(known->second){
+                const auto root=rootOf(actor);
+                if(!root)continue; // retried next call
+                index_.entries.push_back({actor,root,known->second->kind});changed=true;
+            }
+            seen_.emplace(actor,true);
+        }
+        return changed;
+    }
+    const ProjectileIndex& Index() const {return index_;}
+    std::size_t NameLookups() const {return nameLookups_;}
+    // Projectile-looking type names that matched no row since the last call.
+    std::vector<std::string> TakeUnmatched(){return std::exchange(unmatched_,{});}
+private:
+    ProjectileIndex index_;
+    std::unordered_map<std::uint64_t,bool> seen_;
+    std::unordered_map<std::uint64_t,const ProjectileType*> types_;
+    std::vector<std::string> unmatched_;
+    std::size_t nameLookups_{};
+};
 }

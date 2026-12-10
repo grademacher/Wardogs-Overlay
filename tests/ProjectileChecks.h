@@ -6,6 +6,8 @@
 #include <iostream>
 #include <random>
 #include <stdexcept>
+#include <limits>
+#include <unordered_map>
 
 namespace OptimizationTests::ProjectileTests {
 using namespace Wardogs;
@@ -28,9 +30,74 @@ inline Flight MakeFlight(Vector v={15000,1000,30000}){ // ~400 m range, ~18 s, l
 }
 inline const Flight& Reference(){static const Flight f=MakeFlight();return f;}
 inline ActiveProjectile Shell(Vector p,ProjectileKind kind=ProjectileKind::MortarShell){
-    return {0x5000,kind,p,std::numeric_limits<float>::quiet_NaN()};}
+    return {0x5000,kind,p};}
 inline std::size_t SampleAt(double t){return std::size_t(std::lround(t*100));}
 
+inline void ProjectileIndexChecks(){
+    {   // ClassifiesKnownTypes
+        for(const char* n:{"B_FragGrenade_C","B_Molotov_C","B_ThrowableC4_C"})
+            Expect(ClassifyProjectileType(n)&&ClassifyProjectileType(n)->kind==ProjectileKind::Grenade,"ClassifiesKnownTypes: throwable not a grenade");
+        Expect(ClassifyProjectileType("BP_120x800mm_C")&&ClassifyProjectileType("BP_120x800mm_C")->kind==ProjectileKind::MortarShell,"ClassifiesKnownTypes: shell not a mortar shell");
+        for(const char* n:{"B_SmokeGrenade_White_C","B_SmokeGrenade_Red_C","B_Molotov_TriggerVolume_C","B_Molotov_FireField_C","BP_SmokeGrenadeVFX_C",
+                           "B_WorldSmokeGrenade_Blue_C","GC_Grenade_Explode_C","GC_C4_Explode_C","B_WDCore_MoverPlayerCharacter_C","BP_Character_C"})
+            Expect(!ClassifyProjectileType(n),"ClassifiesKnownTypes: unmarked type matched");
+    }
+    // Fake game: actor -> type, type -> name, actor -> root.
+    std::unordered_map<std::uint64_t,std::uint64_t> typeOfActor,rootOfActor;std::unordered_map<std::uint64_t,std::string> nameOfType{
+        {0x10,"B_FragGrenade_C"},{0x20,"BP_120x800mm_C"},{0x30,"B_SmokeGrenade_White_C"},{0x40,"PCGPartitionActor"},{0x50,"B_NewGrenade_C"}};
+    int typeCalls=0,nameCalls=0,rootCalls=0;bool failType=false,failName=false,failRoot=false;
+    const ProjectileIndexer::PointerOf typeOf=[&](std::uint64_t a)->std::uint64_t{++typeCalls;if(failType)return 0;auto it=typeOfActor.find(a);return it==typeOfActor.end()?0:it->second;};
+    const ProjectileIndexer::PointerOf rootOf=[&](std::uint64_t a)->std::uint64_t{++rootCalls;if(failRoot)return 0;auto it=rootOfActor.find(a);return it==rootOfActor.end()?0:it->second;};
+    const ProjectileIndexer::NameOf nameOf=[&](std::uint64_t t)->std::string{++nameCalls;if(failName)return {};auto it=nameOfType.find(t);return it==nameOfType.end()?std::string{}:it->second;};
+    std::vector<std::uint64_t> actors;
+    for(std::uint64_t i=0;i<50;++i){const auto a=0x1000+i*8;actors.push_back(a);typeOfActor[a]=i<25?0x40:0x30;}
+    auto reset=[&]{typeCalls=nameCalls=rootCalls=0;};
+    {   // IndexerLooksUpEachTypeOnce
+        ProjectileIndexer ix;reset();
+        ix.Update(1,actors,typeOf,rootOf,nameOf);
+        Expect(nameCalls==2&&typeCalls==50,"IndexerLooksUpEachTypeOnce: names or types read more than once");
+        reset();ix.Update(1,actors,typeOf,rootOf,nameOf);
+        Expect(typeCalls==0&&nameCalls==0,"IndexerLooksUpEachTypeOnce: known actors looked up again");
+        Expect(ix.Index().entries.empty()&&rootCalls==0,"IndexerLooksUpEachTypeOnce: unmarked actors indexed or rooted");
+    }
+    {   // IndexerAddsNewActorsOnly + IndexerDropsRemovedActors
+        ProjectileIndexer ix;ix.Update(1,actors,typeOf,rootOf,nameOf);
+        auto more=actors;more.push_back(0x9000);typeOfActor[0x9000]=0x10;rootOfActor[0x9000]=0x9900;
+        reset();const bool changed=ix.Update(1,more,typeOf,rootOf,nameOf);
+        Expect(changed&&typeCalls==1&&nameCalls==1&&ix.Index().entries.size()==1,"IndexerAddsNewActorsOnly: new grenade not indexed with one lookup");
+        const auto& e=ix.Index().entries[0];
+        Expect(e.actor==0x9000&&e.root==0x9900&&e.kind==ProjectileKind::Grenade,"IndexerAddsNewActorsOnly: entry fields wrong");
+        Expect(ProjectilePositionAddress(e)==0x9900+Offsets::ProjectileWorldTransform+offsetof(Transform,translation),"IndexerAddsNewActorsOnly: position address wrong");
+        Expect(ix.Update(1,actors,typeOf,rootOf,nameOf)&&ix.Index().entries.empty(),"IndexerDropsRemovedActors: detonated grenade kept");
+    }
+    {   // IndexerRetriesFailedLookups: type, name and root reads that fail are retried.
+        ProjectileIndexer ix;std::vector<std::uint64_t> one{0xA000};typeOfActor[0xA000]=0x20;rootOfActor[0xA000]=0xAA00;
+        failType=true;ix.Update(1,one,typeOf,rootOf,nameOf);failType=false;
+        failName=true;ix.Update(1,one,typeOf,rootOf,nameOf);failName=false;
+        failRoot=true;ix.Update(1,one,typeOf,rootOf,nameOf);failRoot=false;
+        Expect(ix.Index().entries.empty(),"IndexerRetriesFailedLookups: indexed without its reads");
+        Expect(ix.Update(1,one,typeOf,rootOf,nameOf)&&ix.Index().entries.size()==1&&ix.Index().entries[0].kind==ProjectileKind::MortarShell,"IndexerRetriesFailedLookups: not indexed once reads succeed");
+    }
+    {   // IndexerResetsOnWorldChange
+        ProjectileIndexer ix;std::vector<std::uint64_t> one{0x9000};
+        ix.Update(1,one,typeOf,rootOf,nameOf);reset();
+        Expect(ix.Update(2,one,typeOf,rootOf,nameOf)&&nameCalls==1&&typeCalls==1&&ix.Index().world==2&&ix.Index().entries.size()==1,"IndexerResetsOnWorldChange: caches kept across worlds");
+    }
+    {   // UnmatchedProjectileNamesReported once
+        ProjectileIndexer ix;std::vector<std::uint64_t> two{0xB000,0xB008};typeOfActor[0xB000]=typeOfActor[0xB008]=0x50;
+        ix.Update(1,two,typeOf,rootOf,nameOf);
+        auto names=ix.TakeUnmatched();
+        Expect(names.size()==1&&names[0]=="B_NewGrenade_C"&&ix.TakeUnmatched().empty(),"UnmatchedProjectileNamesReported: renamed explosive not reported exactly once");
+    }
+    {   // ActiveFilterRejectsFarAndZero
+        const Vector local{1000,2000,300};
+        Expect(ProjectileActive({1000+2000,2000,300},local),"ActiveFilter: 20 m grenade rejected");
+        Expect(!ProjectileActive({1000+1.37e6,2000,300},local),"ActiveFilter: 13.7 km object accepted");
+        Expect(!ProjectileActive({0,0,0},local),"ActiveFilter: 0,0,0 accepted");
+        Expect(!ProjectileActive({std::numeric_limits<double>::quiet_NaN(),0,0},local),"ActiveFilter: NaN accepted");
+    }
+    std::cout<<"PASS: projectile index marks frag, Molotov, C4 and mortar shells only, looks each actor and type up once, retries failed reads, drops removed actors, resets per world, reports unmatched explosive names; active filter rejects far, zero and invalid positions\n";
+}
 inline void ShellTrackerChecks(){
     const auto& f=Reference();
     Expect(f.landingTime>15&&f.landing.x>10000,"reference flight implausible");
