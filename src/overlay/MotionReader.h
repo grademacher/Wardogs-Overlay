@@ -775,6 +775,7 @@ public:
         if(projectiles&&projectiles->world==seed.world)
             for(const auto& e:projectiles->entries){
                 Vector position=e.position; // mines: read on the index thread
+                if(e.kind==ProjectileKind::Mine&&!e.placed)continue; // placement preview
                 if((e.kind==ProjectileKind::Mine||Read(ProjectilePositionAddress(e),position))&&ProjectileActive(position,frame.local.position,e.kind))
                     frame.projectiles.push_back({e.actor,e.kind,position});
             }

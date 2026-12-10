@@ -41,8 +41,9 @@ inline bool LooksLikeProjectile(std::string_view name){
     return false;
 }
 // position: mines only, read on the index thread (they don't move once
-// placed); 0,0,0 until the first read.
-struct ProjectileEntry {std::uint64_t actor{},root{};ProjectileKind kind{};Vector position{};};
+// placed); 0,0,0 until the first read. placed: mines only, the actor has an
+// owner; the placement preview while a player holds a mine has none.
+struct ProjectileEntry {std::uint64_t actor{},root{};ProjectileKind kind{};Vector position{};bool placed{};};
 struct ProjectileIndex {std::uint64_t world{};std::vector<ProjectileEntry> entries;};
 // Address of the root's world-space position (Transform translation).
 inline std::uint64_t ProjectilePositionAddress(const ProjectileEntry& e){return e.root+Offsets::ProjectileWorldTransform+offsetof(Transform,translation);}
@@ -114,19 +115,24 @@ public:
         for(const auto a:actors)if(a&&!seen_.contains(a))out.push_back(a);
         return out;
     }
-    // Mine position addresses to read: those not read yet, or all (refresh).
+    // Mine addresses to read (position and owner): mines not read yet or not
+    // placed yet, or all (refresh).
     void MineAddresses(bool all,std::vector<std::uint64_t>& out) const {
         out.clear();
-        for(const auto& e:index_.entries)if(e.kind==ProjectileKind::Mine&&(all||IsZero(e.position)))out.push_back(ProjectilePositionAddress(e));
+        for(const auto& e:index_.entries)if(NeedsRead(e,all)){out.push_back(ProjectilePositionAddress(e));out.push_back(e.actor+Offsets::ActorOwner);}
     }
-    // Read mine positions (same choice as MineAddresses). True when one changed.
-    bool RefreshMines(const PositionOf& read,bool all){
+    // Read mine positions and owners (same choice as MineAddresses). True
+    // when a position or placed state changed.
+    bool RefreshMines(const PositionOf& read,const PointerOf& ownerOf,bool all){
         bool changed=false;
         for(auto& e:index_.entries){
-            if(e.kind!=ProjectileKind::Mine||!(all||IsZero(e.position)))continue;
+            if(!NeedsRead(e,all))continue;
             Vector p{};
             if(!read(ProjectilePositionAddress(e),p)||!p.Valid()||IsZero(p))continue;
             if((p-e.position).Length()>1){e.position=p;changed=true;}
+            // Placed only ever turns on: placing a mine spawns a new actor, so a
+            // failed owner read later must not hide a placed one.
+            if(!e.placed&&ownerOf(e.actor+Offsets::ActorOwner)){e.placed=true;changed=true;}
         }
         return changed;
     }
@@ -139,6 +145,7 @@ public:
     std::vector<std::string> TakeUnmatched(){return std::exchange(unmatched_,{});}
 private:
     static bool IsZero(Vector p){return p.x==0&&p.y==0&&p.z==0;}
+    static bool NeedsRead(const ProjectileEntry& e,bool all){return e.kind==ProjectileKind::Mine&&(all||IsZero(e.position)||!e.placed);}
     ProjectileIndex index_;
     std::unordered_map<std::uint64_t,bool> seen_;
     std::unordered_map<std::uint64_t,const ProjectileType*> types_;

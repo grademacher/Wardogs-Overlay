@@ -4887,12 +4887,24 @@ static int WatchProjectileClassesMode(int seconds,double radius,const std::vecto
     Log("actor array live: %zu actors, %zu types. Watching %d s, radius %.0f m.",table.size(),typeNames.size(),seconds,radius);
     Log("PROTOCOL: throw each grenade type and fire mortar shells (F8 at each release/launch); one shell onto flat ground next to you; one launcher round if available.");
     struct Track {std::uint64_t type{},root{};std::size_t slot{};std::uint64_t addr{};double started{},lastMove{};bool named{};
-        std::vector<double> times;std::vector<Wardogs::Vector> positions;std::vector<std::array<std::uint8_t,0x800>> slabs;};
+        std::vector<double> times;std::vector<Wardogs::Vector> positions;std::vector<std::array<std::uint8_t,0x800>> slabs;
+        std::array<std::uint8_t,0x400> rootFirst{},rootLast{};bool haveRoot{};};
     std::unordered_map<std::uint64_t,Track> tracked;
     auto slotName=[&](std::size_t s){static char buf[24];if(s==RootSlot)std::snprintf(buf,sizeof(buf),"root+0x%llX",static_cast<unsigned long long>(O::SceneRelativeLocation));
         else std::snprintf(buf,sizeof(buf),"+0x%llX",static_cast<unsigned long long>(PosOffsets[s]));return std::string(buf);};
     auto finish=[&](std::uint64_t a,Track& t,const char* reason){
         const auto last=t.positions.empty()?Wardogs::Vector{}:t.positions.back();
+        // Named tracks: first and last actor and root bytes to track-dumps\ for
+        // offline comparison (2026-12-10: mine placement preview vs placed mine).
+        if(t.named&&!t.slabs.empty()){
+            std::filesystem::create_directories("track-dumps");
+            char path[96];std::snprintf(path,sizeof(path),"track-dumps/%llX-%s.bin",static_cast<unsigned long long>(a),reason);
+            if(FILE* f=std::fopen(path,"wb")){
+                std::fwrite(t.slabs.front().data(),1,0x800,f);std::fwrite(t.slabs.back().data(),1,0x800,f);
+                std::fwrite(t.rootFirst.data(),1,0x400,f);std::fwrite(t.rootLast.data(),1,0x400,f);std::fclose(f);
+                Log("projectile-dump: actor 0x%llX '%s' %s (%zu samples, root %s)",static_cast<unsigned long long>(a),typeName(t.type).c_str(),path,t.slabs.size(),t.haveRoot?"yes":"no");
+            }
+        }
         Log("projectile-end: actor 0x%llX '%s' reason %s flight %.2f s lastpos %.0f,%.0f,%.0f you %.0f,%.0f,%.0f",
             static_cast<unsigned long long>(a),typeName(t.type).c_str(),reason,t.times.empty()?0.:t.times.back()-t.started,
             last.x,last.y,last.z,localPos.x,localPos.y,localPos.z);
@@ -5039,6 +5051,9 @@ static int WatchProjectileClassesMode(int seconds,double radius,const std::vecto
             Log("projectile-track: actor 0x%llX t=%.2f pos %.0f,%.0f,%.0f fuseFC %.2f%s",static_cast<unsigned long long>(a),now-t.started,p.x,p.y,p.z,fFC,world.c_str());
             t.times.push_back(now);t.positions.push_back(p);
             if(t.slabs.size()<200)t.slabs.push_back(slab);
+            else t.slabs.back()=slab; // keep the latest as the last sample
+            if(t.named&&t.root){std::array<std::uint8_t,0x400> rb{};
+                if(reader.ReadRaw(t.root,rb.data(),rb.size())){if(!t.haveRoot)t.rootFirst=rb;t.rootLast=rb;t.haveRoot=true;}}
             ++it;
         }
         if(now-lastBeat>=10){lastBeat=now;Log("watch: %zu actors, %zu types named, %zu tracked",table.size(),typeNames.size(),tracked.size());}

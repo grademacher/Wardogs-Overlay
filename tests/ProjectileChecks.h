@@ -55,13 +55,14 @@ inline void CaptureProjectileChecks(){
         &&(frame.projectiles[0].position-near.translation).Length()<1e-6,"CaptureReadsProjectilesInSameBatch: wrong projectiles kept");
     {   // A mine is carried with its indexed position, with no per-frame read.
         ProjectileIndex mines;mines.world=rig.seed.world;
-        ProjectileEntry mine{0x74000000,0x74100000,ProjectileKind::Mine};mine.position={local.x+1000,local.y,local.z};
+        ProjectileEntry mine{0x74000000,0x74100000,ProjectileKind::Mine};mine.position={local.x+1000,local.y,local.z};mine.placed=true;
         ProjectileEntry unread{0x75000000,0x75100000,ProjectileKind::Mine}; // position not read yet
-        mines.entries={mine,unread};
+        ProjectileEntry preview{0x76000000,0x76100000,ProjectileKind::Mine};preview.position={local.x+500,local.y,local.z}; // no owner
+        mines.entries={mine,unread,preview};
         rig.memory.batches.clear();
         const auto withMine=rig.reader.Capture(rig.seed,OptimizationTests::CompatibilityPolicy(true),&mines);
         Expect(!rig.Queued(ProjectilePositionAddress(mine)),"CaptureCarriesMines: mine read per frame");
-        Expect(withMine.projectiles.size()==1&&withMine.projectiles[0].kind==ProjectileKind::Mine&&withMine.projectiles[0].position.x==mine.position.x,"CaptureCarriesMines: mine not carried");
+        Expect(withMine.projectiles.size()==1&&withMine.projectiles[0].kind==ProjectileKind::Mine&&withMine.projectiles[0].position.x==mine.position.x,"CaptureCarriesMines: mine not carried, or a preview carried");
     }
     const auto none=rig.reader.Capture(rig.seed,OptimizationTests::CompatibilityPolicy(true));
     Expect(none.valid&&none.projectiles.empty(),"CaptureReadsProjectilesInSameBatch: projectiles without an index");
@@ -193,18 +194,35 @@ inline void ProjectileIndexChecks(){
         ProjectileIndexer ix;std::vector<std::uint64_t> one{0xE000};nameOfType[0x60]="B_AT_Mine_C";typeOfActor[0xE000]=0x60;rootOfActor[0xE000]=0xEE00;
         ix.Update(1,one,typeOf,rootOf,nameOf);
         Expect(ix.Index().entries.size()==1&&ix.Index().entries[0].kind==ProjectileKind::Mine,"Mines: mine not indexed");
-        int reads=0;Vector at{500,600,700};bool fail=false;
+        int reads=0;Vector at{500,600,700};bool fail=false;std::uint64_t owner=0x8800;
         const ProjectileIndexer::PositionOf read=[&](std::uint64_t address,Vector& out){++reads;
             Expect(address==0xEE00+Offsets::ProjectileWorldTransform+offsetof(Transform,translation),"Mines: wrong position address");
             if(fail)return false;out=at;return true;};
-        fail=true;Expect(!ix.RefreshMines(read,false)&&ix.Index().entries[0].position.x==0,"Mines: failed read stored");
-        fail=false;Expect(ix.RefreshMines(read,false)&&ix.Index().entries[0].position.x==500,"Mines: first position not stored");
-        reads=0;Expect(!ix.RefreshMines(read,false)&&reads==0,"Mines: known position read again before the refresh");
-        at.x=900;Expect(ix.RefreshMines(read,true)&&ix.Index().entries[0].position.x==900,"Mines: refresh did not pick up a moved mine");
-        Expect(!ix.RefreshMines(read,true),"Mines: unchanged refresh reported a change");
+        const ProjectileIndexer::PointerOf ownerOf=[&](std::uint64_t address)->std::uint64_t{
+            Expect(address==0xE000+Offsets::ActorOwner,"Mines: wrong owner address");return fail?0:owner;};
+        fail=true;Expect(!ix.RefreshMines(read,ownerOf,false)&&ix.Index().entries[0].position.x==0,"Mines: failed read stored");
+        fail=false;Expect(ix.RefreshMines(read,ownerOf,false)&&ix.Index().entries[0].position.x==500&&ix.Index().entries[0].placed,"Mines: first position not stored");
+        reads=0;Expect(!ix.RefreshMines(read,ownerOf,false)&&reads==0,"Mines: known position read again before the refresh");
+        at.x=900;Expect(ix.RefreshMines(read,ownerOf,true)&&ix.Index().entries[0].position.x==900,"Mines: refresh did not pick up a moved mine");
+        Expect(!ix.RefreshMines(read,ownerOf,true),"Mines: unchanged refresh reported a change");
         std::vector<std::uint64_t> addresses;ix.MineAddresses(false,addresses);
         Expect(addresses.empty(),"Mines: known mines listed for the first read");
-        ix.MineAddresses(true,addresses);Expect(addresses.size()==1,"Mines: mine missing from the refresh list");
+        ix.MineAddresses(true,addresses);Expect(addresses.size()==2,"Mines: mine position and owner missing from the refresh list");
+    }
+    {   // MinePreviewNotPlaced (firing range 2026-12-10): the placement preview
+        // is a mine actor with no owner (actor+0x160 null); a placed mine has one.
+        // A mine without an owner yet is re-checked every pass.
+        ProjectileIndexer ix;std::vector<std::uint64_t> one{0xE000};
+        ix.Update(1,one,typeOf,rootOf,nameOf);
+        std::uint64_t owner=0;
+        const ProjectileIndexer::PositionOf read=[&](std::uint64_t,Vector& out){out={500,600,700};return true;};
+        const ProjectileIndexer::PointerOf ownerOf=[&](std::uint64_t)->std::uint64_t{return owner;};
+        ix.RefreshMines(read,ownerOf,false);
+        Expect(!ix.Index().entries[0].placed,"MinePreviewNotPlaced: preview marked placed");
+        std::vector<std::uint64_t> addresses;ix.MineAddresses(false,addresses);
+        Expect(!addresses.empty(),"MinePreviewNotPlaced: unplaced mine not re-checked");
+        owner=0x8800;
+        Expect(ix.RefreshMines(read,ownerOf,false)&&ix.Index().entries[0].placed,"MinePreviewNotPlaced: owner arriving later not picked up");
     }
     std::cout<<"PASS: projectile index marks frag, Molotov, C4 and mortar shells only, looks each actor and type up once, retries failed reads, drops removed actors, resets per world, reports unmatched explosive names; active filter rejects far, zero and invalid positions\n";
 }

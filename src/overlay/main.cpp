@@ -570,7 +570,8 @@ static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
          if(!mineAddresses.empty()){
             std::vector<Wardogs::Reader::Range> ranges;for(const auto a:mineAddresses)ranges.push_back({a,sizeof(Wardogs::Vector)});
             memory.Prefetch(ranges);
-            changed|=indexer.RefreshMines([&](std::uint64_t a,Wardogs::Vector& v){return reader.Read(a,v);},all);
+            changed|=indexer.RefreshMines([&](std::uint64_t a,Wardogs::Vector& v){return reader.Read(a,v);},
+                [&](std::uint64_t a){return reader.Ptr(a);},all);
          }}
         for(const auto& name:indexer.TakeUnmatched())Log("Projectiles: type '%s' looks like an explosive but is not marked",name.c_str());
         if(statusText.empty()&&indexer.NameLookups()==0&&started-arrayFoundAt>GraceSeconds){
