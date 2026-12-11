@@ -28,6 +28,15 @@ inline double QuatAngleDeg(Quaternion a,Quaternion b){
     const double dot=std::min(1.,std::abs((a.x*b.x+a.y*b.y+a.z*b.z+a.w*b.w)/(na*nb)));
     return 2*std::acos(dot)*180/3.14159265358979323846;
 }
+// A bone read worth comparing: finite translation, a rotation of sane
+// length. Scale may be 0 (vehicles hide damage parts and alternate turrets
+// that way), so this is looser than Transform::Valid.
+inline bool BoneUsable(const Transform& t){
+    const auto& r=t.rotation;
+    const double n=r.x*r.x+r.y*r.y+r.z*r.z+r.w*r.w;
+    return std::isfinite(n)&&n>.25&&n<4&&t.translation.Valid(1e8)
+        &&std::isfinite(t.scale.x)&&std::isfinite(t.scale.y)&&std::isfinite(t.scale.z);
+}
 // Largest move and turn of each bone against a baseline pose. Wheels spin in
 // place, so the turn matters as much as the move.
 struct BoneMotion {double moveCm{},turnDeg{};};
@@ -35,9 +44,22 @@ inline void AccumulateBoneMotion(const std::vector<Transform>& first,const std::
     if(max.size()!=first.size())max.assign(first.size(),{});
     if(now.size()!=first.size())return;
     for(std::size_t i=0;i<first.size();++i){
+        if(!BoneUsable(first[i])||!BoneUsable(now[i]))continue;
         max[i].moveCm=std::max(max[i].moveCm,(now[i].translation-first[i].translation).Length());
         max[i].turnDeg=std::max(max[i].turnDeg,QuatAngleDeg(first[i].rotation,now[i].rotation));
     }
+}
+// What the seat capture compares against. The player's own items (a held
+// weapon is a skeletal actor at 0 m) must never win: the vehicle the
+// controller possesses is taken when it is a candidate, otherwise the
+// nearest vehicle-sized candidate the player doesn't own; 0 when none.
+struct SeatCandidate {std::uint64_t actor{};double distanceCm{};bool ownedByPlayer{},vehicleSized{};};
+inline std::uint64_t ChooseSeatVehicle(std::uint64_t possessed,const std::vector<SeatCandidate>& candidates){
+    for(const auto& c:candidates)if(possessed&&c.actor==possessed)return c.actor;
+    std::uint64_t best=0;double bestDistance=0;
+    for(const auto& c:candidates)
+        if(!c.ownedByPlayer&&c.vehicleSized&&(!best||c.distanceCm<bestDistance)){best=c.actor;bestDistance=c.distanceCm;}
+    return best;
 }
 // One object's bytes captured a second after a get-in (seated) or get-out
 // (standing) mark.

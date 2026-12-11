@@ -5420,13 +5420,21 @@ static std::optional<MeshProbe> ProbeSkeletalMesh(Wardogs::Reader& reader,Dma::F
     for(std::size_t o=0x200/8;o<slab.size();++o){const auto c=slab[o];
         if(c>=0x10000&&c<0x800000000000){ranges.push_back({c+O::SkinnedAsset,8});ranges.push_back({c+0x5A8,8});}}
     memory.Prefetch(ranges);
+    // Then one scatter for the bone-table headers of every asset found.
+    std::vector<std::pair<std::size_t,std::uint64_t>> found; // slot, asset
     std::unordered_set<std::uint64_t> tried;
+    ranges.clear();
     for(std::size_t o=0x200/8;o<slab.size();++o){ // components live past the UObject header region
         const auto comp=slab[o];
         if(comp<0x10000||comp>=0x800000000000||!tried.insert(comp).second)continue;
         auto asset=reader.Ptr(comp+O::SkinnedAsset);
         if(!asset)asset=reader.Ptr(comp+0x5A8);
-        if(!asset)continue;
+        if(!Wardogs::Pointer(asset))continue;
+        found.push_back({o,asset});ranges.push_back({asset+O::RawRefBoneInfo,0x20});
+    }
+    memory.Prefetch(ranges);
+    for(const auto& [o,asset]:found){
+        const auto comp=slab[o];
         Wardogs::Array info{},refPose{};
         if(!reader.Read(asset+O::RawRefBoneInfo,info)||!Wardogs::Pointer(info.data)||info.count<2||info.count>1024||info.capacity<info.count)continue;
         if(!reader.Read(asset+O::RawRefBoneInfo+0x10,refPose)||!Wardogs::Pointer(refPose.data)||refPose.count!=info.count)continue;
@@ -5438,7 +5446,7 @@ static std::optional<MeshProbe> ProbeSkeletalMesh(Wardogs::Reader& reader,Dma::F
         m.parents.resize(info.count);m.reference.resize(info.count);
         bool ok=true;
         for(int i=0;i<info.count;++i){
-            if(infos[i].parent>=i||infos[i].parent<-1||!local[i].Valid()){ok=false;break;}
+            if(infos[i].parent>=i||infos[i].parent<-1||!Wardogs::BoneUsable(local[i])){ok=false;break;} // zero scale allowed: hidden parts
             m.parents[i]=infos[i].parent;
             Wardogs::Vector p=local[i].translation;
             for(int parent=infos[i].parent;parent>=0;parent=infos[parent].parent)p=local[parent].Apply(p);
@@ -5518,13 +5526,18 @@ static int DumpVehiclesMode(int argc,char** argv){
         return false;
     };
     auto footPosition=[&](Wardogs::Vector& out){return rootPosition(reader.Ptr(footPawn+O::ActorRootComponent),out);};
+    // Where the player is: the pawn the controller drives now (the vehicle
+    // while seated, if the game hands it over), else the foot pawn, which the
+    // game may hide or leave behind while seated.
+    auto playerPosition=[&](Wardogs::Vector& out){const auto p=reader.Ptr(controller+O::ControllerPawnCurrent);
+        return (p&&rootPosition(reader.Ptr(p+O::ActorRootComponent),out))||footPosition(out);};
     TypeNames names(reader,memory,base);
     // Up to 3 actors of a type are probed for a mesh; vehicles of one type
     // share a layout, so later actors reuse the probe's mesh offset.
-    struct TypeInfo {int attempts{},count{};std::optional<MeshProbe> mesh;bool candidate{},logged{};};
+    struct TypeInfo {int attempts{},count{};std::optional<MeshProbe> mesh;bool candidate{},logged{},late{};};
     std::unordered_map<std::uint64_t,TypeInfo> types;
     struct Vehicle {std::uint64_t type{},root{},mesh{};std::vector<Wardogs::Transform> baseline;std::vector<Wardogs::BoneMotion> motion;
-        int reads{},good{};std::string why;double topSpeed{},maxGap{},lastT{-1};Wardogs::Vector lastPos{};};
+        int reads{},good{},unusable{};std::string why;double topSpeed{},maxGap{},lastT{-1};Wardogs::Vector lastPos{};};
     std::unordered_map<std::uint64_t,Vehicle> vehicles;
     std::unordered_map<std::uint64_t,std::uint64_t> actorType; // every actor seen -> its type
     auto logClass=[&](std::uint64_t type){
@@ -5537,7 +5550,7 @@ static int DumpVehiclesMode(int argc,char** argv){
         Log("vehicle-class: type 0x%llX '%s' x%d | mesh actor+0x%03zX bones %d | bounds x[%.0f..%.0f] y[%.0f..%.0f] z[%.0f..%.0f] cm",
             static_cast<unsigned long long>(type),name.c_str(),ti.count,m.meshOffset,m.bones,m.lo.x,m.hi.x,m.lo.y,m.hi.y,m.lo.z,m.hi.z);
         for(int i=0;i<m.bones;++i)
-            Log("vehicle-bone: '%s' %d '%s' parent %d ref (%.0f,%.0f,%.0f)",name.c_str(),i,m.boneNames[i].c_str(),m.parents[i],m.reference[i].x,m.reference[i].y,m.reference[i].z);
+            Log("vehicle-bone: type 0x%llX '%s' %d '%s' parent %d ref (%.0f,%.0f,%.0f)",static_cast<unsigned long long>(type),name.c_str(),i,m.boneNames[i].c_str(),m.parents[i],m.reference[i].x,m.reference[i].y,m.reference[i].z);
     };
     auto addVehicle=[&](std::uint64_t actor,std::uint64_t type,bool announce){
         if(vehicles.count(actor))return;
@@ -5546,16 +5559,17 @@ static int DumpVehiclesMode(int argc,char** argv){
         if(ti.mesh)v.mesh=reader.Ptr(actor+ti.mesh->meshOffset);
         vehicles[actor]=v;
         Wardogs::Vector at{},me{};
-        const bool haveAt=rootPosition(v.root,at),haveMe=footPosition(me);
+        const bool haveAt=rootPosition(v.root,at),haveMe=playerPosition(me);
         if(announce||(haveAt&&haveMe&&(at-me).Length()/100<=radius))
             Log("vehicle-new: actor 0x%llX '%s'%s at %s",static_cast<unsigned long long>(actor),names.Get(type).c_str(),ti.mesh?"":" (no mesh)",
                 haveAt&&haveMe?(std::to_string(long((at-me).Length()/100))+" m").c_str():"unknown distance");
     };
-    auto classify=[&](std::uint64_t actor,bool announce){
-        const auto type=reader.Ptr(actor+O::UObjectClass);
+    auto classify=[&](std::uint64_t actor,std::uint64_t type,bool announce){
+        if(!type)return; // unread: try again next pass
         actorType[actor]=type;
-        if(!type||pawnSet.count(actor))return;
+        if(pawnSet.count(actor))return;
         auto& ti=types[type];++ti.count;
+        if(announce&&ti.count==1)ti.late=true; // first seen after the start: a bought vehicle, its probe is retried
         if(!ti.mesh&&ti.attempts<3){++ti.attempts;ti.mesh=ProbeSkeletalMesh(reader,memory,actor);}
         ti.candidate=ti.mesh||Wardogs::LooksLikeVehicle(names.Get(type));
         if(!ti.candidate)return;
@@ -5573,12 +5587,22 @@ static int DumpVehiclesMode(int argc,char** argv){
         const auto& bones=types[v.type].mesh->boneNames;
         for(std::size_t k=0;k<order.size()&&k<16;++k){char b[160];const int i=order[k];
             std::snprintf(b,sizeof(b),"%s'%s' move %.0fcm turn %.0f deg",k?", ":"",i<int(bones.size())?bones[i].c_str():"?",v.motion[i].moveCm,v.motion[i].turnDeg);moving+=b;}
-        Log("vehicle-pose: '%s' actor 0x%llX reads %d ok %d | top speed %.1f m/s | mesh-root gap %.0f cm | %s%s",name.c_str(),static_cast<unsigned long long>(actor),
-            v.reads,v.good,v.topSpeed,v.maxGap,order.empty()?"no bone moved":"moving bones: ",moving.c_str());
+        Log("vehicle-pose: '%s' actor 0x%llX reads %d ok %d | top speed %.1f m/s | mesh-root gap %.0f cm | unusable bones %d | %s%s",name.c_str(),static_cast<unsigned long long>(actor),
+            v.reads,v.good,v.topSpeed,v.maxGap,v.unusable,order.empty()?"no bone moved":"moving bones: ",moving.c_str());
+    };
+    // Every actor's type in one scatter (a read each would stall the loop
+    // for seconds and drop F6 taps).
+    auto prefetchTypes=[&](const std::vector<std::uint64_t>& list){
+        std::vector<Wardogs::Reader::Range> ranges;ranges.reserve(list.size());
+        for(const auto a:list)ranges.push_back({a+O::UObjectClass,8});
+        memory.Prefetch(ranges);
     };
     std::vector<std::uint64_t> actors;
     if(!readList(actors)){Log("ERROR: actor list unreadable.");return 1;}
-    for(const auto a:actors){if(!running)break;classify(a,false);}
+    prefetchTypes(actors);
+    {double lastProgress=Seconds();const double began=lastProgress;std::size_t done=0;
+     for(const auto a:actors){if(!running)break;classify(a,reader.Ptr(a+O::UObjectClass),false);++done;
+        if(Seconds()-lastProgress>=2){lastProgress=Seconds();Log("  classified %zu/%zu actors, %zu types (%.0f s)",done,actors.size(),types.size(),lastProgress-began);}}}
     int candidateTypes=0;for(const auto& [t,ti]:types)candidateTypes+=ti.candidate;
     Log("survey start: %zu actors, %zu types (%zu unnamed), %d vehicle candidate types, %zu candidate actors.",
         actors.size(),types.size(),names.Unnamed().size(),candidateTypes,vehicles.size());
@@ -5592,26 +5616,44 @@ static int DumpVehiclesMode(int argc,char** argv){
     std::uint64_t possessed=reader.Ptr(controller+O::ControllerPawnCurrent),possessedAlt=reader.Ptr(controller+O::ControllerPawn);
     const double start=Seconds();
     double lastList=start,lastPose=0,lastReport=start;
-    while(running&&Seconds()-start<seconds){
+    // Capture 2 s after a mark, past the get-in/get-out animation.
+    auto pollMarks=[&]{
         const double now=Seconds();
         const bool dev=f8Edge.Pressed((GetAsyncKeyState(VK_F8)&0x8000)!=0);
         const int f6=targetMarks?keys.Held(VK_F6):-1;
         const bool target=f6>=0&&f6Edge.Pressed(f6==1);
-        if(dev||target){seated=!seated;captureAt=now+1;
+        if(dev||target){seated=!seated;captureAt=now+2;
             Log("vehicle-mark: %s (%s, t=%.1f)",seated?"seated":"standing",dev?"F8 dev PC":"F6 game PC",now-start);}
+    };
+    while(running&&Seconds()-start<seconds){
+        pollMarks();
+        const double now=Seconds();
         if(captureAt>0&&now>=captureAt){
             captureAt=-1;memory.Clear();
-            Wardogs::Vector me{};std::uint64_t best=0;double bestDist=1e18;
-            if(footPosition(me))for(const auto& [a,v]:vehicles){Wardogs::Vector at{};
-                if(rootPosition(v.root,at)&&(at-me).Length()<bestDist){bestDist=(at-me).Length();best=a;}}
-            if(!best)Log("vehicle-seat-capture: no vehicle known near the foot pawn; capture skipped.");
+            Wardogs::Vector me{};
+            const bool haveMe=playerPosition(me);
+            const auto drives=reader.Ptr(controller+O::ControllerPawnCurrent);
+            std::vector<Wardogs::SeatCandidate> candidates;
+            for(const auto& [a,v]:vehicles){
+                Wardogs::Vector at{};const bool haveAt=rootPosition(v.root,at);
+                const auto owner=reader.Ptr(a+O::ActorOwner);
+                const auto& ti=types[v.type];
+                double extent=-1;
+                if(ti.mesh)extent=std::max({ti.mesh->hi.x-ti.mesh->lo.x,ti.mesh->hi.y-ti.mesh->lo.y,ti.mesh->hi.z-ti.mesh->lo.z});
+                candidates.push_back({a,haveAt&&haveMe?(at-me).Length():1e18,owner&&(owner==footPawn||owner==controller||owner==footState),
+                    ti.mesh?extent>=150:Wardogs::LooksLikeVehicle(names.Get(v.type))});
+            }
+            const auto best=Wardogs::ChooseSeatVehicle(drives,candidates);
+            double bestDist=0;for(const auto& c:candidates)if(c.actor==best)bestDist=c.distanceCm;
+            if(!best)Log("vehicle-seat-capture: no vehicle-sized candidate near the player (controller drives 0x%llX); capture skipped.",static_cast<unsigned long long>(drives));
             else{
                 Capture c{seated,best,vehicles[best].root,vehicles[best].mesh};
                 auto slab=[&](std::uint64_t at,std::size_t n,std::vector<std::uint8_t>& out){out.assign(n,0);if(!at||!reader.ReadRaw(at,out.data(),n))out.clear();};
                 slab(footPawn,0x800,c.pawn);slab(reader.Ptr(footPawn+O::ActorRootComponent),0x400,c.root);
                 slab(controller,0x800,c.ctrl);slab(best,0x800,c.veh);
-                Log("vehicle-seat-capture: %s, vehicle 0x%llX '%s' at %.1f m | slabs pawn %s root %s controller %s vehicle %s",seated?"seated":"standing",
-                    static_cast<unsigned long long>(best),names.Get(vehicles[best].type).c_str(),bestDist/100,
+                Log("vehicle-seat-capture: %s, vehicle 0x%llX '%s' at %.1f m%s | controller drives 0x%llX ('%s') | slabs pawn %s root %s controller %s vehicle %s",seated?"seated":"standing",
+                    static_cast<unsigned long long>(best),names.Get(vehicles[best].type).c_str(),bestDist/100,best==drives?" (possessed)":"",
+                    static_cast<unsigned long long>(drives),drives?names.Get(reader.Ptr(drives+O::UObjectClass)).c_str():"none",
                     c.pawn.empty()?"unread":"ok",c.root.empty()?"unread":"ok",c.ctrl.empty()?"unread":"ok",c.veh.empty()?"unread":"ok");
                 captures.push_back(std::move(c));
             }
@@ -5621,12 +5663,17 @@ static int DumpVehiclesMode(int argc,char** argv){
             for(const auto [field,last]:{std::pair{O::ControllerPawnCurrent,&possessed},std::pair{O::ControllerPawn,&possessedAlt}}){
                 const auto p=reader.Ptr(controller+field);
                 if(p!=*last){Log("vehicle-possess: controller+0x%llX pawn 0x%llX -> 0x%llX ('%s')",static_cast<unsigned long long>(field),
-                    static_cast<unsigned long long>(*last),static_cast<unsigned long long>(p),p?names.Get(reader.Ptr(p+O::UObjectClass)).c_str():"none");*last=p;}
+                    static_cast<unsigned long long>(*last),static_cast<unsigned long long>(p),p?names.Get(reader.Ptr(p+O::UObjectClass)).c_str():"none");*last=p;
+                    if(p&&p!=footPawn&&pawnSet.count(p)==0&&!vehicles.count(p))
+                        Log("WARNING: the controller now drives 0x%llX, neither the start pawn nor a known vehicle; seat captures still read the start pawn 0x%llX.",
+                            static_cast<unsigned long long>(p),static_cast<unsigned long long>(footPawn));}
             }
-            Wardogs::Vector me{};const bool haveMe=footPosition(me);
+            Wardogs::Vector me{};const bool haveMe=playerPosition(me);
             for(auto& [a,v]:vehicles){
+                if(!v.mesh&&types[v.type].mesh)v.mesh=reader.Ptr(a+types[v.type].mesh->meshOffset);
                 if(!v.mesh)continue;
                 Wardogs::Vector at{};
+                if(!rootPosition(v.root,at))v.root=reader.Ptr(a+O::ActorRootComponent);
                 if(!rootPosition(v.root,at)||(haveMe&&(at-me).Length()/100>radius))continue;
                 if(v.lastT>0&&now-v.lastT<1)v.topSpeed=std::max(v.topSpeed,(at-v.lastPos).Length()/100/(now-v.lastT));
                 v.lastPos=at;v.lastT=now;
@@ -5643,7 +5690,9 @@ static int DumpVehiclesMode(int argc,char** argv){
                 if(arr.count!=want){v.why="bone buffer holds "+std::to_string(arr.count)+" of "+std::to_string(want);continue;}
                 std::vector<Wardogs::Transform> pose(arr.count);
                 if(!reader.ReadRaw(arr.data,pose.data(),pose.size()*sizeof(Wardogs::Transform))){v.why="bone buffer unread";continue;}
-                if(std::any_of(pose.begin(),pose.end(),[](const auto& t){return !t.Valid();})){v.why="invalid bone transform";continue;}
+                const int unusable=int(std::count_if(pose.begin(),pose.end(),[](const auto& t){return !Wardogs::BoneUsable(t);}));
+                v.unusable=std::max(v.unusable,unusable);
+                if(unusable==int(pose.size())){v.why="no usable bone transform";continue;}
                 ++v.good;
                 if(v.baseline.empty())v.baseline=pose;
                 Wardogs::AccumulateBoneMotion(v.baseline,pose,v.motion);
@@ -5658,17 +5707,40 @@ static int DumpVehiclesMode(int argc,char** argv){
                     for(const auto& [a,at]:actorType)if(at==t)addVehicle(a,t,true);}
             }
             if(readList(actors)){
+                prefetchTypes(actors);
                 const std::unordered_set<std::uint64_t> current(actors.begin(),actors.end());
                 for(auto it=vehicles.begin();it!=vehicles.end();){
-                    if(current.count(it->first)&&reader.Ptr(it->first+O::UObjectClass)==it->second.type){++it;continue;}
+                    // A type read of 0 is a missed page, not a new actor.
+                    if(const auto t=reader.Ptr(it->first+O::UObjectClass);current.count(it->first)&&(!t||t==it->second.type)){++it;continue;}
                     Log("vehicle-gone: actor 0x%llX '%s'",static_cast<unsigned long long>(it->first),names.Get(it->second.type).c_str());
                     logPose(it->first,it->second);actorType.erase(it->first);it=vehicles.erase(it);
                 }
                 for(auto it=actorType.begin();it!=actorType.end();)it=current.count(it->first)?std::next(it):actorType.erase(it);
+                std::size_t n=0;
                 for(const auto a:actors){
+                    if(++n%256==0)pollMarks();
+                    const auto t=reader.Ptr(a+O::UObjectClass);
                     const auto known=actorType.find(a);
-                    if(known!=actorType.end()&&reader.Ptr(a+O::UObjectClass)==known->second)continue;
-                    classify(a,true); // new actor, or a reused address with a new type
+                    if(!t||(known!=actorType.end()&&t==known->second))continue;
+                    if(known!=actorType.end()&&vehicles.count(a))continue; // type changed: dropped above, re-added next pass
+                    classify(a,t,true); // new actor, or a reused address with a new type
+                }
+                // A bought vehicle is often the only actor of its type, so one
+                // failed probe (cold page, asset still streaming) would lose it:
+                // retry types first seen after the start, a few actors at most.
+                int probes=0; // at most 4 per pass, so transient types can't stall it
+                for(auto& [t,ti]:types){
+                    if(ti.mesh||!ti.late||ti.attempts>=8||probes>=4)continue;
+                    std::uint64_t actor=0;int present=0;
+                    for(const auto& [a,at]:actorType)if(at==t){++present;actor=a;}
+                    if(!actor||present>3)continue;
+                    pollMarks();
+                    ++ti.attempts;++probes;
+                    if(!(ti.mesh=ProbeSkeletalMesh(reader,memory,actor)))continue;
+                    Log("vehicle-probe-late: type 0x%llX '%s' mesh found on attempt %d",static_cast<unsigned long long>(t),names.Get(t).c_str(),ti.attempts);
+                    ti.candidate=true;ti.logged=false;logClass(t);
+                    for(auto& [a,v]:vehicles)if(v.type==t)v.mesh=reader.Ptr(a+ti.mesh->meshOffset);
+                    for(const auto& [a,at]:actorType)if(at==t)addVehicle(a,t,true);
                 }
             }
         }

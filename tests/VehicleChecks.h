@@ -63,6 +63,25 @@ inline void VehicleSurveyChecks(){
     Expect(fields[0].offset==0x18&&fields[0].pointsAtTarget&&fields[0].seatedValue==target&&fields[0].standingValue==0,"seat fields: pointer to the vehicle first");
     Expect(fields[1].offset==0x20&&!fields[1].pointsAtTarget&&fields[1].seatedValue==1&&fields[1].standingValue==0,"seat fields: flag flips with the seat");
     Expect(SeatFields({{true,Slab(target,1,0)},{false,Slab(0,0,0)},{false,Slab(0,0,0)}},target).empty(),"seat fields: one seated sample is not enough");
+    // A bone hidden by zero scale is still a usable bone (vehicle damage
+    // parts); a broken rotation is not, and is skipped, not fatal.
+    Transform hidden{};hidden.scale={0,0,0};
+    Expect(BoneUsable(hidden),"bone usable: zero scale is a hidden bone, not a bad read");
+    Transform broken{};broken.rotation={0,0,0,0};
+    Expect(!BoneUsable(broken),"bone usable: zero rotation is a bad read");
+    std::vector<Transform> base2(2),bad2(2);bad2[0].rotation={0,0,0,0};bad2[1].translation={0,0,7};
+    std::vector<BoneMotion> max2;
+    AccumulateBoneMotion(base2,bad2,max2);
+    Expect(max2[0].moveCm==0&&max2[0].turnDeg==0,"bone motion: an unusable bone is skipped");
+    Expect(std::abs(max2[1].moveCm-7)<1e-9,"bone motion: the other bones still count");
+
+    // Seat capture target: the possessed vehicle when known, else the
+    // nearest vehicle-sized candidate the player doesn't own (not the held
+    // weapon at 0 m).
+    const std::vector<SeatCandidate> nearby{{0x100,0,true,false},{0x200,40,false,false},{0x300,250,false,true},{0x400,900,false,true}};
+    Expect(ChooseSeatVehicle(0x400,nearby)==0x400,"seat target: the possessed vehicle wins");
+    Expect(ChooseSeatVehicle(0x999,nearby)==0x300,"seat target: nearest vehicle-sized, not the owned weapon or a small prop");
+    Expect(ChooseSeatVehicle(0,{{0x100,0,true,true}})==0,"seat target: nothing when only owned items are near");
     std::cout<<"PASS: vehicle survey checks\n";
 }
 }
