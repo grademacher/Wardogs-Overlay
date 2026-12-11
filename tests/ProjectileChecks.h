@@ -197,7 +197,27 @@ inline void ProjectileIndexChecks(){
         std::vector<std::uint64_t> addresses;ix.MineAddresses(false,addresses);
         Expect(addresses.empty(),"Mines: known mines listed for the first read");
         ix.MineAddresses(true,addresses);
-        Expect(addresses.size()==3&&addresses[1]==0xE000+Offsets::ActorOwner&&addresses[2]==0xE000+Offsets::MinePreviewMarker,"Mines: position, owner and preview marker missing from the refresh list");
+        Expect(addresses.size()==1,"Mines: an owned placed mine's fields read again on the refresh");
+    }
+    {   // PreviewReadEarlyHidden (review 2026-12-11): a preview read before the
+        // game sets its marker looks like an ownerless placed mine. Only an
+        // owner makes placed final; an ownerless mine is re-checked on each
+        // refresh and goes back to hidden when the preview pattern shows.
+        ProjectileIndexer ix;std::vector<std::uint64_t> one{0xE000};
+        ix.Update(1,one,typeOf,rootOf,nameOf);
+        const ProjectileIndexer::PositionOf read=[&](std::uint64_t,Vector& out){out={500,600,700};return true;};
+        MineFields fields{0,0,0};bool readable=true;
+        const ProjectileIndexer::MineFieldsOf fieldsOf=[&](std::uint64_t,MineFields& out){out=fields;return readable;};
+        Expect(ix.RefreshMines(read,fieldsOf,false)&&ix.Index().entries[0].placed,"PreviewReadEarlyHidden: ownerless mine not shown");
+        std::vector<std::uint64_t> addresses;ix.MineAddresses(true,addresses);
+        Expect(addresses.size()==3,"PreviewReadEarlyHidden: ownerless mine's fields not on the refresh list");
+        readable=false;Expect(!ix.RefreshMines(read,fieldsOf,true)&&ix.Index().entries[0].placed,"PreviewReadEarlyHidden: failed read hid a mine");
+        readable=true;fields={0,1,4};
+        Expect(ix.RefreshMines(read,fieldsOf,true)&&!ix.Index().entries[0].placed,"PreviewReadEarlyHidden: preview stays marked");
+        fields={0x8800,0,0};
+        Expect(ix.RefreshMines(read,fieldsOf,false)&&ix.Index().entries[0].placed,"PreviewReadEarlyHidden: placed mine not picked up");
+        ix.MineAddresses(true,addresses);
+        Expect(addresses.size()==1,"PreviewReadEarlyHidden: owned mine still re-checked");
     }
     // Mine placed or preview (firing range 2026-12-10 track dumps): the
     // placement preview has no owner and carries 1, 4 at actor+0x348; placed

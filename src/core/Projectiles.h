@@ -45,7 +45,7 @@ inline bool LooksLikeProjectile(std::string_view name){
 // position: mines only, read on the index thread (they don't move once
 // placed); 0,0,0 until the first read. placed: mines only, not the placement
 // preview shown while a player holds a mine (see ClassifyMine).
-struct ProjectileEntry {std::uint64_t actor{},root{};ProjectileKind kind{};Vector position{};bool placed{};};
+struct ProjectileEntry {std::uint64_t actor{},root{};ProjectileKind kind{};Vector position{};bool placed{},owned{};};
 struct ProjectileIndex {std::uint64_t world{};std::vector<ProjectileEntry> entries;};
 // Address of the root's world-space position (Transform translation).
 inline std::uint64_t ProjectilePositionAddress(const ProjectileEntry& e){return e.root+Offsets::ProjectileWorldTransform+offsetof(Transform,translation);}
@@ -142,9 +142,10 @@ public:
     void MineAddresses(bool all,std::vector<std::uint64_t>& out) const {
         out.clear();
         for(const auto& e:index_.entries)if(NeedsRead(e,all)){
-            out.push_back(ProjectilePositionAddress(e));out.push_back(e.actor+Offsets::ActorOwner);out.push_back(e.actor+Offsets::MinePreviewMarker);}
+            out.push_back(ProjectilePositionAddress(e));
+            if(!e.owned){out.push_back(e.actor+Offsets::ActorOwner);out.push_back(e.actor+Offsets::MinePreviewMarker);}}
     }
-    // Read mine positions, and the fields of mines not placed yet (same
+    // Read mine positions, and the fields of mines without an owner (same
     // choice as MineAddresses). True when a placed mine moved or a mine became
     // placed. checks (optional) gets each mine whose fields were read.
     bool RefreshMines(const PositionOf& read,const MineFieldsOf& fieldsOf,bool all,std::vector<MineCheck>* checks=nullptr){
@@ -157,14 +158,17 @@ public:
             // An unplaced mine (the placement preview) follows the player and is
             // not drawn: keep its position but don't republish for it.
             if((p-e.position).Length()>1){e.position=p;changed|=e.placed;}
-            // Placed only ever turns on: placing a mine spawns a new actor, so a
-            // failed read later must not hide a placed one. Unread fields
-            // decide nothing; the mine is checked again next pass.
+            // An owner makes placed final (placing a mine spawns a new actor).
+            // An ownerless mine (an enemy's, or a preview read before the game
+            // set its marker) is checked again on each refresh and hidden when
+            // the preview pattern shows. Unread fields decide nothing.
             MineFields fields;
-            if(e.placed||!fieldsOf(e.actor,fields))continue;
+            if(e.owned||!fieldsOf(e.actor,fields))continue;
             const auto state=ClassifyMine(fields);
+            const bool placed=state==MineState::Placed;
+            e.owned=placed&&fields.owner;
             if(checks)checks->push_back({e.actor,fields,state,e.position});
-            if(state==MineState::Placed){e.placed=true;changed=true;}
+            if(placed!=e.placed){e.placed=placed;changed=true;}
         }
         return changed;
     }
