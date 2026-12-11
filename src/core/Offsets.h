@@ -56,6 +56,7 @@ namespace Wardogs::Offsets {
     inline constexpr std::uint64_t ProjectileWorldTransform = 0x0210; // live-verified 2026-12-10 via --watch-projectiles --classes --track: root+0x210 Transform equals the flight path of frag, C4 and BP_120x800mm_C; only valid candidate of 0x1D0/0x1E0/0x210
     inline constexpr double ShellGravity = 980.;  // cm/s^2; live-fitted 2026-12-10 over three BP_120x800mm_C flights (90-599 m)
     inline constexpr double ShellDrag = 4e-5;     // 1/cm, quadratic drag a=-k|v|v; live-fitted 2026-12-10 (landing replay error <=7 m at 10 s out)
+    inline constexpr std::uint64_t SceneAttachParent = 0x00F0; // live 2026-12-11 (firing range, --dump-vehicles): a player root component's attach parent; the vehicle's root (its mesh) while seated in 5/5 wheeled vehicles, driver and passenger, null on foot
     inline constexpr std::uint64_t ActorOwner = 0x0160; // live 2026-12-10 (firing range, track dumps): null on a mine's placement preview (4/4), the placing player's object on every placed AT mine and claymore (8/8); repeated at +0x1A8
     inline constexpr std::uint64_t MinePreviewMarker = 0x0348; // live 2026-12-10 (firing range, track dumps): u32 1 then u32 4 (+0x34C) on a mine's placement preview (4/4), 0 and 0 on every placed AT mine and claymore (8/8)
     inline constexpr double PlayerFeetDrop = 60.; // cm from the local read position down to the ground; live 2026-12-10 (grenades at rest 57-63 cm below)

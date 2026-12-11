@@ -5410,7 +5410,41 @@ static int WatchSpectateMode(int argc,char** argv){
 // actor whose SkinnedAsset holds a bone table and reference pose of the same
 // length with valid parents (the shape Reader::Map trusts for player meshes).
 // Bone names are read once here, for the survey log.
-struct MeshProbe {std::uint64_t mesh{};std::size_t meshOffset{};int bones{};std::vector<std::string> boneNames;std::vector<int> parents;std::vector<Wardogs::Vector> reference;Wardogs::Vector lo{},hi{};};
+struct MeshProbe {std::uint64_t mesh{},asset{};std::size_t meshOffset{};int bones{};std::vector<std::string> boneNames;std::vector<int> parents;std::vector<Wardogs::Vector> reference;Wardogs::Vector lo{},hi{};};
+// Bone table of one skeletal asset: names, parents and reference pose in
+// component space. Vehicles of one class carry different assets (2026-12-11:
+// 92, 91 and 36 bones on WDWheeledVehiclePawn), so this runs per asset.
+static std::optional<MeshProbe> ReadSkeleton(Wardogs::Reader& reader,std::uint64_t comp,std::uint64_t asset){
+    namespace O=Wardogs::Offsets;
+    Wardogs::Array info{},refPose{};
+    if(!reader.Read(asset+O::RawRefBoneInfo,info)||!Wardogs::Pointer(info.data)||info.count<2||info.count>1024||info.capacity<info.count)return std::nullopt;
+    if(!reader.Read(asset+O::RawRefBoneInfo+0x10,refPose)||!Wardogs::Pointer(refPose.data)||refPose.count!=info.count)return std::nullopt;
+    struct Info {std::uint32_t name,number;std::int32_t parent;};
+    std::vector<Info> infos(info.count);std::vector<Wardogs::Transform> local(info.count);
+    if(!reader.ReadRaw(info.data,infos.data(),infos.size()*sizeof(Info))||
+       !reader.ReadRaw(refPose.data,local.data(),local.size()*sizeof(Wardogs::Transform)))return std::nullopt;
+    MeshProbe m{comp,asset,0,info.count};
+    m.parents.resize(info.count);m.reference.resize(info.count);
+    for(int i=0;i<info.count;++i){
+        if(infos[i].parent>=i||infos[i].parent<-1||!Wardogs::BoneUsable(local[i]))return std::nullopt; // zero scale allowed: hidden parts
+        m.parents[i]=infos[i].parent;
+        Wardogs::Vector p=local[i].translation;
+        for(int parent=infos[i].parent;parent>=0;parent=infos[parent].parent)p=local[parent].Apply(p);
+        m.reference[i]=p;
+    }
+    m.lo={1e9,1e9,1e9};m.hi={-1e9,-1e9,-1e9};
+    for(const auto& p:m.reference){
+        m.lo.x=std::min(m.lo.x,p.x);m.lo.y=std::min(m.lo.y,p.y);m.lo.z=std::min(m.lo.z,p.z);
+        m.hi.x=std::max(m.hi.x,p.x);m.hi.y=std::max(m.hi.y,p.y);m.hi.z=std::max(m.hi.z,p.z);
+    }
+    for(const auto& i:infos)m.boneNames.push_back(reader.Name(i.name));
+    return m;
+}
+static std::uint64_t SkinnedAssetOf(Wardogs::Reader& reader,std::uint64_t comp){
+    auto asset=reader.Ptr(comp+Wardogs::Offsets::SkinnedAsset);
+    if(!asset)asset=reader.Ptr(comp+0x5A8);
+    return Wardogs::Pointer(asset)?asset:0;
+}
 static std::optional<MeshProbe> ProbeSkeletalMesh(Wardogs::Reader& reader,Dma::FrameMemory& memory,std::uint64_t actor){
     namespace O=Wardogs::Offsets;
     std::array<std::uint64_t,0x1000/8> slab{};
@@ -5433,34 +5467,8 @@ static std::optional<MeshProbe> ProbeSkeletalMesh(Wardogs::Reader& reader,Dma::F
         found.push_back({o,asset});ranges.push_back({asset+O::RawRefBoneInfo,0x20});
     }
     memory.Prefetch(ranges);
-    for(const auto& [o,asset]:found){
-        const auto comp=slab[o];
-        Wardogs::Array info{},refPose{};
-        if(!reader.Read(asset+O::RawRefBoneInfo,info)||!Wardogs::Pointer(info.data)||info.count<2||info.count>1024||info.capacity<info.count)continue;
-        if(!reader.Read(asset+O::RawRefBoneInfo+0x10,refPose)||!Wardogs::Pointer(refPose.data)||refPose.count!=info.count)continue;
-        struct Info {std::uint32_t name,number;std::int32_t parent;};
-        std::vector<Info> infos(info.count);std::vector<Wardogs::Transform> local(info.count);
-        if(!reader.ReadRaw(info.data,infos.data(),infos.size()*sizeof(Info))||
-           !reader.ReadRaw(refPose.data,local.data(),local.size()*sizeof(Wardogs::Transform)))continue;
-        MeshProbe m{comp,o*8,info.count};
-        m.parents.resize(info.count);m.reference.resize(info.count);
-        bool ok=true;
-        for(int i=0;i<info.count;++i){
-            if(infos[i].parent>=i||infos[i].parent<-1||!Wardogs::BoneUsable(local[i])){ok=false;break;} // zero scale allowed: hidden parts
-            m.parents[i]=infos[i].parent;
-            Wardogs::Vector p=local[i].translation;
-            for(int parent=infos[i].parent;parent>=0;parent=infos[parent].parent)p=local[parent].Apply(p);
-            m.reference[i]=p;
-        }
-        if(!ok)continue;
-        m.lo={1e9,1e9,1e9};m.hi={-1e9,-1e9,-1e9};
-        for(const auto& p:m.reference){
-            m.lo.x=std::min(m.lo.x,p.x);m.lo.y=std::min(m.lo.y,p.y);m.lo.z=std::min(m.lo.z,p.z);
-            m.hi.x=std::max(m.hi.x,p.x);m.hi.y=std::max(m.hi.y,p.y);m.hi.z=std::max(m.hi.z,p.z);
-        }
-        for(const auto& i:infos)m.boneNames.push_back(reader.Name(i.name));
-        return m;
-    }
+    for(const auto& [o,asset]:found)
+        if(auto m=ReadSkeleton(reader,slab[o],asset)){m->meshOffset=o*8;return m;}
     return std::nullopt;
 }
 // --dump-vehicles: vehicle ESP survey (design 2026-12-11), built to run in
@@ -5512,7 +5520,7 @@ static int DumpVehiclesMode(int argc,char** argv){
     const auto footPawn=frame.local.pawn,controller=frame.controller,footState=frame.local.state;
     Log("actor array: World+0x%02zX/level+0x%02zX, %d actors. Foot pawn 0x%llX, controller 0x%llX. Watching %d s, radius %.0f m.",
         path.levelOffset,path.arrayOffset,path.count,static_cast<unsigned long long>(footPawn),static_cast<unsigned long long>(controller),seconds,radius);
-    Log("PROTOCOL: buy each vehicle; drive it ~10 s and turn its turret; F6 on the game PC as you get in and again as you get out, at least twice per vehicle.");
+    Log("PROTOCOL: buy each vehicle; get in and out of each seat twice (driver, passenger, gunner); drive ~10 s and turn any turret. Getting in and out is detected on its own; F6 on the game PC adds a capture and a mark in the log.");
     auto readList=[&](std::vector<std::uint64_t>& out){
         out.clear();Wardogs::Array arr{};
         if(!level||!reader.Read(level+path.arrayOffset,arr)||!Wardogs::Pointer(arr.data)||arr.count<=0||arr.count>=200000)return false;
@@ -5536,9 +5544,11 @@ static int DumpVehiclesMode(int argc,char** argv){
     // share a layout, so later actors reuse the probe's mesh offset.
     struct TypeInfo {int attempts{},count{};std::optional<MeshProbe> mesh;bool candidate{},logged{},late{};};
     std::unordered_map<std::uint64_t,TypeInfo> types;
-    struct Vehicle {std::uint64_t type{},root{},mesh{};std::vector<Wardogs::Transform> baseline;std::vector<Wardogs::BoneMotion> motion;
+    struct Vehicle {std::uint64_t type{},root{},mesh{},asset{};std::vector<Wardogs::Transform> baseline;std::vector<Wardogs::BoneMotion> motion;
         int reads{},good{},unusable{};std::string why;double topSpeed{},maxGap{},lastT{-1};Wardogs::Vector lastPos{};};
     std::unordered_map<std::uint64_t,Vehicle> vehicles;
+    std::unordered_map<std::uint64_t,MeshProbe> skeletons; // per skeletal asset
+    std::unordered_set<std::uint64_t> badAssets;
     std::unordered_map<std::uint64_t,std::uint64_t> actorType; // every actor seen -> its type
     auto logClass=[&](std::uint64_t type){
         auto& ti=types[type];
@@ -5549,15 +5559,31 @@ static int DumpVehiclesMode(int argc,char** argv){
         const auto& m=*ti.mesh;
         Log("vehicle-class: type 0x%llX '%s' x%d | mesh actor+0x%03zX bones %d | bounds x[%.0f..%.0f] y[%.0f..%.0f] z[%.0f..%.0f] cm",
             static_cast<unsigned long long>(type),name.c_str(),ti.count,m.meshOffset,m.bones,m.lo.x,m.hi.x,m.lo.y,m.hi.y,m.lo.z,m.hi.z);
-        for(int i=0;i<m.bones;++i)
-            Log("vehicle-bone: type 0x%llX '%s' %d '%s' parent %d ref (%.0f,%.0f,%.0f)",static_cast<unsigned long long>(type),name.c_str(),i,m.boneNames[i].c_str(),m.parents[i],m.reference[i].x,m.reference[i].y,m.reference[i].z);
+    };
+    // The vehicle's own model: its mesh's skeletal asset, read once per asset
+    // and logged with the asset's name (which tells vehicles of one class apart).
+    auto skeletonOf=[&](std::uint64_t actor,Vehicle& v)->const MeshProbe*{
+        if(!v.mesh)return nullptr;
+        const auto asset=SkinnedAssetOf(reader,v.mesh);
+        if(!asset)return nullptr;
+        if(asset!=v.asset){v.asset=asset;v.baseline.clear();v.motion.clear();} // a new model (or a wreck swap): new baseline
+        if(auto it=skeletons.find(asset);it!=skeletons.end())return &it->second;
+        if(badAssets.count(asset))return nullptr;
+        auto m=ReadSkeleton(reader,v.mesh,asset);
+        if(!m){badAssets.insert(asset);Log("vehicle-model: asset 0x%llX '%s' on actor 0x%llX: bone table unreadable",static_cast<unsigned long long>(asset),names.Get(asset).c_str(),static_cast<unsigned long long>(actor));return nullptr;}
+        const auto& name=names.Get(asset);
+        Log("vehicle-model: asset 0x%llX '%s' on actor 0x%llX '%s' | bones %d | bounds x[%.0f..%.0f] y[%.0f..%.0f] z[%.0f..%.0f] cm",static_cast<unsigned long long>(asset),name.c_str(),
+            static_cast<unsigned long long>(actor),names.Get(v.type).c_str(),m->bones,m->lo.x,m->hi.x,m->lo.y,m->hi.y,m->lo.z,m->hi.z);
+        for(int i=0;i<m->bones;++i)
+            Log("vehicle-bone: '%s' %d '%s' parent %d ref (%.0f,%.0f,%.0f)",name.c_str(),i,m->boneNames[i].c_str(),m->parents[i],m->reference[i].x,m->reference[i].y,m->reference[i].z);
+        return &skeletons.emplace(asset,std::move(*m)).first->second;
     };
     auto addVehicle=[&](std::uint64_t actor,std::uint64_t type,bool announce){
         if(vehicles.count(actor))return;
         auto& ti=types[type];
         Vehicle v{type,reader.Ptr(actor+O::ActorRootComponent)};
         if(ti.mesh)v.mesh=reader.Ptr(actor+ti.mesh->meshOffset);
-        vehicles[actor]=v;
+        skeletonOf(actor,vehicles[actor]=v);
         Wardogs::Vector at{},me{};
         const bool haveAt=rootPosition(v.root,at),haveMe=playerPosition(me);
         if(announce||(haveAt&&haveMe&&(at-me).Length()/100<=radius))
@@ -5584,10 +5610,12 @@ static int DumpVehiclesMode(int argc,char** argv){
         for(int i=0;i<int(v.motion.size());++i)if(v.motion[i].moveCm>2||v.motion[i].turnDeg>5)order.push_back(i);
         std::sort(order.begin(),order.end(),[&](int a,int b){return v.motion[a].moveCm+v.motion[a].turnDeg>v.motion[b].moveCm+v.motion[b].turnDeg;});
         std::string moving;
-        const auto& bones=types[v.type].mesh->boneNames;
+        static const std::vector<std::string> none;
+        const auto sk=skeletons.find(v.asset);
+        const auto& bones=sk!=skeletons.end()?sk->second.boneNames:none;
         for(std::size_t k=0;k<order.size()&&k<16;++k){char b[160];const int i=order[k];
             std::snprintf(b,sizeof(b),"%s'%s' move %.0fcm turn %.0f deg",k?", ":"",i<int(bones.size())?bones[i].c_str():"?",v.motion[i].moveCm,v.motion[i].turnDeg);moving+=b;}
-        Log("vehicle-pose: '%s' actor 0x%llX reads %d ok %d | top speed %.1f m/s | mesh-root gap %.0f cm | unusable bones %d | %s%s",name.c_str(),static_cast<unsigned long long>(actor),
+        Log("vehicle-pose: '%s' model '%s' actor 0x%llX reads %d ok %d | top speed %.1f m/s | mesh-root gap %.0f cm | unusable bones %d | %s%s",name.c_str(),v.asset?names.Get(v.asset).c_str():"?",static_cast<unsigned long long>(actor),
             v.reads,v.good,v.topSpeed,v.maxGap,v.unusable,order.empty()?"no bone moved":"moving bones: ",moving.c_str());
     };
     // Every actor's type in one scatter (a read each would stall the loop
@@ -5612,7 +5640,26 @@ static int DumpVehiclesMode(int argc,char** argv){
     if(!targetMarks)Log("target-PC F6 marks unavailable; use F8 on this PC.");
     struct Capture {bool seated{};std::uint64_t vehicle{},vehicleRoot{},vehicleMesh{};std::vector<std::uint8_t> pawn,root,ctrl,veh;};
     std::vector<Capture> captures;
-    bool seated=false;double captureAt=-1;
+    // Seated = the foot pawn's root is attached to something (live 2026-12-11:
+    // root+0xF0 holds the vehicle's root only while seated, driver and
+    // passenger). Labels come from that, not from marks, so a seat switch
+    // can't flip them; every attach change triggers a capture 2 s later.
+    const auto footRoot=reader.Ptr(footPawn+O::ActorRootComponent);
+    std::uint64_t attached=reader.Ptr(footRoot+O::SceneAttachParent);
+    bool seated=attached!=0;double captureAt=-1;
+    std::uint64_t attachPending=attached;int attachCount=0;
+    auto describeAttach=[&](std::uint64_t parent){
+        // parent component -> its owner actor -> that actor's own attach parent's owner (a gun on a vehicle)
+        std::string out;char b[200];
+        for(int depth=0;parent&&depth<3;++depth){
+            const auto owner=reader.Ptr(parent+O::ComponentOwner);
+            std::snprintf(b,sizeof(b),"%s0x%llX (owner 0x%llX '%s')",depth?" on ":"",static_cast<unsigned long long>(parent),
+                static_cast<unsigned long long>(owner),owner?names.Get(reader.Ptr(owner+O::UObjectClass)).c_str():"none");out+=b;
+            parent=owner?reader.Ptr(reader.Ptr(owner+O::ActorRootComponent)+O::SceneAttachParent):0;
+        }
+        return out;
+    };
+    Log("vehicle-attach: start %s",attached?("attached to "+describeAttach(attached)).c_str():"on foot");
     std::uint64_t possessed=reader.Ptr(controller+O::ControllerPawnCurrent),possessedAlt=reader.Ptr(controller+O::ControllerPawn);
     const double start=Seconds();
     double lastList=start,lastPose=0,lastReport=start;
@@ -5622,8 +5669,8 @@ static int DumpVehiclesMode(int argc,char** argv){
         const bool dev=f8Edge.Pressed((GetAsyncKeyState(VK_F8)&0x8000)!=0);
         const int f6=targetMarks?keys.Held(VK_F6):-1;
         const bool target=f6>=0&&f6Edge.Pressed(f6==1);
-        if(dev||target){seated=!seated;captureAt=now+2;
-            Log("vehicle-mark: %s (%s, t=%.1f)",seated?"seated":"standing",dev?"F8 dev PC":"F6 game PC",now-start);}
+        if(dev||target){captureAt=now+2;
+            Log("vehicle-mark: %s, t=%.1f (extra capture; seat state comes from the attach pointer)",dev?"F8 dev PC":"F6 game PC",now-start);}
     };
     while(running&&Seconds()-start<seconds){
         pollMarks();
@@ -5634,19 +5681,23 @@ static int DumpVehiclesMode(int argc,char** argv){
             const bool haveMe=playerPosition(me);
             const auto drives=reader.Ptr(controller+O::ControllerPawnCurrent);
             std::vector<Wardogs::SeatCandidate> candidates;
-            for(const auto& [a,v]:vehicles){
+            for(auto& [a,v]:vehicles){
                 Wardogs::Vector at{};const bool haveAt=rootPosition(v.root,at);
                 const auto owner=reader.Ptr(a+O::ActorOwner);
                 const auto& ti=types[v.type];
+                const MeshProbe* model=skeletonOf(a,v);if(!model&&ti.mesh)model=&*ti.mesh;
                 double extent=-1;
-                if(ti.mesh)extent=std::max({ti.mesh->hi.x-ti.mesh->lo.x,ti.mesh->hi.y-ti.mesh->lo.y,ti.mesh->hi.z-ti.mesh->lo.z});
+                if(model)extent=std::max({model->hi.x-model->lo.x,model->hi.y-model->lo.y,model->hi.z-model->lo.z});
                 // Sized by a real model only: name-only matches include effects like
                 // GC_Vehicle_Horn_C. Owned by the player excludes only small things
                 // (held items): the game makes the driver a vehicle's owner (live 2026-12-11).
-                const bool sized=ti.mesh&&extent>=150;
+                const bool sized=model&&extent>=150;
                 candidates.push_back({a,haveAt&&haveMe?(at-me).Length():1e18,!sized&&owner&&(owner==footPawn||owner==controller||owner==footState),sized});
             }
-            const auto best=Wardogs::ChooseSeatVehicle(drives,candidates);
+            // Attached: the actor that owns the parent component (the vehicle, or
+            // its gun for a gunner). Otherwise the nearest vehicle-sized one.
+            const auto parentOwner=attached?reader.Ptr(attached+O::ComponentOwner):0;
+            const auto best=parentOwner&&vehicles.count(parentOwner)?parentOwner:Wardogs::ChooseSeatVehicle(drives,candidates);
             double bestDist=0;for(const auto& c:candidates)if(c.actor==best)bestDist=c.distanceCm;
             if(!best)Log("vehicle-seat-capture: no vehicle-sized candidate near the player (controller drives 0x%llX); capture skipped.",static_cast<unsigned long long>(drives));
             else{
@@ -5654,7 +5705,7 @@ static int DumpVehiclesMode(int argc,char** argv){
                 auto slab=[&](std::uint64_t at,std::size_t n,std::vector<std::uint8_t>& out){out.assign(n,0);if(!at||!reader.ReadRaw(at,out.data(),n))out.clear();};
                 slab(footPawn,0x800,c.pawn);slab(reader.Ptr(footPawn+O::ActorRootComponent),0x400,c.root);
                 slab(controller,0x800,c.ctrl);slab(best,0x800,c.veh);
-                Log("vehicle-seat-capture: %s, vehicle 0x%llX '%s' at %.1f m%s owner 0x%llX | controller drives 0x%llX ('%s') | slabs pawn %s root %s controller %s vehicle %s",seated?"seated":"standing",
+                Log("vehicle-seat-capture: %s%s, vehicle 0x%llX '%s' at %.1f m%s owner 0x%llX | controller drives 0x%llX ('%s') | slabs pawn %s root %s controller %s vehicle %s",seated?"seated":"standing",best==parentOwner?" (attached)":"",
                     static_cast<unsigned long long>(best),names.Get(vehicles[best].type).c_str(),bestDist/100,best==drives?" (possessed)":"",static_cast<unsigned long long>(reader.Ptr(best+O::ActorOwner)),
                     static_cast<unsigned long long>(drives),drives?names.Get(reader.Ptr(drives+O::UObjectClass)).c_str():"none",
                     c.pawn.empty()?"unread":"ok",c.root.empty()?"unread":"ok",c.ctrl.empty()?"unread":"ok",c.veh.empty()?"unread":"ok");
@@ -5670,6 +5721,13 @@ static int DumpVehiclesMode(int argc,char** argv){
                     if(p&&p!=footPawn&&pawnSet.count(p)==0&&!vehicles.count(p))
                         Log("WARNING: the controller now drives 0x%llX, neither the start pawn nor a known vehicle; seat captures still read the start pawn 0x%llX.",
                             static_cast<unsigned long long>(p),static_cast<unsigned long long>(footPawn));}
+            }
+            // Two reads in a row must agree: a missed page reads as 0 (detached).
+            if(const auto read=reader.Ptr(footRoot+O::SceneAttachParent);read==attached)attachCount=0;
+            else if(read!=attachPending){attachPending=read;attachCount=1;}
+            else if(++attachCount>=2){
+                attached=read;seated=attached!=0;captureAt=now+2;attachCount=0;
+                Log("vehicle-attach: %s (t=%.1f)",attached?("attached to "+describeAttach(attached)).c_str():"detached: on foot",now-start);
             }
             Wardogs::Vector me{};const bool haveMe=playerPosition(me);
             for(auto& [a,v]:vehicles){
@@ -5689,7 +5747,9 @@ static int DumpVehiclesMode(int argc,char** argv){
                 if(!reader.Read(v.mesh+O::CurrentReadComponentTransforms,index)||(index!=0&&index!=1)){v.why="read index not 0/1";continue;}
                 Wardogs::Array arr{};
                 if(!reader.Read(v.mesh+(index?O::ComponentTransformsBuffer1:O::ComponentTransformsBuffer0),arr)||!Wardogs::Pointer(arr.data)){v.why="bone buffer header unread";continue;}
-                const int want=types[v.type].mesh->bones;
+                const auto* sk=skeletonOf(a,v);
+                if(!sk){v.why="model bone table unreadable";continue;}
+                const int want=sk->bones;
                 if(arr.count!=want){v.why="bone buffer holds "+std::to_string(arr.count)+" of "+std::to_string(want);continue;}
                 std::vector<Wardogs::Transform> pose(arr.count);
                 if(!reader.ReadRaw(arr.data,pose.data(),pose.size()*sizeof(Wardogs::Transform))){v.why="bone buffer unread";continue;}
