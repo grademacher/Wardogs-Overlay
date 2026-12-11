@@ -176,17 +176,6 @@ inline void ProjectileIndexChecks(){
         Expect(!ProjectileActive({1000,2000,300+40000},local,ProjectileKind::Grenade),"ActiveFilter: grenade 400 m away accepted");
         Expect(!ProjectileActive({1000+1.37e6,2000,300},local,ProjectileKind::MortarShell),"ActiveFilter: shell 13.7 km away accepted");
     }
-    {   // GroundRingClipsAtCamera: impact 2 m in front of and below a player
-        // looking ahead - part of the ring is behind the camera.
-        Camera camera;camera.location={0,0,170};camera.rotation={-10,0,0};camera.fov=90;
-        const ProjectionContext projection(camera,1920,1080);
-        const auto ring=GroundRing(projection,{200,0,0},500);
-        Expect(!ring.empty(),"GroundRingClipsAtCamera: no ring for a shell landing at the player's feet");
-        for(const auto& s:ring)for(double v:{s[0],s[2]})Expect(v>=-1&&v<=1921,"GroundRingClipsAtCamera: segment leaves the screen horizontally");
-        for(const auto& s:ring)for(double v:{s[1],s[3]})Expect(v>=-1&&v<=1081,"GroundRingClipsAtCamera: segment leaves the screen vertically");
-        camera.rotation={-10,180,0};
-        Expect(GroundRing(ProjectionContext(camera,1920,1080),{50000,0,0},500).empty(),"GroundRingClipsAtCamera: ring behind the camera drawn");
-    }
     {   // MinesClassifiedAndRefreshedSlowly: placed mines don't move; their
         // position is read on the index thread, not per frame.
         Expect(ClassifyProjectileType("B_AT_Mine_C")&&ClassifyProjectileType("B_AT_Mine_C")->kind==ProjectileKind::Mine,"Mines: AT mine not a mine");
@@ -267,9 +256,9 @@ inline void ProjectileIndexChecks(){
 inline void ShellTrackerChecks(){
     const auto& f=Reference();
     Expect(f.landingTime>15&&f.landing.x>10000,"reference flight implausible");
-    {   // PredictsDragFlight: 10 s before landing, from the last half second.
+    {   // PredictsDragFlight: 10 s before landing, tracked for 2 s.
         ShellTracker tracker;std::vector<ShellImpact> out;const double now=f.landingTime-10;
-        for(std::size_t i=SampleAt(now-1.1);i<=SampleAt(now);++i)out=tracker.Update({Shell(f.at[i])},i*.01,0);
+        for(std::size_t i=SampleAt(now-2);i<=SampleAt(now);++i)out=tracker.Update({Shell(f.at[i])},i*.01,0);
         Expect(out.size()==1,"PredictsDragFlight: no prediction");
         Expect((out[0].point-f.landing).Length()<300&&out[0].point.z==0,"PredictsDragFlight: impact point more than 3 m off");
         Expect(std::fabs(out[0].secondsLeft-(f.landingTime-SampleAt(now)*.01))<.2,"PredictsDragFlight: time to impact off");
@@ -289,6 +278,50 @@ inline void ShellTrackerChecks(){
         }
         Expect(worst<=200,"StableUnderNoise: prediction jumps more than 2 m between frames");
     }
+    {   // CountdownTicksSmoothly: under the same noise, the shown time to
+        // impact falls with the clock, never jumping more than 0.05 s.
+        ShellTracker tracker;std::mt19937 rng(11);std::uniform_real_distribution<double> noise(-30,30);
+        double previous=-1,previousTime=0,worst=0;
+        for(std::size_t i=SampleAt(f.landingTime-12);i+1<f.at.size();++i){
+            Vector p=f.at[i];p.x+=noise(rng);p.y+=noise(rng);p.z+=noise(rng);
+            const auto out=tracker.Update({Shell(p)},i*.01,0);
+            if(out.empty())continue;
+            if(previous>=0)worst=std::max(worst,std::fabs(out[0].secondsLeft-(previous-(i*.01-previousTime))));
+            previous=out[0].secondsLeft;previousTime=i*.01;
+        }
+        Expect(previous>=0&&worst<=.05,"CountdownTicksSmoothly: time to impact jumps");
+    }
+    {   // NotShownUntilSettled (live 2026-12-10: shells appear mid-flight as
+        // they come into network range, and the first estimates landed up to
+        // 100 m off for half a second). A shell whose first 0.6 s of reads
+        // catch up from 30 m off its path is never shown more than 15 m from
+        // where it lands, and nothing is shown in its first 1.5 s.
+        ShellTracker tracker;double worst=0;bool shown=false;
+        const std::size_t start=SampleAt(f.landingTime-16);
+        for(std::size_t i=start;i+1<f.at.size();++i){
+            const double age=(i-start)*.01;Vector p=f.at[i];
+            if(age<.6){const double k=1-age/.6;p.x+=3000*k;p.y-=2000*k*k;p.z+=1500*k;}
+            const auto out=tracker.Update({Shell(p)},i*.01,0);
+            if(age<1.5)Expect(out.empty(),"NotShownUntilSettled: shown in the first 1.5 s");
+            for(const auto& o:out){shown=true;worst=std::max(worst,(o.point-f.landing).Length());}
+        }
+        Expect(shown,"NotShownUntilSettled: never shown");
+        Expect(worst<=1500,"NotShownUntilSettled: shown more than 15 m from the landing");
+    }
+    {   // EasesToNewEstimate: a shown mark glides to a new estimate (at most
+        // 0.5 m per 10 ms read) and arrives within 3 s.
+        ShellTracker tracker;const Flight other=MakeFlight({15000,500,30000});
+        Vector previous{};bool have=false;double worst=0;std::vector<ShellImpact> out;
+        const std::size_t switchAt=SampleAt(f.landingTime-12),end=SampleAt(f.landingTime-6);
+        for(std::size_t i=SampleAt(f.landingTime-15);i<end;++i){
+            out=tracker.Update({Shell(i<switchAt?f.at[i]:other.at[i])},i*.01,0);
+            if(out.empty())continue;
+            if(have)worst=std::max(worst,(out[0].point-previous).Length());
+            previous=out[0].point;have=true;
+        }
+        Expect(worst<=50,"EasesToNewEstimate: mark jumped");
+        Expect(!out.empty()&&(out[0].point-other.landing).Length()<300,"EasesToNewEstimate: mark did not reach the new estimate");
+    }
     {   // NoPredictionWhileTooFewSamples
         ShellTracker tracker;std::vector<ShellImpact> out;
         for(std::size_t i=100;i<105;++i)out=tracker.Update({Shell(f.at[i])},i*.01,0);
@@ -296,17 +329,21 @@ inline void ShellTrackerChecks(){
     }
     {   // DuplicateSamplesIgnored: each game frame read three times.
         ShellTracker tracker;std::vector<ShellImpact> out;const double now=f.landingTime-10;
-        for(std::size_t i=SampleAt(now-1.1);i<=SampleAt(now);++i)
+        for(std::size_t i=SampleAt(now-2);i<=SampleAt(now);++i)
             for(int k=0;k<3;++k)out=tracker.Update({Shell(f.at[i])},i*.01+k*.003,0);
         Expect(out.size()==1&&(out[0].point-f.landing).Length()<300,"DuplicateSamplesIgnored: repeated reads skew the estimate");
     }
-    {   // TrackerForgetsMissingShells
-        ShellTracker tracker;
-        for(std::size_t i=500;i<=560;++i)tracker.Update({Shell(f.at[i])},i*.01,0);
-        tracker.Update({},5.61,0);
-        std::vector<ShellImpact> out;
-        for(std::size_t i=562;i<567;++i)out=tracker.Update({Shell(f.at[i])},i*.01,0);
-        Expect(out.empty(),"TrackerForgetsMissingShells: history kept across a missing frame");
+    {   // TrackerKeepsShellAcrossMissedReads: a few missed reads keep the
+        // shell shown; half a second gone forgets it.
+        ShellTracker tracker;std::vector<ShellImpact> out;
+        for(std::size_t i=500;i<=720;++i)out=tracker.Update({Shell(f.at[i])},i*.01,0);
+        Expect(out.size()==1,"TrackerKeepsShellAcrossMissedReads: not shown after 2.2 s");
+        for(std::size_t i=721;i<=725;++i)tracker.Update({},i*.01,0);
+        out=tracker.Update({Shell(f.at[726])},7.26,0);
+        Expect(out.size()==1,"TrackerKeepsShellAcrossMissedReads: missed reads restarted the shell");
+        for(std::size_t i=727;i<=790;++i)tracker.Update({},i*.01,0);
+        for(std::size_t i=791;i<=800;++i)out=tracker.Update({Shell(f.at[i])},i*.01,0);
+        Expect(out.empty(),"TrackerKeepsShellAcrossMissedReads: history kept after 0.6 s gone");
     }
     {   // GrenadesIgnored
         ShellTracker tracker;std::vector<ShellImpact> out;

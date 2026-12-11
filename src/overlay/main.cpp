@@ -935,7 +935,7 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
 
     }
     // Grenade and mortar indicator (design 2026-12-10). Grenades: a dot on the
-    // grenade with its distance. Mortar shells: a ring on the ground where the
+    // grenade with its distance. Mortar shells: a dot on the ground where the
     // shell is predicted to land, with seconds until impact.
     {const auto grenadeFill=PackedColor(opts.colors[GrenadeColor]),mortar=PackedColor(opts.colors[MortarColor]),outline=PackedColor(opts.colors[OutlineColor]);
      auto onScreen=[&](double x,double y){return x>=-30&&x<=width+30&&y>=-30&&y<=height+30;};
@@ -979,10 +979,6 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
      if(opts.mortars)for(const auto& impact:frame.shellImpacts){
         const Wardogs::Vector d=impact.point-frame.local.position;
         if(std::hypot(d.x,d.y)/100.>opts.mortarRadius)continue;
-        // Ground ring, 5 m radius, clipped to the screen.
-        const auto ring=Wardogs::GroundRing(projection,impact.point,500);
-        for(const auto& g:ring)draw->AddLine({float(g[0]),float(g[1])},{float(g[2]),float(g[3])},outline,4.f*scale);
-        for(const auto& g:ring)draw->AddLine({float(g[0]),float(g[1])},{float(g[2]),float(g[3])},mortar,2.f*scale);
         double x{},y{};
         if(!projection.Project(impact.point,x,y)||!onScreen(x,y)){
             // Landing on or right beside the player: the centre is out of view,
@@ -992,7 +988,9 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
             ClearLabel(draw,{width*.5f,height*.5f+60.f*scale},label,mortar,outline,labelSize,compact);
             continue;
         }
-        draw->AddCircleFilled({float(x),float(y)},3.f*scale,mortar,12);
+        // Landing mark only (Garrett 2026-12-10: the 5 m ground ring is not needed).
+        draw->AddCircleFilled({float(x),float(y)},5.f*scale,outline,16);
+        draw->AddCircleFilled({float(x),float(y)},3.5f*scale,mortar,16);
         char label[16];std::snprintf(label,sizeof(label),"%.1f s",impact.secondsLeft);
         ClearLabel(draw,{float(x),float(y)-labelSize-6.f*scale},label,mortar,outline,labelSize,compact);
      }}

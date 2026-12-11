@@ -55,19 +55,6 @@ inline bool ProjectileActive(Vector position,Vector local,ProjectileKind kind=Pr
     if(!position.Valid()||(position.x==0&&position.y==0&&position.z==0))return false;
     return (position-local).Length()<=(kind==ProjectileKind::MortarShell?ShellPlausibleCm:ProjectilePlausibleCm);
 }
-// A ring on flat ground as screen segments {ax,ay,bx,by}, clipped at the
-// camera's near plane and the viewport: a shell landing beside the player
-// still gets the part of its ring in view.
-inline std::vector<std::array<double,4>> GroundRing(const ProjectionContext& projection,Vector center,double radius,int points=32){
-    std::vector<std::array<double,4>> out;
-    auto at=[&](int i){const double a=2*3.14159265358979*i/points;return Vector{center.x+radius*std::cos(a),center.y+radius*std::sin(a),center.z};};
-    for(int i=0;i<points;++i){
-        std::array<double,4> s{};
-        if(projection.ProjectSegment(at(i),at(i+1),s[0],s[1],s[2],s[3]))out.push_back(s);
-    }
-    return out;
-}
-
 // Off-screen pointer (Garrett 2026-12-10: a grenade landing right behind the
 // player must still be pointed at). Screen direction (x right, y down, unit
 // length) toward a point, from the camera's yaw only: up = ahead, down =
