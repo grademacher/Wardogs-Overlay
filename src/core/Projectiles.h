@@ -122,14 +122,16 @@ public:
         for(const auto& e:index_.entries)if(NeedsRead(e,all)){out.push_back(ProjectilePositionAddress(e));out.push_back(e.actor+Offsets::ActorOwner);}
     }
     // Read mine positions and owners (same choice as MineAddresses). True
-    // when a position or placed state changed.
+    // when a placed mine moved or a mine became placed.
     bool RefreshMines(const PositionOf& read,const PointerOf& ownerOf,bool all){
         bool changed=false;
         for(auto& e:index_.entries){
             if(!NeedsRead(e,all))continue;
             Vector p{};
             if(!read(ProjectilePositionAddress(e),p)||!p.Valid()||IsZero(p))continue;
-            if((p-e.position).Length()>1){e.position=p;changed=true;}
+            // An unplaced mine (the placement preview) follows the player and is
+            // not drawn: keep its position but don't republish for it.
+            if((p-e.position).Length()>1){e.position=p;changed|=e.placed;}
             // Placed only ever turns on: placing a mine spawns a new actor, so a
             // failed owner read later must not hide a placed one.
             if(!e.placed&&ownerOf(e.actor+Offsets::ActorOwner)){e.placed=true;changed=true;}

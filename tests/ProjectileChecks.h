@@ -214,11 +214,15 @@ inline void ProjectileIndexChecks(){
         // A mine without an owner yet is re-checked every pass.
         ProjectileIndexer ix;std::vector<std::uint64_t> one{0xE000};
         ix.Update(1,one,typeOf,rootOf,nameOf);
-        std::uint64_t owner=0;
-        const ProjectileIndexer::PositionOf read=[&](std::uint64_t,Vector& out){out={500,600,700};return true;};
+        std::uint64_t owner=0;Vector at{500,600,700};
+        const ProjectileIndexer::PositionOf read=[&](std::uint64_t,Vector& out){out=at;return true;};
         const ProjectileIndexer::PointerOf ownerOf=[&](std::uint64_t)->std::uint64_t{return owner;};
         ix.RefreshMines(read,ownerOf,false);
         Expect(!ix.Index().entries[0].placed,"MinePreviewNotPlaced: preview marked placed");
+        // The preview follows the player: its moves are not drawn, so they must
+        // not republish the index every pass (firing range 2026-12-10 log spam).
+        at={800,600,700};
+        Expect(!ix.RefreshMines(read,ownerOf,false),"MinePreviewNotPlaced: moving preview reported as a change");
         std::vector<std::uint64_t> addresses;ix.MineAddresses(false,addresses);
         Expect(!addresses.empty(),"MinePreviewNotPlaced: unplaced mine not re-checked");
         owner=0x8800;
