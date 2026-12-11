@@ -70,6 +70,9 @@ namespace Wardogs::Offsets {
     inline constexpr std::uint64_t ControllerPlayerState = 0x02C0; // SDK 516586: AController.PlayerState (CppSDK\SDK\Engine_classes.hpp:14042)
     inline constexpr std::uint64_t LocalPlayers = 0x0038; // SDK 516586: UGameInstance.LocalPlayers (CppSDK\SDK\Engine_classes.hpp:33075)
     inline constexpr std::uint64_t LocalPlayerController = 0x0030; // SDK 516586: UPlayer.PlayerController (CppSDK\SDK\Engine_classes.hpp:2237)
+    inline constexpr std::uint64_t SkinnedAssetFallback = 0x05A8; // tried when SkinnedAsset reads null (vehicle survey 2026-12-11)
+    inline constexpr std::uint64_t VehicleHullMesh = 0x0760; // live 2026-12-11 (firing range, --dump-vehicles): WDWheeledVehiclePawn and B_TNK_01_C skeletal mesh, which is also the actor's root
+    inline constexpr std::uint64_t VehicleGunMesh = 0x0370;  // live 2026-12-11: WDVehicleWeapon skeletal mesh (tank turrets, mounted guns); 0.8-4 m from the gun's root
     inline constexpr std::uint64_t SkinnedAsset = 0x05B0; // SDK 516586: USkinnedMeshComponent.SkinnedAsset (CppSDK\SDK\Engine_classes.hpp:2722)
 
     // Visibility check: a mesh whose LastRenderTime tracks world time is on
