@@ -40,9 +40,9 @@
 #include "imgui_impl_dx11.h"
 #include "FuserColors.h"
 using Microsoft::WRL::ComPtr;
-enum ColorSlot {BoxColor,BoneColor,DistanceColor,NameColor,IndicatorColor,DownedColor,HealthHigh,HealthMid,HealthLow,OutlineColor,ValueColor,WeaponOther,WeaponSMG,WeaponPistol,WeaponSniper,WeaponMarksman,WeaponAssault,WeaponLMG,WeaponShotgun,WeaponLauncher,MapLonestar,MapValkyra,MapManticore,MapUnknown,SnaplineColor,GrenadeColor,SquadColor,MortarColor,MineColor,ColorCount};
-static const char* colorLabels[ColorCount]={"Box","Skeleton","Distance","Player names","Indicator","Downed players","Health - high","Health - medium","Health - low","Outline","Player value","Weapon - Other","Weapon - SMG","Weapon - Pistol","Weapon - Sniper","Weapon - Marksman","Weapon - Assault","Weapon - LMG","Weapon - Shotgun","Weapon - Launcher","Map - Lonestar","Map - Valkyra","Map - Manticore","Map - Unknown","Snaplines","Grenades","Squad","Mortars","Mines"};
-static const wchar_t* colorKeys[ColorCount]={L"Box",L"Skeleton",L"Distance",L"Names",L"Indicator",L"Downed",L"HealthHigh",L"HealthMid",L"HealthLow",L"Outline",L"PlayerValue",L"WeaponOther",L"WeaponSMG",L"WeaponPistol",L"WeaponSniper",L"WeaponMarksman",L"WeaponAssault",L"WeaponLMG",L"WeaponShotgun",L"WeaponLauncher",L"MapLonestar",L"MapValkyra",L"MapManticore",L"MapUnknown",L"Snaplines",L"Grenades",L"Squad",L"Mortars",L"Mines"};
+enum ColorSlot {BoxColor,BoneColor,DistanceColor,NameColor,IndicatorColor,DownedColor,HealthHigh,HealthMid,HealthLow,OutlineColor,ValueColor,WeaponOther,WeaponSMG,WeaponPistol,WeaponSniper,WeaponMarksman,WeaponAssault,WeaponLMG,WeaponShotgun,WeaponLauncher,MapLonestar,MapValkyra,MapManticore,MapUnknown,SnaplineColor,GrenadeColor,SquadColor,MortarColor,MineColor,VehicleColor,ColorCount};
+static const char* colorLabels[ColorCount]={"Box","Skeleton","Distance","Player names","Indicator","Downed players","Health - high","Health - medium","Health - low","Outline","Player value","Weapon - Other","Weapon - SMG","Weapon - Pistol","Weapon - Sniper","Weapon - Marksman","Weapon - Assault","Weapon - LMG","Weapon - Shotgun","Weapon - Launcher","Map - Lonestar","Map - Valkyra","Map - Manticore","Map - Unknown","Snaplines","Grenades","Squad","Mortars","Mines","Vehicles"};
+static const wchar_t* colorKeys[ColorCount]={L"Box",L"Skeleton",L"Distance",L"Names",L"Indicator",L"Downed",L"HealthHigh",L"HealthMid",L"HealthLow",L"Outline",L"PlayerValue",L"WeaponOther",L"WeaponSMG",L"WeaponPistol",L"WeaponSniper",L"WeaponMarksman",L"WeaponAssault",L"WeaponLMG",L"WeaponShotgun",L"WeaponLauncher",L"MapLonestar",L"MapValkyra",L"MapManticore",L"MapUnknown",L"Snaplines",L"Grenades",L"Squad",L"Mortars",L"Mines",L"Vehicles"};
 struct Settings {
     bool esp=true,box=true,skeleton=true,distance=true,team=true,downed=false,indicator=true,health=true,healthHideFull=false,grenades=true,grenadeRadar=true,visibilityTint=true,mortars=true,mines=true;
     bool names=true,weapon=false,playerValue=false,blackBackground=true,map=false,compactLabels=false;
@@ -56,12 +56,16 @@ struct Settings {
     int range=1000,indicatorRange=300,mapRange=1000,snaplineFreeZone=200;
     int grenadeRadius=40,mortarRadius=60,mineRadius=30; // meters (design 2026-12-10)
     int grenadePointer=5; // meters; off-screen pointer to grenades this close, 0 = off (Garrett 2026-12-10)
+    // Vehicle ESP (Garrett 2026-12-11): off until tested in a match; empty
+    // vehicles and labels off by default.
+    bool vehicles=false,vehiclesEmpty=false,vehicleLabels=false,vehicleRadar=false;
+    int vehicleRange=300; // meters
     int espToggleKey=0x75; // VK_F6; polled on the TARGET PC via the win32kbase key-state array
     std::array<ImVec4,ColorCount> colors{{
         {.39f,.86f,1,1},{.39f,.86f,1,1},{1,1,1,1},{1,1,1,1},{.39f,.86f,1,1},{1,.72f,.25f,1},
         {.2f,.9f,.25f,1},{1,.85f,.1f,1},{1,.15f,.15f,1},FuserColors::Outline,
         {.35f,1,.55f,1},{1,1,1,1},{.25f,.85f,1,1},{1,.85f,.35f,1},{1,.35f,.5f,1},{.8f,.55f,1,1},{.4f,1,.5f,1},{1,.6f,.2f,1},{.9f,.5f,.8f,1},{1,.3f,.2f,1}, {.15f,.6f,1,1},{1,.2f,.2f,1},{.15f,.9f,.3f,1},{.7f,.7f,.7f,1},{.39f,.86f,1.f,.75f},{1,.55f,.15f,1},
-        {.25f,1,.55f,1},{1,.19f,.19f,1},{1,.85f,.2f,1}
+        {.25f,1,.55f,1},{1,.19f,.19f,1},{1,.85f,.2f,1},{.75f,.55f,1,1}
     }};
 };
 static Settings settings;
@@ -90,6 +94,7 @@ static std::string status="Starting DMA...";
 // Grenade/mortar indicator (design 2026-12-10): the index thread publishes
 // which actors are grenades and shells; the motion reader reads them per frame.
 static std::shared_ptr<const Wardogs::ProjectileIndex> projectileIndex;
+static std::shared_ptr<const Wardogs::VehicleIndex> vehicleIndex; // null when no vehicle is indexed
 static std::string projectileStatus; // empty when healthy; shown in the menu
 static void ProjectileWorker(std::uint64_t base,std::stop_token stop);
 static Settings GetSettings(){std::lock_guard lock(stateMutex);return settings;}
@@ -106,6 +111,7 @@ static void SettingsFile(bool save) {
     boolean(L"Distance",settings.distance);boolean(L"TeamCheck",settings.team);boolean(L"ShowDowned",settings.downed);
     boolean(L"Indicator",settings.indicator);boolean(L"HealthBar",settings.health);boolean(L"HealthBarHideFull",settings.healthHideFull);boolean(L"PlayerNames",settings.names);boolean(L"CurrentWeapon",settings.weapon);boolean(L"PlayerValue",settings.playerValue);boolean(L"VisibilityTint",settings.visibilityTint);
     boolean(L"Grenades",settings.grenades);boolean(L"GrenadeRadar",settings.grenadeRadar);boolean(L"Mortars",settings.mortars);boolean(L"Mines",settings.mines);
+    boolean(L"Vehicles",settings.vehicles);boolean(L"VehiclesEmpty",settings.vehiclesEmpty);boolean(L"VehicleLabels",settings.vehicleLabels);boolean(L"VehicleRadar",settings.vehicleRadar);
     boolean(L"Radar",settings.radar);boolean(L"RadarDowned",settings.radarDowned);boolean(L"CompactLabels",settings.compactLabels);boolean(L"Snaplines",settings.snaplines);
     boolean(L"SkeletonArms",settings.skeletonArms);boolean(L"SkeletonHands",settings.skeletonHands);boolean(L"SkeletonFeet",settings.skeletonFeet);boolean(L"SkeletonHead",settings.skeletonHead);
     boolean(L"Compass",settings.compass);boolean(L"SquadPanel",settings.squadPanel);boolean(L"SquadEsp",settings.squadEsp);boolean(L"SquadRadar",settings.squadRadar);boolean(L"RadarDownedLock",settings.radarDownedLock);boolean(L"Smoothing",settings.smoothing);boolean(L"StepFill",settings.stepFill);
@@ -133,6 +139,7 @@ static void SettingsFile(bool save) {
     number(L"EspToggleKey",settings.espToggleKey,0,255);
     number(L"GrenadeRadius",settings.grenadeRadius,10,100);number(L"MortarRadius",settings.mortarRadius,10,150);number(L"MineRadius",settings.mineRadius,10,100);
     number(L"GrenadePointer",settings.grenadePointer,0,20);
+    number(L"VehicleRange",settings.vehicleRange,10,1000);
 }
 static void Discover(std::uint64_t base,std::stop_token stop) {
     Dma::transferThreadName="discovery";
@@ -359,8 +366,8 @@ static void Worker() {
                     if(!housekeeping())break;
                     continue;
                 }
-                std::shared_ptr<const Wardogs::Frame> seed;double age{},cost{};std::shared_ptr<const Wardogs::ProjectileIndex> projectiles;
-                {std::lock_guard lock(stateMutex);seed=discovery;age=Seconds()-discoveryAt;cost=discoveryMs;projectiles=projectileIndex;}
+                std::shared_ptr<const Wardogs::Frame> seed;double age{},cost{};std::shared_ptr<const Wardogs::ProjectileIndex> projectiles;std::shared_ptr<const Wardogs::VehicleIndex> vehicles;
+                {std::lock_guard lock(stateMutex);seed=discovery;age=Seconds()-discoveryAt;cost=discoveryMs;projectiles=projectileIndex;vehicles=vehicleIndex;}
                 memory.Clear();Wardogs::Frame frame;
                 // Game clock read just before and after the scatter: did the read
                 // cross a game frame change? Informational only, so sampled on
@@ -372,7 +379,7 @@ static void Worker() {
                 const bool rosterOverdue=seed&&seed->valid&&age>=Wardogs::DiscoveryBudgetMs(cost)/1000.;
                 const auto readStart=Clock::now();
                 if(seed&&seed->valid)frame=reader.Capture(*seed,MakePolicy(opts),opts.esp&&(opts.grenades||opts.mortars||opts.mines)?projectiles.get():nullptr,
-                    Wardogs::ProjectileKindMask(opts.grenades,opts.mortars,opts.mines));
+                    Wardogs::ProjectileKindMask(opts.grenades,opts.mortars,opts.mines),opts.esp?vehicles.get():nullptr,opts.esp&&opts.vehicles?opts.vehicleRange*100.:0.);
                 const double readMs=std::chrono::duration<double,std::milli>(Clock::now()-readStart).count();
                 // Mortar landing predictions, timed on the scatter sample time
                 // and aimed at the ground under the player (design 2026-12-10).
@@ -530,12 +537,42 @@ static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
     // Each mine's owner and preview marker, logged once per state (live check
     // that enemy mines read as placed; firing range 2026-12-10 only saw ours).
     std::unordered_map<std::uint64_t,Wardogs::MineState> minesLogged;std::vector<Wardogs::MineCheck> mineChecks;
+    // Vehicles (design 2026-12-11): indexed from the same actor list whenever
+    // the ESP is on, since seated players are drawn differently.
+    Wardogs::VehicleIndexer vehicles;std::unordered_set<std::uint64_t> modelsLogged;
+    auto publishVehicles=[&](std::shared_ptr<const Wardogs::VehicleIndex> index){std::lock_guard lock(stateMutex);vehicleIndex=std::move(index);};
+    auto resetVehicles=[&]{vehicles.Reset();modelsLogged.clear();publishVehicles(nullptr);};
+    Wardogs::VehicleReads vehicleReads;
+    vehicleReads.pointer=[&](std::uint64_t a){return reader.Ptr(a);};
+    vehicleReads.name=[&](std::uint64_t object){std::uint32_t id{};return reader.Read(object+0x18,id)&&id?reader.Name(id):std::string{};};
+    vehicleReads.array=[&](std::uint64_t a,Wardogs::Array& out){return reader.Read(a,out);};
+    vehicleReads.world=[&](std::uint64_t component,Wardogs::Transform& t){
+        for(const int offset:{int(O::ProjectileWorldTransform),0x1D0,0x1E0})if(reader.Read(component+offset,t)&&t.Valid())return offset;
+        return -1;};
+    // Bone table in component space (same read as WardogsTools --dump-vehicles).
+    vehicleReads.skeleton=[&](std::uint64_t asset,std::vector<std::string>& names,std::vector<Wardogs::Vector>& reference){
+        Wardogs::Array info{},pose{};
+        if(!reader.Read(asset+O::RawRefBoneInfo,info)||!Wardogs::Pointer(info.data)||info.count<2||info.count>1024||info.capacity<info.count)return false;
+        if(!reader.Read(asset+O::RawRefBoneInfo+0x10,pose)||!Wardogs::Pointer(pose.data)||pose.count!=info.count)return false;
+        struct Info {std::uint32_t name,number;std::int32_t parent;};
+        std::vector<Info> infos(info.count);std::vector<Wardogs::Transform> local(info.count);
+        if(!reader.ReadRaw(info.data,infos.data(),infos.size()*sizeof(Info))||!reader.ReadRaw(pose.data,local.data(),local.size()*sizeof(Wardogs::Transform)))return false;
+        names.assign(info.count,{});reference.assign(info.count,{});
+        for(int i=0;i<info.count;++i){
+            if(infos[i].parent>=i||infos[i].parent<-1||!Wardogs::BoneUsable(local[i]))return false;
+            Wardogs::Vector p=local[i].translation;
+            for(int parent=infos[i].parent;parent>=0;parent=infos[parent].parent)p=local[parent].Apply(p);
+            reference[i]=p;names[i]=reader.Name(infos[i].name);
+        }
+        return true;};
     while(running&&!stop.stop_requested()){
         const auto opts=GetSettings();
-        if(!opts.esp||(!opts.grenades&&!opts.mortars&&!opts.mines)){
-            level=0;indexer.Reset();minesLogged.clear();statusText.clear();publish(nullptr);
+        const bool wantProjectiles=opts.grenades||opts.mortars||opts.mines;
+        if(!opts.esp){
+            level=0;indexer.Reset();minesLogged.clear();statusText.clear();publish(nullptr);resetVehicles();
             std::this_thread::sleep_for(std::chrono::milliseconds(200));continue;
         }
+        if(!wantProjectiles&&(!indexer.Index().entries.empty()||indexer.NameLookups())){indexer.Reset();minesLogged.clear();statusText.clear();publish(nullptr);}
         std::shared_ptr<const Wardogs::Frame> seed;{std::lock_guard lock(stateMutex);seed=discovery;}
         if(!seed||!seed->valid){std::this_thread::sleep_for(std::chrono::milliseconds(300));continue;}
         const double started=Seconds();memory.Clear();
@@ -557,7 +594,7 @@ static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
         if(const auto now=reader.Ptr(world+levelOffset);now&&now!=level){
             if(now==newLevel){
                 Log("Projectiles: level changed under the same world (new match) - index rebuilt.");
-                level=0;newLevel=0;indexer.Reset();minesLogged.clear();publish(nullptr);continue;
+                level=0;newLevel=0;indexer.Reset();minesLogged.clear();publish(nullptr);resetVehicles();continue;
             }
             newLevel=now;
         }else newLevel=0;
@@ -567,10 +604,11 @@ static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
             if(!reader.ReadRaw(arr.data,actors.data(),take*8))actors.clear();
         }
         if(actors.empty()){
-            if(++listMisses>=5){level=0;indexer.Reset();publish(nullptr);}
+            if(++listMisses>=5){level=0;indexer.Reset();publish(nullptr);resetVehicles();}
             std::this_thread::sleep_for(std::chrono::milliseconds(200));continue;
         }
         listMisses=0;std::erase(actors,0ull);
+        if(wantProjectiles){
         const auto fresh=indexer.Unseen(actors);
         {   // New actors' types, and indexed actors' types and roots (re-checked each pass).
             std::vector<Wardogs::Reader::Range> ranges;ranges.reserve(fresh.size()+2*indexer.Index().entries.size());
@@ -617,6 +655,30 @@ static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
             Log("Projectiles: index %zu grenades, %zu shells, %zu mines",count(Wardogs::ProjectileKind::Grenade),count(Wardogs::ProjectileKind::MortarShell),count(Wardogs::ProjectileKind::Mine));
             publish(std::make_shared<const Wardogs::ProjectileIndex>(index));
             std::erase_if(minesLogged,[&](const auto& m){return std::none_of(index.entries.begin(),index.entries.end(),[&](const auto& e){return e.actor==m.first;});});
+        }
+        } // wantProjectiles
+        {   // Vehicles: new actors' types and the indexed parts' fields in one batch.
+            std::vector<Wardogs::Reader::Range> ranges;
+            for(const auto a:vehicles.Unseen(actors))ranges.push_back({a+O::UObjectClass,8});
+            for(const auto& e:vehicles.Index().entries){
+                ranges.push_back({e.actor+O::UObjectClass,8});ranges.push_back({e.actor+O::ActorRootComponent,8});
+                ranges.push_back({e.actor+(e.part==Wardogs::VehiclePart::Hull?O::VehicleHullMesh:O::VehicleGunMesh),8});
+                if(e.mesh){ranges.push_back({e.mesh+O::SkinnedAsset,8});ranges.push_back({e.mesh+O::ComponentTransformsBuffer0,2*sizeof(Wardogs::Array)});
+                    ranges.push_back({e.mesh+std::uint64_t(e.worldOffset>=0?e.worldOffset:int(O::ProjectileWorldTransform)),sizeof(Wardogs::Transform)});}
+                if(e.part==Wardogs::VehiclePart::Gun&&e.root)ranges.push_back({e.root+O::SceneAttachParent,8});
+            }
+            if(!ranges.empty())memory.Prefetch(ranges);
+            const bool vehiclesChanged=vehicles.Update(world,actors,vehicleReads);
+            for(const auto& name:vehicles.TakeUnmatched())Log("Vehicles: type '%s' looks like a vehicle but is not marked",name.c_str());
+            const auto& index=vehicles.Index();
+            for(const auto& e:index.entries)if(e.model&&modelsLogged.insert(e.asset).second)
+                Log("Vehicles: %s model '%s' - %d bones, %zu wheels%s",e.part==Wardogs::VehiclePart::Hull?"hull":"gun",e.model->label.c_str(),e.model->bones,e.model->wheels.size(),e.model->pivot>=0?", gun line":"");
+            if(vehiclesChanged){
+                std::size_t hulls=0,guns=0,noModel=0;
+                for(const auto& e:index.entries){(e.part==Wardogs::VehiclePart::Hull?hulls:guns)++;if(!e.model)++noModel;}
+                Log("Vehicles: index %zu hulls, %zu guns (%zu without a model)",hulls,guns,noModel);
+            }
+            publishVehicles(index.entries.empty()?nullptr:std::make_shared<const Wardogs::VehicleIndex>(index));
         }
         if(started-lastBeat>=10){lastBeat=started;
             Log("Projectiles: %zu actors | %zu indexed | %zu type names read",actors.size(),indexer.Index().entries.size(),indexer.NameLookups());}
@@ -841,6 +903,25 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
         auto color=[&](ColorSlot slot){auto c=opts.colors[p.downed?DownedColor:squad?SquadColor:slot];if(occluded)c.w*=.45f;return PackedColor(c);};
         auto outlineVec=opts.colors[OutlineColor];if(occluded)outlineVec.w*=.45f;
         const auto outline=PackedColor(outlineVec);
+        // Seated in a vehicle (Garrett 2026-12-11): head and spine only; the
+        // vehicle itself carries the rest.
+        if(p.seatedIn){
+            if(meters>opts.range||!p.hasBones)continue;
+            float spine=0;
+            for(auto& edge:Wardogs::SeatedEdges){
+                if(!p.boneValid[edge[0]]||!p.boneValid[edge[1]])continue;
+                double ax{},ay{},bx{},by{};
+                if(!projection.ProjectSegment(p.bones[edge[0]],p.bones[edge[1]],ax,ay,bx,by))continue;
+                const ImVec2 a{float(ax),float(ay)},b{float(bx),float(by)};spine+=std::hypot(b.x-a.x,b.y-a.y);
+                draw->AddLine(a,b,outline,4.f*scale);draw->AddLine(a,b,color(BoneColor),2.f*scale);
+            }
+            double hx{},hy{};
+            if(p.boneValid[0]&&projection.Project(p.bones[0],hx,hy)){
+                const float r=std::clamp(spine/5.f,2.5f,30.f);
+                draw->AddCircle({float(hx),float(hy)},r,outline,0,3.f*scale);draw->AddCircle({float(hx),float(hy)},r,color(BoneColor),0,1.5f*scale);
+            }
+            continue;
+        }
         ImVec2 root;bool projected=Project(projection,p.position,root);
         const bool visible=projected&&root.x>=0&&root.x<width&&root.y>=0&&root.y<height;
         if(opts.indicator&&!visible&&meters<=opts.indicatorRange){
@@ -950,6 +1031,41 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
             draw->AddRectFilled({left-9*scale,barBottom-barHeight*hp},{left-4*scale,barBottom},hc);
         }
 
+    }
+    // Vehicles (design 2026-12-11): a frame, not bones - hull box from the
+    // model's reference bounds, live wheel joints, gun line pivot to muzzle.
+    if(opts.vehicles){
+        const auto fill=PackedColor(opts.colors[VehicleColor]),outline=PackedColor(opts.colors[OutlineColor]);
+        auto line=[&](Wardogs::Vector a,Wardogs::Vector b,float w){
+            double ax{},ay{},bx{},by{};
+            if(!projection.ProjectSegment(a,b,ax,ay,bx,by))return;
+            draw->AddLine({float(ax),float(ay)},{float(bx),float(by)},outline,w+2.f*scale);
+            draw->AddLine({float(ax),float(ay)},{float(bx),float(by)},fill,w);};
+        auto dot=[&](Wardogs::Vector at,float r){
+            double x{},y{};if(!projection.Project(at,x,y))return;
+            draw->AddCircleFilled({float(x),float(y)},r+scale,outline,12);draw->AddCircleFilled({float(x),float(y)},r,fill,12);};
+        for(const auto& v:frame.vehicles){
+            if(!v.model||!Wardogs::DrawVehicleGroup(v.occupied,opts.vehiclesEmpty,v.localInside))continue;
+            const double meters=(v.world.translation-frame.local.position).Length()/100.;
+            if(!std::isfinite(meters)||meters>opts.vehicleRange)continue;
+            const auto& m=*v.model;
+            if(v.gun){
+                const std::size_t at=m.wheels.size();
+                if(m.pivot>=0&&v.pointValid.size()>=at+2&&v.pointValid[at]&&v.pointValid[at+1]){
+                    line(v.points[at],v.points[at+1],2.5f*scale);dot(v.points[at+1],2.5f*scale);}
+                continue;
+            }
+            const auto corners=Wardogs::HullCorners(v.world,m.lo,m.hi);
+            for(const auto& edge:Wardogs::HullEdges)line(corners[edge[0]],corners[edge[1]],1.5f*scale);
+            for(std::size_t i=0;i<m.wheels.size()&&i<v.pointValid.size();++i)if(v.pointValid[i])dot(v.points[i],3.f*scale);
+            if(opts.vehicleLabels){
+                double x{},y{};
+                if(projection.Project(v.world.Apply({(m.lo.x+m.hi.x)*.5,(m.lo.y+m.hi.y)*.5,m.hi.z}),x,y)){
+                    char label[96];std::snprintf(label,sizeof(label),"%s  %d m",m.label.c_str(),int(std::lround(meters)));
+                    ClearLabel(draw,{float(x),float(y)-labelSize-6.f*scale},label,fill,outline,labelSize,compact);
+                }
+            }
+        }
     }
     // Grenade and mortar indicator (design 2026-12-10). Grenades: a dot on the
     // grenade with its distance. Mortar shells: a dot on the ground where the
@@ -1150,6 +1266,14 @@ static void DrawRadar(const Wardogs::Frame* frame,const Settings& opts,float wid
             // just grows the dot (live feedback 2026-11-17).
             draw->AddCircleFilled(point,3.5f+float(opts.radarBlipBorder),player.downed?PackedColor(opts.colors[DownedColor]):squad?PackedColor(opts.colors[SquadColor]):IM_COL32(255,95,105,255),16);
         }
+        if(opts.esp&&opts.vehicles&&opts.vehicleRadar)for(const auto& v:frame->vehicles){
+            if(v.gun||!v.model||!Wardogs::DrawVehicleGroup(v.occupied,opts.vehiclesEmpty,v.localInside))continue;
+            if((v.world.translation-frame->local.position).Length()/100.>opts.vehicleRange)continue;
+            double x{},y{};if(!projection.Project(v.world.translation,x,y))continue;
+            const ImVec2 point{center.x+float(x)*plotRadius,center.y+float(y)*plotRadius};
+            const float r=4.f+float(opts.radarBlipBorder);
+            draw->AddRectFilled({point.x-r,point.y-r},{point.x+r,point.y+r},PackedColor(opts.colors[VehicleColor]));
+        }
         if(opts.esp&&opts.grenadeRadar){
             for(const auto& n:frame->projectiles){
                 const bool mine=n.kind==Wardogs::ProjectileKind::Mine;
@@ -1283,6 +1407,14 @@ static bool Menu(const std::string& message,double readMs,double ageMs){
     if(ImGui::IsItemHovered())ImGui::SetTooltip("Placed AT mines and claymores, yours and your team's included.");
     if(edit.mines){ImGui::Indent(16);changed|=ImGui::SliderInt("Mine radius",&edit.mineRadius,10,100,"%d m",ImGuiSliderFlags_AlwaysClamp);ImGui::Unindent(16);}
     if(edit.grenades||edit.mortars||edit.mines)changed|=ImGui::Checkbox("Show grenades, mortars and mines on radar",&edit.grenadeRadar);
+    changed|=ImGui::Checkbox("Vehicles (experimental)",&edit.vehicles);
+    if(ImGui::IsItemHovered())ImGui::SetTooltip("Hull box, wheels and gun barrel of vehicles with someone in them.\nPlayers inside a vehicle always show head and spine only.");
+    if(edit.vehicles){ImGui::Indent(16);
+        changed|=ImGui::Checkbox("Show empty vehicles",&edit.vehiclesEmpty);
+        changed|=ImGui::Checkbox("Vehicle labels",&edit.vehicleLabels);
+        changed|=ImGui::Checkbox("Vehicles on radar",&edit.vehicleRadar);
+        changed|=ImGui::SliderInt("Vehicle range",&edit.vehicleRange,10,1000,"%d m",ImGuiSliderFlags_AlwaysClamp);
+        ImGui::Unindent(16);}
     {std::string why;{std::lock_guard lock(stateMutex);why=projectileStatus;}
      if(!why.empty()&&(edit.grenades||edit.mortars||edit.mines))ImGui::TextDisabled("Grenade/mortar/mine warning: %s",why.c_str());}
     changed|=ImGui::SliderInt("Indicator range",&edit.indicatorRange,50,1000,"%d m",ImGuiSliderFlags_AlwaysClamp);
@@ -1380,6 +1512,23 @@ static Wardogs::Frame TestFrame(double time){
     f.shellImpacts.push_back({0x901,{2500,300,-60},std::max(0.1,9.-std::fmod(time,9.))});
     f.projectiles.push_back({0x902,Wardogs::ProjectileKind::Mine,{1200,250,-60}});
     f.projectiles.push_back({0x903,Wardogs::ProjectileKind::Grenade,{-300,120,-60}}); // behind and right: off-screen pointer
+    // A tank with a gunner (vehicle frame and a seated player's head and spine)
+    // and an empty one, drawn only with "Show empty vehicles".
+    static const auto hull=std::make_shared<const Wardogs::VehicleModel>(Wardogs::BuildVehicleModel("SK_TNK_02",
+        {"root_J","body_J","body2_J","wheelSpinR_01_J","wheelSpinR_02_J","wheelSpinR_03_J","wheelSpinL_01_J","wheelSpinL_02_J","wheelSpinL_03_J"},
+        {{0,0,0},{330,140,190},{-300,-140,0},{250,137,45},{0,137,45},{-250,137,45},{250,-137,45},{0,-137,45},{-250,-137,45}}));
+    static const auto turret=std::make_shared<const Wardogs::VehicleModel>(Wardogs::BuildVehicleModel("SK_TNK_02_Turret",
+        {"rootTurret_J","turretPitch_Attach","muzzleFlash_01_Socket"},{{0,0,0},{97,0,64},{901,0,70}}));
+    static const std::vector<Wardogs::Vector> hullRef{{250,137,45},{0,137,45},{-250,137,45},{250,-137,45},{0,-137,45},{-250,-137,45}};
+    auto part=[&](std::uint64_t actor,std::uint64_t group,const std::shared_ptr<const Wardogs::VehicleModel>& model,Wardogs::Vector at,double yaw,const std::vector<Wardogs::Vector>& ref,bool occupied){
+        Wardogs::VehicleView v;v.actor=actor;v.group=group;v.gun=model==turret;v.model=model;v.occupied=occupied;
+        const double h=yaw*3.141592653589793/360.;v.world.rotation={0,0,std::sin(h),std::cos(h)};v.world.translation=at;
+        for(const auto& r:ref){v.points.push_back(v.world.Apply(r));v.pointValid.push_back(true);}
+        f.vehicles.push_back(std::move(v));};
+    part(0xA00,0xA00,hull,{1000,350,-170},30,hullRef,true);
+    part(0xA01,0xA00,turret,{1000,350,20},30+std::sin(time)*20,{{97,0,64},{901,0,70}},true);
+    part(0xB00,0xB00,hull,{1200,-250,-170},-60,hullRef,false);
+    f.players[5].seatedIn=0xA00;
     return f;
 }
 static bool CapturePng(const std::filesystem::path& path,bool opaque=false){
@@ -1562,7 +1711,8 @@ int main(int argc,char** argv){
         if(!running||!target)break;
         ImGui_ImplDX11_NewFrame();ImGui_ImplWin32_NewFrame();ImGui::NewFrame();
         std::string message;{std::lock_guard lock(stateMutex);message=status;}
-        const auto renderSettings=GetSettings();
+        auto renderSettings=GetSettings();
+        if(test){renderSettings.vehicles=renderSettings.vehicleLabels=renderSettings.vehicleRadar=true;} // the test frame's vehicles
         Wardogs::Published published;
         {
             // The self-test takes this same path, fed by a synthetic reader.

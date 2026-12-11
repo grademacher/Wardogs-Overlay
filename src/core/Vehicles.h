@@ -73,8 +73,8 @@ inline VehicleModel BuildVehicleModel(std::string_view asset,const std::vector<s
         if(m.pivot<0&&!names.empty())m.pivot=0;
         // No muzzle joint: the bone farthest from the pivot ends the line.
         if(m.muzzle<0&&m.pivot>=0&&reference.size()==names.size()){
-            double far=0;
-            for(int i=0;i<int(reference.size());++i)if(const double d=(reference[i]-reference[m.pivot]).Length();d>far){far=d;m.muzzle=i;}
+            double farthest=0;
+            for(int i=0;i<int(reference.size());++i)if(const double d=(reference[i]-reference[m.pivot]).Length();d>farthest){farthest=d;m.muzzle=i;}
         }
         if(m.muzzle<0)m.pivot=-1;
     }
