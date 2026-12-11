@@ -68,6 +68,18 @@ inline std::vector<std::array<double,4>> GroundRing(const ProjectionContext& pro
     return out;
 }
 
+// Off-screen pointer (Garrett 2026-12-10: a grenade landing right behind the
+// player must still be pointed at). Screen direction (x right, y down, unit
+// length) toward a point, from the camera's yaw only: up = ahead, down =
+// behind. False when the point is straight above or below the camera.
+inline bool OffscreenDirection(const Camera& camera,Vector target,double& x,double& y){
+    constexpr double radians=3.14159265358979323846/180.;
+    const double yaw=camera.rotation.y*radians,dx=target.x-camera.location.x,dy=target.y-camera.location.y;
+    const double ahead=dx*std::cos(yaw)+dy*std::sin(yaw),side=-dx*std::sin(yaw)+dy*std::cos(yaw);
+    const double length=std::hypot(ahead,side);
+    if(!(length>1))return false;
+    x=side/length;y=-ahead/length;return true;
+}
 // Mine fields that tell a placed mine from the placement preview (firing
 // range 2026-12-10 track dumps, 4 previews and 8 placed): the preview has no
 // owner and reads 1, 4 at actor+0x348/0x34C; placed mines have an owner and

@@ -251,6 +251,17 @@ inline void ProjectileIndexChecks(){
         readable=true;
         Expect(ix.RefreshMines(read,fieldsOf,false)&&ix.Index().entries[0].placed,"EnemyMineWithoutOwnerShown: ownerless mine hidden");
     }
+    {   // OffscreenPointerDirection: from the camera's yaw only; up = ahead,
+        // down = behind, right = the camera's right (+Y at yaw 0).
+        Camera camera{{0,0,0},{-20,0,0},90};double x{},y{};
+        auto near=[](double a,double b){return std::fabs(a-b)<1e-6;};
+        Expect(OffscreenDirection(camera,{-300,0,-150},x,y)&&near(x,0)&&near(y,1),"OffscreenPointerDirection: behind not pointing down");
+        Expect(OffscreenDirection(camera,{0,300,0},x,y)&&near(x,1)&&near(y,0),"OffscreenPointerDirection: right not pointing right");
+        Expect(OffscreenDirection(camera,{300,-300,0},x,y)&&near(x,-std::sqrt(.5))&&near(y,-std::sqrt(.5)),"OffscreenPointerDirection: ahead-left not up-left");
+        camera.rotation={0,90,0};
+        Expect(OffscreenDirection(camera,{0,-300,0},x,y)&&near(x,0)&&near(y,1),"OffscreenPointerDirection: yaw ignored");
+        Expect(!OffscreenDirection(camera,{0.1,0,-200},x,y),"OffscreenPointerDirection: point straight below given a direction");
+    }
     std::cout<<"PASS: projectile index marks frag, Molotov, C4 and mortar shells only, looks each actor and type up once, retries failed reads, drops removed actors, resets per world, reports unmatched explosive names; active filter rejects far, zero and invalid positions\n";
 }
 inline void ShellTrackerChecks(){

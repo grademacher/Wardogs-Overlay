@@ -55,6 +55,7 @@ struct Settings {
     int squadX=0,squadY=30;
     int range=1000,indicatorRange=300,mapRange=1000,snaplineFreeZone=200;
     int grenadeRadius=40,mortarRadius=60,mineRadius=30; // meters (design 2026-12-10)
+    int grenadePointer=5; // meters; off-screen pointer to grenades this close, 0 = off (Garrett 2026-12-10)
     int espToggleKey=0x75; // VK_F6; polled on the TARGET PC via the win32kbase key-state array
     std::array<ImVec4,ColorCount> colors{{
         {.39f,.86f,1,1},{.39f,.86f,1,1},{1,1,1,1},{1,1,1,1},{.39f,.86f,1,1},{1,.72f,.25f,1},
@@ -131,6 +132,7 @@ static void SettingsFile(bool save) {
     number(L"SquadPanelX",settings.squadX,0,100);number(L"SquadPanelY",settings.squadY,0,100);
     number(L"EspToggleKey",settings.espToggleKey,0,255);
     number(L"GrenadeRadius",settings.grenadeRadius,10,100);number(L"MortarRadius",settings.mortarRadius,10,150);number(L"MineRadius",settings.mineRadius,10,100);
+    number(L"GrenadePointer",settings.grenadePointer,0,20);
 }
 static void Discover(std::uint64_t base,std::stop_token stop) {
     Dma::transferThreadName="discovery";
@@ -944,7 +946,24 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
         const double meters=(n.position-frame.local.position).Length()/100.;
         if(meters>(mine?opts.mineRadius:opts.grenadeRadius))continue;
         double x{},y{};
-        if(!projection.Project(n.position,x,y)||!onScreen(x,y))continue;
+        if(!projection.Project(n.position,x,y)||!onScreen(x,y)){
+            // Off-screen pointer: a grenade landing beside or behind the
+            // player gets an arrow on a ring around the crosshair, inside the
+            // player arrows' ring.
+            double dx{},dy{};
+            if(mine||meters>opts.grenadePointer||!Wardogs::OffscreenDirection(frame.camera,n.position,dx,dy))continue;
+            const float ux=float(dx),uy=float(dy),ring=std::min(width,height)*.2f;
+            const ImVec2 c{width*.5f+ux*ring,height*.5f+uy*ring};
+            const ImVec2 tip{c.x+ux*16*scale,c.y+uy*16*scale};
+            const ImVec2 baseA{c.x-ux*11*scale-uy*10*scale,c.y-uy*11*scale+ux*10*scale};
+            const ImVec2 baseB{c.x-ux*11*scale+uy*10*scale,c.y-uy*11*scale-ux*10*scale};
+            draw->AddTriangleFilled(tip,baseA,baseB,grenadeFill);
+            draw->AddTriangle(tip,baseA,baseB,outline,2.f*scale);
+            char label[16];std::snprintf(label,sizeof(label),"%d m",int(std::lround(meters)));
+            const ImVec2 at{c.x-ux*(labelSize+8.f*scale),c.y-uy*(labelSize+8.f*scale)-labelSize*.5f};
+            ClearLabel(draw,at,label,grenadeFill,outline,labelSize,compact);
+            continue;
+        }
         const ImVec2 c{float(x),float(y)};const float r=7.f*scale;
         const auto fill=mine?mineFill:grenadeFill;
         if(mine){ // diamond, so a mine reads differently from a grenade
@@ -1236,7 +1255,10 @@ static bool Menu(const std::string& message,double readMs,double ageMs){
     changed|=ImGui::SliderInt("Player range",&edit.range,1,1000,"%d m",ImGuiSliderFlags_AlwaysClamp);
     changed|=ImGui::Checkbox("Indicator",&edit.indicator);
     changed|=ImGui::Checkbox("Grenade warning",&edit.grenades);
-    if(edit.grenades){ImGui::Indent(16);changed|=ImGui::SliderInt("Grenade radius",&edit.grenadeRadius,10,100,"%d m",ImGuiSliderFlags_AlwaysClamp);ImGui::Unindent(16);}
+    if(edit.grenades){ImGui::Indent(16);changed|=ImGui::SliderInt("Grenade radius",&edit.grenadeRadius,10,100,"%d m",ImGuiSliderFlags_AlwaysClamp);
+        changed|=ImGui::SliderInt("Off-screen pointer",&edit.grenadePointer,0,20,edit.grenadePointer?"%d m":"off",ImGuiSliderFlags_AlwaysClamp);
+        if(ImGui::IsItemHovered())ImGui::SetTooltip("Arrow around the crosshair toward a grenade this close that is out of view.");
+        ImGui::Unindent(16);}
     changed|=ImGui::Checkbox("Mortar warning",&edit.mortars);
     if(edit.mortars){ImGui::Indent(16);changed|=ImGui::SliderInt("Mortar radius",&edit.mortarRadius,10,150,"%d m",ImGuiSliderFlags_AlwaysClamp);ImGui::Unindent(16);}
     changed|=ImGui::Checkbox("Mine warning",&edit.mines);
@@ -1339,6 +1361,7 @@ static Wardogs::Frame TestFrame(double time){
     f.projectiles.push_back({0x900,Wardogs::ProjectileKind::Grenade,{800.+std::sin(time)*100,-150,60}});
     f.shellImpacts.push_back({0x901,{2500,300,-60},std::max(0.1,9.-std::fmod(time,9.))});
     f.projectiles.push_back({0x902,Wardogs::ProjectileKind::Mine,{1200,250,-60}});
+    f.projectiles.push_back({0x903,Wardogs::ProjectileKind::Grenade,{-300,120,-60}}); // behind and right: off-screen pointer
     return f;
 }
 static bool CapturePng(const std::filesystem::path& path,bool opaque=false){
