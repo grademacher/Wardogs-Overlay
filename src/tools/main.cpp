@@ -5640,8 +5640,11 @@ static int DumpVehiclesMode(int argc,char** argv){
                 const auto& ti=types[v.type];
                 double extent=-1;
                 if(ti.mesh)extent=std::max({ti.mesh->hi.x-ti.mesh->lo.x,ti.mesh->hi.y-ti.mesh->lo.y,ti.mesh->hi.z-ti.mesh->lo.z});
-                candidates.push_back({a,haveAt&&haveMe?(at-me).Length():1e18,owner&&(owner==footPawn||owner==controller||owner==footState),
-                    ti.mesh?extent>=150:Wardogs::LooksLikeVehicle(names.Get(v.type))});
+                // Sized by a real model only: name-only matches include effects like
+                // GC_Vehicle_Horn_C. Owned by the player excludes only small things
+                // (held items): the game makes the driver a vehicle's owner (live 2026-12-11).
+                const bool sized=ti.mesh&&extent>=150;
+                candidates.push_back({a,haveAt&&haveMe?(at-me).Length():1e18,!sized&&owner&&(owner==footPawn||owner==controller||owner==footState),sized});
             }
             const auto best=Wardogs::ChooseSeatVehicle(drives,candidates);
             double bestDist=0;for(const auto& c:candidates)if(c.actor==best)bestDist=c.distanceCm;
@@ -5651,8 +5654,8 @@ static int DumpVehiclesMode(int argc,char** argv){
                 auto slab=[&](std::uint64_t at,std::size_t n,std::vector<std::uint8_t>& out){out.assign(n,0);if(!at||!reader.ReadRaw(at,out.data(),n))out.clear();};
                 slab(footPawn,0x800,c.pawn);slab(reader.Ptr(footPawn+O::ActorRootComponent),0x400,c.root);
                 slab(controller,0x800,c.ctrl);slab(best,0x800,c.veh);
-                Log("vehicle-seat-capture: %s, vehicle 0x%llX '%s' at %.1f m%s | controller drives 0x%llX ('%s') | slabs pawn %s root %s controller %s vehicle %s",seated?"seated":"standing",
-                    static_cast<unsigned long long>(best),names.Get(vehicles[best].type).c_str(),bestDist/100,best==drives?" (possessed)":"",
+                Log("vehicle-seat-capture: %s, vehicle 0x%llX '%s' at %.1f m%s owner 0x%llX | controller drives 0x%llX ('%s') | slabs pawn %s root %s controller %s vehicle %s",seated?"seated":"standing",
+                    static_cast<unsigned long long>(best),names.Get(vehicles[best].type).c_str(),bestDist/100,best==drives?" (possessed)":"",static_cast<unsigned long long>(reader.Ptr(best+O::ActorOwner)),
                     static_cast<unsigned long long>(drives),drives?names.Get(reader.Ptr(drives+O::UObjectClass)).c_str():"none",
                     c.pawn.empty()?"unread":"ok",c.root.empty()?"unread":"ok",c.ctrl.empty()?"unread":"ok",c.veh.empty()?"unread":"ok");
                 captures.push_back(std::move(c));
