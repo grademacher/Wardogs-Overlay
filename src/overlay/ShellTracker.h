@@ -11,7 +11,11 @@
 // then ease toward each new estimate instead of snapping, and hold while the
 // estimates disagree. A shell that hits ground above the player's height
 // keeps moving a little and its estimates climb (live 2026-12-10: 9-460 s),
-// so the countdown drifts slowly at most and a shell is done once it runs out.
+// so while the estimates run with the clock the countdown drifts slowly at
+// most and a shell is done once it runs out. Steady estimates (a real flight)
+// ease freely, so a countdown that started early catches up (review
+// 2026-12-11). A shell whose position jumps farther than a shell can fly is a
+// new shell on a reused address and starts a fresh track.
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -34,13 +38,21 @@ public:
     static constexpr double MaxGlide=5000;   // cm/s: fastest the shown mark moves
     static constexpr double ForgetAfter=.5;  // seconds unread before a shell is forgotten
     static constexpr double LandingSpread=1.;// seconds: how far those estimates' landing times may spread
-    static constexpr double MaxDrift=.5;     // seconds per second: fastest the shown countdown drifts off the clock
+    static constexpr double MaxDrift=.5;     // seconds per second: fastest the shown countdown drifts off the clock while estimates are unsteady
+    static constexpr double SteadyRate=.5;   // seconds per second: a flying shell's landing estimates stay put; a stopped one's run with the clock
+    static constexpr double MaxShellSpeed=50000; // cm/s: farther than this (plus ReuseSlack) between reads is another shell on a reused address
+    static constexpr double ReuseSlack=10000;    // cm
+    static constexpr double DoneMove=2000;       // cm: a finished shell that moves this far is a new shell
 
     std::vector<ShellImpact> Update(const std::vector<ActiveProjectile>& active,double time,double groundZ){
         std::vector<ShellImpact> out;
         for(const auto& p:active){
             if(p.kind!=ProjectileKind::MortarShell)continue;
             auto& track=tracks_[p.actor];
+            if(!track.samples.empty()){
+                const double gap=std::max(0.,time-track.samples.back().time),jump=(p.position-track.samples.back().position).Length();
+                if(jump>ReuseSlack+MaxShellSpeed*gap||(track.done&&jump>DoneMove))track=Track{};
+            }
             if(track.samples.empty())track.first=time;
             track.lastSeen=time;
             // A repeated read of the same game frame carries no new information
@@ -55,7 +67,7 @@ public:
             track.recent.push_back({time,raw.point,landing});
             while(time-track.recent.front().time>SettleWindow)track.recent.erase(track.recent.begin());
             if(track.done)continue;
-            const bool settled=time-track.first>=MinTracked&&Agree(track.recent);
+            const bool settled=time-track.first>=MinTracked&&Agree(track.recent),steady=Steady(track.recent);
             if(!track.shown){
                 if(settled){track.shown=true;track.point=raw.point;track.landing=landing;}
             }else if(settled){
@@ -64,12 +76,16 @@ public:
                 const double length=step.Length(),cap=MaxGlide*dt;
                 if(length>cap)step=step*(cap/length);
                 track.point=track.point+step;
-                const double drift=MaxDrift*dt;
-                track.landing+=std::clamp((landing-track.landing)*k,-drift,drift);
+                const double drift=MaxDrift*dt,change=(landing-track.landing)*k;
+                track.landing+=steady?change:std::clamp(change,-drift,drift);
             }
             track.lastEase=time;
             if(!track.shown)continue;
-            if(track.landing<=time){track.done=true;continue;}
+            if(track.landing<=time){
+                // Out of time: done, unless steady estimates still have it flying.
+                if(!(settled&&steady&&landing-time>.5))track.done=true;
+                continue;
+            }
             out.push_back({p.actor,track.point,track.landing-time});
         }
         std::erase_if(tracks_,[&](const auto& t){return time-t.second.lastSeen>ForgetAfter;});
@@ -93,6 +109,13 @@ private:
         for(const auto& e:recent)
             if((e.point-recent.back().point).Length()>SettleSpread||std::fabs(e.landing-recent.back().landing)>LandingSpread)return false;
         return true;
+    }
+    // Landing estimates that stay put (a flying shell), not ones that run
+    // with the clock (a shell sitting on the ground).
+    static bool Steady(const std::vector<Estimate>& recent){
+        if(recent.size()<2)return false;
+        const double span=recent.back().time-recent.front().time;
+        return span>.2&&std::fabs(recent.back().landing-recent.front().landing)<SteadyRate*span;
     }
     // Least squares of v against tau, degree 1 or 2: returns {c0,c1,c2}.
     template<class Get> static bool Fit(const std::vector<Sample>& s,double t0,int degree,Get get,std::array<double,3>& coef){

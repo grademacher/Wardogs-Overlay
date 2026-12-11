@@ -19,8 +19,8 @@ inline void Expect(bool ok,const char* message){if(!ok)throw std::runtime_error(
 // Offsets::ShellDrag), integrated finely; one sample per 10 ms, launch at the
 // origin, ground at z=0.
 struct Flight {std::vector<Vector> at;Vector landing{};double landingTime{};};
-inline Flight MakeFlight(Vector v={15000,1000,30000}){ // ~400 m range, ~18 s, like the 405 m capture shot
-    Flight f;Vector p{};double t=0;const double dt=.0005;double nextSample=0;
+inline Flight MakeFlight(Vector v={15000,1000,30000},Vector start={}){ // ~400 m range, ~18 s, like the 405 m capture shot
+    Flight f;Vector p=start;double t=0;const double dt=.0005;double nextSample=0;
     while(true){
         if(t>=nextSample-1e-9){f.at.push_back(p);nextSample+=.01;}
         const double speed=v.Length();
@@ -368,6 +368,40 @@ inline void ShellTrackerChecks(){
         Expect(MortarLabel(8.44,37.4)=="8.4 s  37 m","MortarLabelShowsDistance: label");
         Expect(MortarLabel(.04,5.6)=="0.0 s  6 m","MortarLabelShowsDistance: rounding");
     }
+    {   // ShellAddressReused (review 2026-12-11): a new shell that gets the
+        // address of one that just landed starts a fresh track and is shown.
+        ShellTracker tracker;bool shownB=false;const std::size_t end=f.at.size()-1;
+        for(std::size_t i=SampleAt(f.landingTime-12);i<=end;++i)tracker.Update({Shell(f.at[i])},i*.01,0);
+        const double startB=end*.01+.05;
+        for(std::size_t i=0;i+1<f.at.size();++i){
+            const auto out=tracker.Update({Shell(f.at[i])},startB+i*.01,0);
+            if(i*.01>4&&!out.empty())shownB=true;
+        }
+        Expect(shownB,"ShellAddressReused: the second shell on a reused address never shown");
+    }
+    {   // EarlyCountdownRecovers (review 2026-12-11): when the settled
+        // estimate moves 4 s later with 3 s shown, the countdown catches up
+        // instead of running out and hiding the shell before it lands.
+        const std::size_t at=SampleAt(f.landingTime-3);
+        const Vector v=(f.at[at+1]-f.at[at-1])*(1/.02);
+        const Flight late=MakeFlight({v.x,v.y,1000},f.at[at]);
+        Expect(late.landingTime>6.5,"EarlyCountdownRecovers: later flight too short");
+        ShellTracker tracker;bool shown=false;double lastShown=-1;
+        for(std::size_t i=SampleAt(f.landingTime-12);i<at+late.at.size();++i){
+            const Vector p=i<at?f.at[i]:late.at[i-at];
+            const auto out=tracker.Update({Shell(p)},i*.01,0);
+            if(!out.empty()){shown=true;lastShown=i*.01;}
+        }
+        Expect(shown&&lastShown>=at*.01+late.landingTime-.5,"EarlyCountdownRecovers: shell hidden before it landed");
+    }
+    {   // ResumesAfterShortGap: 0.4 s without reads keeps a shown shell.
+        ShellTracker tracker;std::vector<ShellImpact> out;const std::size_t start=SampleAt(f.landingTime-12);
+        for(std::size_t i=start;i<start+300;++i)out=tracker.Update({Shell(f.at[i])},i*.01,0);
+        Expect(out.size()==1,"ResumesAfterShortGap: not shown before the gap");
+        for(std::size_t i=start+300;i<start+340;++i)tracker.Update({},i*.01,0);
+        out=tracker.Update({Shell(f.at[start+340])},(start+340)*.01,0);
+        Expect(out.size()==1,"ResumesAfterShortGap: 0.4 s gap restarted the shell");
+    }
     {   // NoPredictionWhileTooFewSamples
         ShellTracker tracker;std::vector<ShellImpact> out;
         for(std::size_t i=100;i<105;++i)out=tracker.Update({Shell(f.at[i])},i*.01,0);
@@ -380,7 +414,7 @@ inline void ShellTrackerChecks(){
         Expect(out.size()==1&&(out[0].point-f.landing).Length()<300,"DuplicateSamplesIgnored: repeated reads skew the estimate");
     }
     {   // TrackerKeepsShellAcrossMissedReads: a few missed reads keep the
-        // shell shown; half a second gone forgets it.
+        // shell shown; more than ForgetAfter (0.5 s) gone forgets it.
         ShellTracker tracker;std::vector<ShellImpact> out;
         for(std::size_t i=500;i<=720;++i)out=tracker.Update({Shell(f.at[i])},i*.01,0);
         Expect(out.size()==1,"TrackerKeepsShellAcrossMissedReads: not shown after 2.2 s");
