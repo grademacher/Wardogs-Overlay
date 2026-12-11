@@ -322,6 +322,32 @@ inline void ShellTrackerChecks(){
         Expect(worst<=50,"EasesToNewEstimate: mark jumped");
         Expect(!out.empty()&&(out[0].point-other.landing).Length()<300,"EasesToNewEstimate: mark did not reach the new estimate");
     }
+    {   // StopsOnHigherGround (live 2026-12-10, 4 of 94 shells): a shell that
+        // hits terrain above the player's ground height sits still for a
+        // second; the estimates across the stop put the landing 9-460 s away
+        // and up to 50 m off. The countdown never climbs, and once it has run
+        // out the shell is not shown again.
+        ShellTracker tracker;const double terrain=3000;
+        std::size_t stop=f.at.size()-1;
+        while(f.at[stop].z<terrain)--stop;
+        double previous=-1,previousTime=0,worst=0;bool after=false;
+        std::mt19937 rng(5);std::uniform_real_distribution<double> jitter(-5,5);
+        for(std::size_t i=SampleAt(f.landingTime-12);i<stop+200;++i){
+            Vector p=f.at[std::min(i,stop)];
+            if(i>stop){p.x+=2.*(i-stop);p.y+=jitter(rng);p.z+=jitter(rng);} // rolls 2 m/s, settles
+            const auto out=tracker.Update({Shell(p)},i*.01,0);
+            if(out.empty()){if(previous>=0)after=true;continue;}
+            Expect(!after,"StopsOnHigherGround: shown again after the countdown ran out");
+            if(previous>=0)worst=std::max(worst,out[0].secondsLeft-(previous-(i*.01-previousTime)));
+            previous=out[0].secondsLeft;previousTime=i*.01;
+        }
+        Expect(previous>=0&&worst<=.05,"StopsOnHigherGround: countdown climbed after the shell stopped");
+    }
+    {   // MortarLabelShowsDistance (Garrett 2026-12-10: the dot's distance is
+        // hard to judge): countdown, then whole metres to the landing.
+        Expect(MortarLabel(8.44,37.4)=="8.4 s  37 m","MortarLabelShowsDistance: label");
+        Expect(MortarLabel(.04,5.6)=="0.0 s  6 m","MortarLabelShowsDistance: rounding");
+    }
     {   // NoPredictionWhileTooFewSamples
         ShellTracker tracker;std::vector<ShellImpact> out;
         for(std::size_t i=100;i<105;++i)out=tracker.Update({Shell(f.at[i])},i*.01,0);

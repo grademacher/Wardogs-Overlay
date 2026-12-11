@@ -4,9 +4,11 @@
 // type name. The index thread feeds the level actor list to ProjectileIndexer,
 // which looks up the type of each actor once and the name of each type once;
 // the motion reader then reads each indexed actor's position every frame.
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -66,6 +68,13 @@ inline bool OffscreenDirection(const Camera& camera,Vector target,double& x,doub
     const double length=std::hypot(ahead,side);
     if(!(length>1))return false;
     x=side/length;y=-ahead/length;return true;
+}
+// Mortar mark label (Garrett 2026-12-10: the dot's distance is hard to judge
+// on its own): time to impact, then whole metres from the player to the landing.
+inline std::string MortarLabel(double secondsLeft,double meters){
+    char text[32];
+    std::snprintf(text,sizeof(text),"%.1f s  %d m",std::max(0.,secondsLeft),int(std::lround(meters)));
+    return text;
 }
 // Mine fields that tell a placed mine from the placement preview (firing
 // range 2026-12-10 track dumps, 4 previews and 8 placed): the preview has no

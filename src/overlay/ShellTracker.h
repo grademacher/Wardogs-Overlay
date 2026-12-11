@@ -9,7 +9,10 @@
 // the first second of estimates is unreliable, so a shell is shown only once
 // tracked for a while and its estimates agree; the shown mark and countdown
 // then ease toward each new estimate instead of snapping, and hold while the
-// estimates disagree.
+// estimates disagree. A shell that hits ground above the player's height
+// keeps moving a little and its estimates climb (live 2026-12-10: 9-460 s),
+// so the countdown drifts slowly at most and a shell is done once it runs out.
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <unordered_map>
@@ -30,6 +33,8 @@ public:
     static constexpr double Ease=.5;         // seconds: time constant of the shown mark's glide
     static constexpr double MaxGlide=5000;   // cm/s: fastest the shown mark moves
     static constexpr double ForgetAfter=.5;  // seconds unread before a shell is forgotten
+    static constexpr double LandingSpread=1.;// seconds: how far those estimates' landing times may spread
+    static constexpr double MaxDrift=.5;     // seconds per second: fastest the shown countdown drifts off the clock
 
     std::vector<ShellImpact> Update(const std::vector<ActiveProjectile>& active,double time,double groundZ){
         std::vector<ShellImpact> out;
@@ -49,6 +54,7 @@ public:
             const double landing=time+raw.secondsLeft;
             track.recent.push_back({time,raw.point,landing});
             while(time-track.recent.front().time>SettleWindow)track.recent.erase(track.recent.begin());
+            if(track.done)continue;
             const bool settled=time-track.first>=MinTracked&&Agree(track.recent);
             if(!track.shown){
                 if(settled){track.shown=true;track.point=raw.point;track.landing=landing;}
@@ -58,10 +64,12 @@ public:
                 const double length=step.Length(),cap=MaxGlide*dt;
                 if(length>cap)step=step*(cap/length);
                 track.point=track.point+step;
-                track.landing+=(landing-track.landing)*k;
+                const double drift=MaxDrift*dt;
+                track.landing+=std::clamp((landing-track.landing)*k,-drift,drift);
             }
             track.lastEase=time;
-            if(!track.shown||track.landing<=time)continue;
+            if(!track.shown)continue;
+            if(track.landing<=time){track.done=true;continue;}
             out.push_back({p.actor,track.point,track.landing-time});
         }
         std::erase_if(tracks_,[&](const auto& t){return time-t.second.lastSeen>ForgetAfter;});
@@ -74,15 +82,16 @@ private:
     struct Estimate {double time{};Vector point{};double landing{};};
     struct Track {
         std::vector<Sample> samples;std::vector<Estimate> recent;
-        double first{},lastSeen{},lastEase{},landing{};Vector point{};bool shown{};
+        double first{},lastSeen{},lastEase{},landing{};Vector point{};bool shown{},done{};
     };
     std::unordered_map<std::uint64_t,Track> tracks_;
 
     static bool Same(Vector a,Vector b){return a.x==b.x&&a.y==b.y&&a.z==b.z;}
-    // The last SettleWindow of estimates all within SettleSpread of the newest.
+    // The last SettleWindow of estimates all within SettleSpread and LandingSpread of the newest.
     static bool Agree(const std::vector<Estimate>& recent){
         if(recent.empty()||recent.back().time-recent.front().time<SettleWindow*.8)return false;
-        for(const auto& e:recent)if((e.point-recent.back().point).Length()>SettleSpread)return false;
+        for(const auto& e:recent)
+            if((e.point-recent.back().point).Length()>SettleSpread||std::fabs(e.landing-recent.back().landing)>LandingSpread)return false;
         return true;
     }
     // Least squares of v against tau, degree 1 or 2: returns {c0,c1,c2}.

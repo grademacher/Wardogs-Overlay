@@ -984,15 +984,15 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
             // Landing on or right beside the player: the centre is out of view,
             // so the countdown goes under the crosshair instead.
             if(std::hypot(d.x,d.y)>1000)continue;
-            char label[24];std::snprintf(label,sizeof(label),"MORTAR %.1f s",impact.secondsLeft);
-            ClearLabel(draw,{width*.5f,height*.5f+60.f*scale},label,mortar,outline,labelSize,compact);
+            const std::string label="MORTAR "+Wardogs::MortarLabel(impact.secondsLeft,std::hypot(d.x,d.y)/100.);
+            ClearLabel(draw,{width*.5f,height*.5f+60.f*scale},label.c_str(),mortar,outline,labelSize,compact);
             continue;
         }
         // Landing mark only (Garrett 2026-12-10: the 5 m ground ring is not needed).
         draw->AddCircleFilled({float(x),float(y)},5.f*scale,outline,16);
         draw->AddCircleFilled({float(x),float(y)},3.5f*scale,mortar,16);
-        char label[16];std::snprintf(label,sizeof(label),"%.1f s",impact.secondsLeft);
-        ClearLabel(draw,{float(x),float(y)-labelSize-6.f*scale},label,mortar,outline,labelSize,compact);
+        const std::string label=Wardogs::MortarLabel(impact.secondsLeft,std::hypot(d.x,d.y)/100.);
+        ClearLabel(draw,{float(x),float(y)-labelSize-6.f*scale},label.c_str(),mortar,outline,labelSize,compact);
      }}
     recentLabelPlayers=labelPlayers;
 }
