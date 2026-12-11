@@ -371,10 +371,12 @@ static void Worker() {
                 // current world, pawn identities, life tags and positions each read.
                 const bool rosterOverdue=seed&&seed->valid&&age>=Wardogs::DiscoveryBudgetMs(cost)/1000.;
                 const auto readStart=Clock::now();
-                if(seed&&seed->valid)frame=reader.Capture(*seed,MakePolicy(opts),opts.esp&&(opts.grenades||opts.mortars||opts.mines)?projectiles.get():nullptr);
+                if(seed&&seed->valid)frame=reader.Capture(*seed,MakePolicy(opts),opts.esp&&(opts.grenades||opts.mortars||opts.mines)?projectiles.get():nullptr,
+                    Wardogs::ProjectileKindMask(opts.grenades,opts.mortars,opts.mines));
                 const double readMs=std::chrono::duration<double,std::milli>(Clock::now()-readStart).count();
                 // Mortar landing predictions, timed on the scatter sample time
                 // and aimed at the ground under the player (design 2026-12-10).
+                if(frame.resetVisual)shells.Clear(); // world change or local respawn: tracks are stale
                 if(frame.valid&&opts.esp&&opts.mortars)
                     frame.shellImpacts=shells.Update(frame.projectiles,frame.captureTime>0?frame.captureTime:Seconds(),frame.local.position.z-Wardogs::Offsets::PlayerFeetDrop);
                 else shells.Clear();
@@ -520,7 +522,7 @@ static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
     namespace O=Wardogs::Offsets;
     constexpr double ListInterval=0.1,GraceSeconds=20,MineRefresh=2;double lastMineRefresh=0;
     Wardogs::ProjectileIndexer indexer;
-    std::uint64_t world=0,level=0;std::size_t arrayOffset=0;int listMisses=0;
+    std::uint64_t world=0,level=0;std::size_t levelOffset=0,arrayOffset=0;int listMisses=0;
     double arrayFoundAt=0,lastBeat=0;std::string statusText;
     auto publish=[&](std::shared_ptr<const Wardogs::ProjectileIndex> index){
         std::lock_guard lock(stateMutex);projectileIndex=std::move(index);projectileStatus=statusText;};
@@ -545,13 +547,19 @@ static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
             const int needHits=std::min<int>(3,int(pawns.size()));
             const auto path=FindActorArray(reader,seed->world,pawns);
             if(needHits<1||path.pawnHits<needHits){std::this_thread::sleep_for(std::chrono::milliseconds(1000));continue;}
-            level=reader.Ptr(seed->world+path.levelOffset);arrayOffset=path.arrayOffset;world=seed->world;
+            level=reader.Ptr(seed->world+path.levelOffset);levelOffset=path.levelOffset;arrayOffset=path.arrayOffset;world=seed->world;
             arrayFoundAt=started;statusText.clear();listMisses=0;
             Log("Projectiles: actor array live (World+0x%02zX/level+0x%02zX, %d actors).",path.levelOffset,path.arrayOffset,path.count);
         }
+        // A new match can reuse the world's address; its level (and type
+        // objects) are new, so the type cache must not carry over.
+        if(const auto now=reader.Ptr(world+levelOffset);now&&now!=level){
+            Log("Projectiles: level changed under the same world (new match) - index rebuilt.");
+            level=0;indexer.Reset();minesLogged.clear();publish(nullptr);continue;
+        }
         Wardogs::Array arr{};actors.clear();
         if(level&&reader.Read(level+arrayOffset,arr)&&Wardogs::Pointer(arr.data)&&arr.count>0&&arr.count<100000){
-            const int take=std::min(arr.count,20000);actors.resize(take);
+            const int take=arr.count;actors.resize(take); // count checked < 100000 above
             if(!reader.ReadRaw(arr.data,actors.data(),take*8))actors.clear();
         }
         if(actors.empty()){
@@ -560,10 +568,11 @@ static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
         }
         listMisses=0;std::erase(actors,0ull);
         const auto fresh=indexer.Unseen(actors);
-        if(!fresh.empty()){
-            std::vector<Wardogs::Reader::Range> ranges;ranges.reserve(fresh.size());
+        {   // New actors' types, and indexed actors' types and roots (re-checked each pass).
+            std::vector<Wardogs::Reader::Range> ranges;ranges.reserve(fresh.size()+2*indexer.Index().entries.size());
             for(const auto a:fresh)ranges.push_back({a+O::UObjectClass,8});
-            memory.Prefetch(ranges);
+            for(const auto& e:indexer.Index().entries){ranges.push_back({e.actor+O::UObjectClass,8});ranges.push_back({e.actor+O::ActorRootComponent,8});}
+            if(!ranges.empty())memory.Prefetch(ranges);
         }
         bool changed=indexer.Update(world,actors,
             [&](std::uint64_t a){return reader.Ptr(a+O::UObjectClass);},
@@ -589,6 +598,10 @@ static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
             }
          }}
         for(const auto& name:indexer.TakeUnmatched())Log("Projectiles: type '%s' looks like an explosive but is not marked",name.c_str());
+        if(!statusText.empty()&&indexer.NameLookups()>0){ // names readable again
+            Log("Projectiles: type names readable again - warnings back on.");
+            statusText.clear();changed=true;
+        }
         if(statusText.empty()&&indexer.NameLookups()==0&&started-arrayFoundAt>GraceSeconds){
             statusText="Projectile types unreadable";
             Log("Projectiles: no type names readable after %.0f s - grenade and mortar warnings unavailable.",GraceSeconds);
@@ -944,14 +957,17 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
         const bool mine=n.kind==Wardogs::ProjectileKind::Mine;
         if(mine?!opts.mines:(n.kind!=Wardogs::ProjectileKind::Grenade||!opts.grenades))continue;
         const double meters=(n.position-frame.local.position).Length()/100.;
-        if(meters>(mine?opts.mineRadius:opts.grenadeRadius))continue;
+        if(meters>std::max(mine?opts.mineRadius:opts.grenadeRadius,mine?0:opts.grenadePointer))continue;
         double x{},y{};
-        if(!projection.Project(n.position,x,y)||!onScreen(x,y)){
+        const bool visible=projection.Project(n.position,x,y)&&onScreen(x,y);
+        const auto mark=Wardogs::ChooseGrenadeMark(mine,meters,visible,mine?opts.mineRadius:opts.grenadeRadius,opts.grenadePointer);
+        if(mark==Wardogs::GrenadeMark::None)continue;
+        if(mark==Wardogs::GrenadeMark::Pointer){
             // Off-screen pointer: a grenade landing beside or behind the
             // player gets an arrow on a ring around the crosshair, inside the
             // player arrows' ring.
             double dx{},dy{};
-            if(mine||meters>opts.grenadePointer||!Wardogs::OffscreenDirection(frame.camera,n.position,dx,dy))continue;
+            if(!Wardogs::OffscreenDirection(frame.camera,n.position,dx,dy))continue;
             const float ux=float(dx),uy=float(dy),ring=std::min(width,height)*.2f;
             const ImVec2 c{width*.5f+ux*ring,height*.5f+uy*ring};
             const ImVec2 tip{c.x+ux*16*scale,c.y+uy*16*scale};

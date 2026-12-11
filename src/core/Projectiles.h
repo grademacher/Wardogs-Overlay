@@ -45,7 +45,7 @@ inline bool LooksLikeProjectile(std::string_view name){
 // position: mines only, read on the index thread (they don't move once
 // placed); 0,0,0 until the first read. placed: mines only, not the placement
 // preview shown while a player holds a mine (see ClassifyMine).
-struct ProjectileEntry {std::uint64_t actor{},root{};ProjectileKind kind{};Vector position{};bool placed{},owned{};};
+struct ProjectileEntry {std::uint64_t actor{},root{};ProjectileKind kind{};Vector position{};bool placed{},owned{},placedOnce{};std::uint64_t type{};};
 struct ProjectileIndex {std::uint64_t world{};std::vector<ProjectileEntry> entries;};
 // Address of the root's world-space position (Transform translation).
 inline std::uint64_t ProjectilePositionAddress(const ProjectileEntry& e){return e.root+Offsets::ProjectileWorldTransform+offsetof(Transform,translation);}
@@ -68,6 +68,20 @@ inline bool OffscreenDirection(const Camera& camera,Vector target,double& x,doub
     const double length=std::hypot(ahead,side);
     if(!(length>1))return false;
     x=side/length;y=-ahead/length;return true;
+}
+// Which kinds the per-frame read takes (bit per ProjectileKind).
+inline unsigned ProjectileKindMask(bool grenades,bool mortars,bool mines){
+    return (grenades?1u<<unsigned(ProjectileKind::Grenade):0)|(mortars?1u<<unsigned(ProjectileKind::MortarShell):0)|(mines?1u<<unsigned(ProjectileKind::Mine):0);
+}
+inline constexpr unsigned AllProjectileKinds=~0u;
+inline bool KindEnabled(unsigned mask,ProjectileKind kind){return (mask>>unsigned(kind))&1u;}
+// Grenade and mine marks: a dot on screen within the radius, and for
+// grenades an off-screen arrow within the pointer distance, which may be
+// longer than the radius (review 2026-12-11).
+enum class GrenadeMark : std::uint8_t {None,Dot,Pointer};
+inline GrenadeMark ChooseGrenadeMark(bool mine,double meters,bool onScreen,int radius,int pointer){
+    if(onScreen)return meters<=radius?GrenadeMark::Dot:GrenadeMark::None;
+    return !mine&&meters<=pointer?GrenadeMark::Pointer:GrenadeMark::None;
 }
 // Mortar mark label (Garrett 2026-12-10: the dot's distance is hard to judge
 // on its own): time to impact, then whole metres from the player to the landing.
@@ -97,17 +111,32 @@ public:
     using MineFieldsOf=std::function<bool(std::uint64_t actor,MineFields& out)>; // false on read failure
     // Feed the current actor list. Types are looked up only for actors not
     // seen before (a failed lookup is retried next call), names once per type,
-    // roots only for matched actors. A world change clears everything first.
+    // roots only for matched actors; indexed actors have their type and root
+    // read again each call, so a reused address does not keep an old kind or
+    // root (review 2026-12-11). A world change clears everything first. A list
+    // much shorter than the last one is a bad read and removes nothing.
     // Returns true when the index changed.
     bool Update(std::uint64_t world,const std::vector<std::uint64_t>& actors,const PointerOf& typeOf,const PointerOf& rootOf,const NameOf& nameOf){
         bool changed=false;
-        if(world!=index_.world){seen_.clear();types_.clear();index_={world,{}};changed=true;}
-        std::unordered_set<std::uint64_t> present(actors.begin(),actors.end());
-        std::erase_if(seen_,[&](const auto& e){return !present.contains(e.first);});
+        if(world!=index_.world){seen_.clear();types_.clear();index_={world,{}};lastCount_=0;changed=true;}
+        const bool shortRead=lastCount_>=ShortListMin&&actors.size()<lastCount_*ShortListShare;
+        if(!shortRead){
+            lastCount_=actors.size();
+            std::unordered_set<std::uint64_t> present(actors.begin(),actors.end());
+            std::erase_if(seen_,[&](const auto& e){return !present.contains(e.first);});
+            const auto before=index_.entries.size();
+            std::erase_if(index_.entries,[&](const auto& e){return !present.contains(e.actor);});
+            changed|=index_.entries.size()!=before;
+        }
+        // Re-check what is indexed. A failed read decides nothing.
+        for(auto it=index_.entries.begin();it!=index_.entries.end();){
+            const auto type=typeOf(it->actor);
+            if(type&&type!=it->type){seen_.erase(it->actor);it=index_.entries.erase(it);changed=true;continue;}
+            const auto root=type?rootOf(it->actor):0;
+            if(root&&root!=it->root){*it={it->actor,root,it->kind};it->type=type;changed=true;}
+            ++it;
+        }
         std::unordered_set<std::uint64_t> failedNames; // one name read per type per pass
-        const auto before=index_.entries.size();
-        std::erase_if(index_.entries,[&](const auto& e){return !present.contains(e.actor);});
-        changed|=index_.entries.size()!=before;
         for(const auto actor:actors){
             if(!actor||seen_.contains(actor))continue;
             const auto type=typeOf(actor);
@@ -125,7 +154,8 @@ public:
             if(known->second){
                 const auto root=rootOf(actor);
                 if(!root)continue; // retried next call
-                index_.entries.push_back({actor,root,known->second->kind});changed=true;
+                ProjectileEntry entry{actor,root,known->second->kind};entry.type=type;
+                index_.entries.push_back(entry);changed=true;
             }
             seen_.emplace(actor,true);
         }
@@ -160,13 +190,16 @@ public:
             if((p-e.position).Length()>1){e.position=p;changed|=e.placed;}
             // An owner makes placed final (placing a mine spawns a new actor).
             // An ownerless mine (an enemy's, or a preview read before the game
-            // set its marker) is checked again on each refresh and hidden when
-            // the preview pattern shows. Unread fields decide nothing.
+            // set its marker) shows only after two reads in a row say placed,
+            // is checked again on each refresh and is hidden when the preview
+            // pattern shows. Unread fields decide nothing.
             MineFields fields;
             if(e.owned||!fieldsOf(e.actor,fields))continue;
             const auto state=ClassifyMine(fields);
-            const bool placed=state==MineState::Placed;
+            bool placed=state==MineState::Placed;
             e.owned=placed&&fields.owner;
+            if(placed&&!e.owned&&!e.placed){placed=e.placedOnce;e.placedOnce=true;}
+            if(!placed)e.placedOnce=state==MineState::Placed;
             if(checks)checks->push_back({e.actor,fields,state,e.position});
             if(placed!=e.placed){e.placed=placed;changed=true;}
         }
@@ -174,7 +207,7 @@ public:
     }
     // Forget everything (the index was withdrawn): the next Update rebuilds
     // and reports a change.
-    void Reset(){seen_.clear();types_.clear();index_={};}
+    void Reset(){seen_.clear();types_.clear();index_={};lastCount_=0;}
     const ProjectileIndex& Index() const {return index_;}
     std::size_t NameLookups() const {return nameLookups_;}
     // Projectile-looking type names that matched no row since the last call.
@@ -182,7 +215,9 @@ public:
 private:
     static bool IsZero(Vector p){return p.x==0&&p.y==0&&p.z==0;}
     static bool NeedsRead(const ProjectileEntry& e,bool all){return e.kind==ProjectileKind::Mine&&(all||IsZero(e.position)||!e.placed);}
-    ProjectileIndex index_;
+    static constexpr std::size_t ShortListMin=100;  // lists this long or longer are checked for short reads
+    static constexpr double ShortListShare=.75;      // a list under this share of the last one is a bad read
+    ProjectileIndex index_;std::size_t lastCount_{};
     std::unordered_map<std::uint64_t,bool> seen_;
     std::unordered_map<std::uint64_t,const ProjectileType*> types_;
     std::vector<std::string> unmatched_;

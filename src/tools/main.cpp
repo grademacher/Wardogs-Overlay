@@ -4791,13 +4791,16 @@ static int FindActorsMode(int argc,char** argv){
 // required for tracking.
 // --watch-projectiles --classes: names every projectile type for the
 // grenade/mortar indicator (design 2026-12-10). Logs a type histogram of the
-// level actor list at start, then samples every actor's candidate position
-// fields (+0x108/+0x320/+0x500 on the actor, plus its root component) about
+// level actor list at start, then samples every actor's position on its
+// root's world transform (0x1D0/0x1E0/0x210; the capture of 2026-12-10 found
+// throwables and shells are new actors per throw or shot, not pooled) about
 // three times a second. An actor whose position moves at projectile speed
-// within the radius is tracked every 0.1 s with a 0x800 slab; when it snaps
-// back to the pool, leaves the list or comes to rest, the slabs are searched
-// for a stored target point (a vector that never changes and sits near the
-// end point) and a velocity field (a vector matching the measured velocity).
+// within the radius is tracked every 0.1 s with a 0x800 slab; when it leaves
+// the list or comes to rest, the slabs are searched for a stored target point
+// (a vector that never changes and sits near the end point) and a velocity
+// field (a vector matching the measured velocity). --track=<name,...> follows
+// actors whose type name contains one of the names from the moment they
+// appear (or are already in the level), at full rate, without the motion sweep.
 static int WatchProjectileClassesMode(int seconds,double radius,const std::vector<std::string>& trackNames){
     const std::uint64_t base=AttachGame();
     if(!base)return 1;
@@ -5745,7 +5748,7 @@ static int Usage(){
         "--scan-ripref      find RIP-relative refs to an address: <module.sys> 0xTARGET [--range=N]",
         "--find-squad        resolve squad membership [--squadmate=name]",
         "--find-actors       standalone level actor array discovery",
-        "--watch-projectiles grenade/mortar motion discovery [--seconds=N] [--classes: name every moving projectile, type histogram, shell target/velocity fields]",
+        "--watch-projectiles grenade/mortar motion discovery [--seconds=N] [--classes: name every moving projectile, type histogram, shell target/velocity fields] [--track=<name,...>: follow named types from the moment they appear]",
         "--watch-spectate    spectator-field diff [--seconds=N]",
         "--dump-vehicles     dump vehicle actors [--seconds=N --radius=m --class=name]",
         "--bench-read        isolate per-execute DMA costs (hot/cold/invalid pages)",

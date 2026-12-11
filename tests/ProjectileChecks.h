@@ -64,6 +64,13 @@ inline void CaptureProjectileChecks(){
         Expect(!rig.Queued(ProjectilePositionAddress(mine)),"CaptureCarriesMines: mine read per frame");
         Expect(withMine.projectiles.size()==1&&withMine.projectiles[0].kind==ProjectileKind::Mine&&withMine.projectiles[0].position.x==mine.position.x,"CaptureCarriesMines: mine not carried, or a preview carried");
     }
+    {   // CaptureReadsEnabledKindsOnly (review 2026-12-11): with only the
+        // mortar warning on, grenade positions are not read.
+        rig.memory.batches.clear();
+        const auto shellsOnly=rig.reader.Capture(rig.seed,OptimizationTests::CompatibilityPolicy(true),&index,ProjectileKindMask(false,true,false));
+        Expect(!rig.Queued(ProjectilePositionAddress(index.entries[0]))&&rig.Queued(ProjectilePositionAddress(index.entries[1])),"CaptureReadsEnabledKindsOnly: grenade read with only mortars on");
+        Expect(shellsOnly.projectiles.empty(),"CaptureReadsEnabledKindsOnly: grenade kept with only mortars on");
+    }
     const auto none=rig.reader.Capture(rig.seed,OptimizationTests::CompatibilityPolicy(true));
     Expect(none.valid&&none.projectiles.empty(),"CaptureReadsProjectilesInSameBatch: projectiles without an index");
     std::cout<<"PASS: capture reads indexed projectile positions in its single batch, keeps only nearby readable ones\n";
@@ -122,6 +129,34 @@ inline void ProjectileIndexChecks(){
         Expect(e.actor==0x9000&&e.root==0x9900&&e.kind==ProjectileKind::Grenade,"IndexerAddsNewActorsOnly: entry fields wrong");
         Expect(ProjectilePositionAddress(e)==0x9900+Offsets::ProjectileWorldTransform+offsetof(Transform,translation),"IndexerAddsNewActorsOnly: position address wrong");
         Expect(ix.Update(1,actors,typeOf,rootOf,nameOf)&&ix.Index().entries.empty(),"IndexerDropsRemovedActors: detonated grenade kept");
+    }
+    {   // ShortListKeepsEntries (review 2026-12-11): an actor list read that
+        // comes back much shorter than the last one is a bad read; it drops
+        // nothing (markers would blink and be re-added).
+        std::vector<std::uint64_t> big;
+        for(std::uint64_t i=0;i<400;++i){const auto a=0x50000+i*8;big.push_back(a);typeOfActor[a]=0x40;}
+        big.push_back(0x9100);typeOfActor[0x9100]=0x10;rootOfActor[0x9100]=0x9190;
+        ProjectileIndexer ix;ix.Update(1,big,typeOf,rootOf,nameOf);
+        const std::vector<std::uint64_t> shortList(big.begin(),big.begin()+100);
+        Expect(!ix.Update(1,shortList,typeOf,rootOf,nameOf)&&ix.Index().entries.size()==1,"ShortListKeepsEntries: a short read dropped the grenade");
+        auto without=big;without.pop_back();
+        Expect(ix.Update(1,without,typeOf,rootOf,nameOf)&&ix.Index().entries.empty(),"ShortListKeepsEntries: a full list without the grenade kept it");
+    }
+    {   // IndexedEntriesRevalidated (review 2026-12-11): an indexed actor whose
+        // address is reused by another type, or whose root changes, is not
+        // kept with the old kind or root.
+        ProjectileIndexer ix;std::vector<std::uint64_t> one{0x9200};typeOfActor[0x9200]=0x10;rootOfActor[0x9200]=0x9290;
+        ix.Update(1,one,typeOf,rootOf,nameOf);
+        Expect(ix.Index().entries.size()==1,"IndexedEntriesRevalidated: grenade not indexed");
+        rootOfActor[0x9200]=0x92A0;
+        Expect(ix.Update(1,one,typeOf,rootOf,nameOf)&&ix.Index().entries.size()==1&&ix.Index().entries[0].root==0x92A0,"IndexedEntriesRevalidated: new root not picked up");
+        failType=true;failRoot=true;
+        Expect(!ix.Update(1,one,typeOf,rootOf,nameOf)&&ix.Index().entries.size()==1,"IndexedEntriesRevalidated: a failed re-read dropped the entry");
+        failType=false;failRoot=false;
+        typeOfActor[0x9200]=0x20;
+        Expect(ix.Update(1,one,typeOf,rootOf,nameOf)&&ix.Index().entries.size()==1&&ix.Index().entries[0].kind==ProjectileKind::MortarShell,"IndexedEntriesRevalidated: reused address kept the old kind");
+        typeOfActor[0x9200]=0x40;
+        Expect(ix.Update(1,one,typeOf,rootOf,nameOf)&&ix.Index().entries.empty(),"IndexedEntriesRevalidated: reused by an unmarked type, still indexed");
     }
     {   // IndexerRetriesFailedLookups: type, name and root reads that fail are retried.
         ProjectileIndexer ix;std::vector<std::uint64_t> one{0xA000};typeOfActor[0xA000]=0x20;rootOfActor[0xA000]=0xAA00;
@@ -208,7 +243,14 @@ inline void ProjectileIndexChecks(){
         const ProjectileIndexer::PositionOf read=[&](std::uint64_t,Vector& out){out={500,600,700};return true;};
         MineFields fields{0,0,0};bool readable=true;
         const ProjectileIndexer::MineFieldsOf fieldsOf=[&](std::uint64_t,MineFields& out){out=fields;return readable;};
-        Expect(ix.RefreshMines(read,fieldsOf,false)&&ix.Index().entries[0].placed,"PreviewReadEarlyHidden: ownerless mine not shown");
+        // Review 2026-12-11: an ownerless mine shows only after two reads in a
+        // row (0.1 s apart) say placed, so a preview caught before its marker
+        // is set is never drawn.
+        Expect(!ix.RefreshMines(read,fieldsOf,false)&&!ix.Index().entries[0].placed,"PreviewReadEarlyHidden: ownerless mine shown after one read");
+        fields={0,1,4};
+        Expect(!ix.RefreshMines(read,fieldsOf,false)&&!ix.Index().entries[0].placed,"PreviewReadEarlyHidden: preview shown");
+        fields={0,0,0};ix.RefreshMines(read,fieldsOf,false);
+        Expect(ix.RefreshMines(read,fieldsOf,false)&&ix.Index().entries[0].placed,"PreviewReadEarlyHidden: ownerless mine not shown after two reads");
         std::vector<std::uint64_t> addresses;ix.MineAddresses(true,addresses);
         Expect(addresses.size()==3,"PreviewReadEarlyHidden: ownerless mine's fields not on the refresh list");
         readable=false;Expect(!ix.RefreshMines(read,fieldsOf,true)&&ix.Index().entries[0].placed,"PreviewReadEarlyHidden: failed read hid a mine");
@@ -258,7 +300,18 @@ inline void ProjectileIndexChecks(){
         ix.RefreshMines(read,fieldsOf,false);
         Expect(!ix.Index().entries[0].placed,"EnemyMineWithoutOwnerShown: unread fields decided");
         readable=true;
-        Expect(ix.RefreshMines(read,fieldsOf,false)&&ix.Index().entries[0].placed,"EnemyMineWithoutOwnerShown: ownerless mine hidden");
+        Expect(!ix.RefreshMines(read,fieldsOf,false)&&!ix.Index().entries[0].placed,"EnemyMineWithoutOwnerShown: shown after one ownerless read");
+        Expect(ix.RefreshMines(read,fieldsOf,false)&&ix.Index().entries[0].placed,"EnemyMineWithoutOwnerShown: ownerless mine hidden after two reads");
+    }
+    {   // ChooseGrenadeMark (review 2026-12-11): the pointer distance is not
+        // capped by the grenade radius.
+        Expect(ChooseGrenadeMark(false,15,false,10,20)==GrenadeMark::Pointer,"ChooseGrenadeMark: pointer capped by the radius");
+        Expect(ChooseGrenadeMark(false,15,true,10,20)==GrenadeMark::None,"ChooseGrenadeMark: on-screen dot beyond the radius");
+        Expect(ChooseGrenadeMark(false,8,true,10,20)==GrenadeMark::Dot,"ChooseGrenadeMark: dot within the radius");
+        Expect(ChooseGrenadeMark(false,8,false,40,5)==GrenadeMark::None,"ChooseGrenadeMark: pointer beyond its distance");
+        Expect(ChooseGrenadeMark(false,3,false,40,0)==GrenadeMark::None,"ChooseGrenadeMark: pointer while off");
+        Expect(ChooseGrenadeMark(true,3,false,30,20)==GrenadeMark::None,"ChooseGrenadeMark: pointer for a mine");
+        Expect(ChooseGrenadeMark(true,25,true,30,5)==GrenadeMark::Dot,"ChooseGrenadeMark: mine within its radius");
     }
     {   // OffscreenPointerDirection: from the camera's yaw only; up = ahead,
         // down = behind, right = the camera's right (+Y at yaw 0).

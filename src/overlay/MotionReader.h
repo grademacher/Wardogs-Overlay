@@ -328,7 +328,7 @@ public:
     struct PageKind {enum : int {Base,Identity,Position,Health,Pose,Total,Count};};
     std::array<std::uint64_t,PageKind::Count> pages{};int pageCaptures{};
     MotionReader(std::uint64_t base,Reader::ReadFn read,Reader::PrefetchFn prefetch,std::function<double()> sampledAt={}):read_(std::move(read)),prefetch_(std::move(prefetch)),sampledAt_(std::move(sampledAt)),base_(base){}
-    Frame Capture(const Frame& seed,const DrawPolicy& policy,const ProjectileIndex* projectiles=nullptr) {
+    Frame Capture(const Frame& seed,const DrawPolicy& policy,const ProjectileIndex* projectiles=nullptr,unsigned kinds=AllProjectileKinds) {
         if(!seed.valid||!seed.local.motion||!Pointer(seed.controller)||!Pointer(seed.cameraManager)||seed.cameraOffset<0) return {};
         if(world_!=seed.world){lastLife_.clear();poseMarks_.clear();poseCache_.clear();badPending_.clear();lastSeen_.clear();lightCount_.clear();recentPoses_.clear();recentCount_.clear();hasLastLocal_=false;hasLastCamera_=false;world_=seed.world;}
         std::unordered_set<std::uint64_t> roster;
@@ -480,7 +480,7 @@ public:
         // Grenades and mortar shells: one fixed address per indexed actor (its
         // root's world position), no pointer reads (design 2026-12-10).
         if(projectiles&&projectiles->world==seed.world)
-            for(const auto& e:projectiles->entries)if(e.kind!=ProjectileKind::Mine)ranges.push_back({ProjectilePositionAddress(e),sizeof(Vector)});
+            for(const auto& e:projectiles->entries)if(e.kind!=ProjectileKind::Mine&&KindEnabled(kinds,e.kind))ranges.push_back({ProjectilePositionAddress(e),sizeof(Vector)});
         tag(PageKind::Base);
         CountPages(ranges);
         prefetch_(ranges);ranges.clear();
@@ -774,6 +774,7 @@ public:
         }
         if(projectiles&&projectiles->world==seed.world)
             for(const auto& e:projectiles->entries){
+                if(!KindEnabled(kinds,e.kind))continue; // warning off: not read
                 Vector position=e.position; // mines: read on the index thread
                 if(e.kind==ProjectileKind::Mine&&!e.placed)continue; // placement preview
                 if((e.kind==ProjectileKind::Mine||Read(ProjectilePositionAddress(e),position))&&ProjectileActive(position,frame.local.position,e.kind))
