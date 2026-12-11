@@ -379,7 +379,7 @@ static void Worker() {
                 const bool rosterOverdue=seed&&seed->valid&&age>=Wardogs::DiscoveryBudgetMs(cost)/1000.;
                 const auto readStart=Clock::now();
                 if(seed&&seed->valid)frame=reader.Capture(*seed,MakePolicy(opts),opts.esp&&(opts.grenades||opts.mortars||opts.mines)?projectiles.get():nullptr,
-                    Wardogs::ProjectileKindMask(opts.grenades,opts.mortars,opts.mines),opts.esp?vehicles.get():nullptr,opts.esp&&opts.vehicles?opts.vehicleRange*100.:0.);
+                    Wardogs::ProjectileKindMask(opts.grenades,opts.mortars,opts.mines),opts.esp&&opts.vehicles?vehicles.get():nullptr,opts.esp&&opts.vehicles?opts.vehicleRange*100.:0.);
                 const double readMs=std::chrono::duration<double,std::milli>(Clock::now()-readStart).count();
                 // Mortar landing predictions, timed on the scatter sample time
                 // and aimed at the ground under the player (design 2026-12-10).
@@ -537,8 +537,8 @@ static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
     // Each mine's owner and preview marker, logged once per state (live check
     // that enemy mines read as placed; firing range 2026-12-10 only saw ours).
     std::unordered_map<std::uint64_t,Wardogs::MineState> minesLogged;std::vector<Wardogs::MineCheck> mineChecks;
-    // Vehicles (design 2026-12-11): indexed from the same actor list whenever
-    // the ESP is on, since seated players are drawn differently.
+    // Vehicles (design 2026-12-11): indexed from the same actor list while
+    // the vehicle ESP is on.
     Wardogs::VehicleIndexer vehicles;std::unordered_set<std::uint64_t> modelsLogged;
     auto publishVehicles=[&](std::shared_ptr<const Wardogs::VehicleIndex> index){std::lock_guard lock(stateMutex);vehicleIndex=std::move(index);};
     auto resetVehicles=[&]{vehicles.Reset();modelsLogged.clear();publishVehicles(nullptr);};
@@ -568,7 +568,7 @@ static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
     while(running&&!stop.stop_requested()){
         const auto opts=GetSettings();
         const bool wantProjectiles=opts.grenades||opts.mortars||opts.mines;
-        if(!opts.esp){
+        if(!opts.esp||(!wantProjectiles&&!opts.vehicles)){
             level=0;indexer.Reset();minesLogged.clear();statusText.clear();publish(nullptr);resetVehicles();
             std::this_thread::sleep_for(std::chrono::milliseconds(200));continue;
         }
@@ -657,7 +657,8 @@ static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
             std::erase_if(minesLogged,[&](const auto& m){return std::none_of(index.entries.begin(),index.entries.end(),[&](const auto& e){return e.actor==m.first;});});
         }
         } // wantProjectiles
-        {   // Vehicles: new actors' types and the indexed parts' fields in one batch.
+        if(!opts.vehicles){if(!vehicles.Index().entries.empty()||vehicles.Index().world)resetVehicles();}
+        else {   // Vehicles: new actors' types and the indexed parts' fields in one batch.
             std::vector<Wardogs::Reader::Range> ranges;
             for(const auto a:vehicles.Unseen(actors))ranges.push_back({a+O::UObjectClass,8});
             for(const auto& e:vehicles.Index().entries){
@@ -904,9 +905,10 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
         auto outlineVec=opts.colors[OutlineColor];if(occluded)outlineVec.w*=.45f;
         const auto outline=PackedColor(outlineVec);
         // Seated in a vehicle (Garrett 2026-12-11): head and spine only; the
-        // vehicle itself carries the rest.
-        if(p.seatedIn){
-            if(meters>opts.range||!p.hasBones)continue;
+        // vehicle itself carries the rest. Without a pose they keep the
+        // normal box, so a seated player never disappears.
+        if(opts.vehicles&&p.seatedIn&&p.hasBones){
+            if(meters>opts.range)continue;
             float spine=0;
             for(auto& edge:Wardogs::SeatedEdges){
                 if(!p.boneValid[edge[0]]||!p.boneValid[edge[1]])continue;
@@ -1408,7 +1410,7 @@ static bool Menu(const std::string& message,double readMs,double ageMs){
     if(edit.mines){ImGui::Indent(16);changed|=ImGui::SliderInt("Mine radius",&edit.mineRadius,10,100,"%d m",ImGuiSliderFlags_AlwaysClamp);ImGui::Unindent(16);}
     if(edit.grenades||edit.mortars||edit.mines)changed|=ImGui::Checkbox("Show grenades, mortars and mines on radar",&edit.grenadeRadar);
     changed|=ImGui::Checkbox("Vehicles (experimental)",&edit.vehicles);
-    if(ImGui::IsItemHovered())ImGui::SetTooltip("Hull box, wheels and gun barrel of vehicles with someone in them.\nPlayers inside a vehicle always show head and spine only.");
+    if(ImGui::IsItemHovered())ImGui::SetTooltip("Hull box, wheels and gun barrel of vehicles with someone in them.\nPlayers inside a vehicle show head and spine only.");
     if(edit.vehicles){ImGui::Indent(16);
         changed|=ImGui::Checkbox("Show empty vehicles",&edit.vehiclesEmpty);
         changed|=ImGui::Checkbox("Vehicle labels",&edit.vehicleLabels);
@@ -1516,9 +1518,9 @@ static Wardogs::Frame TestFrame(double time){
     // and an empty one, drawn only with "Show empty vehicles".
     static const auto hull=std::make_shared<const Wardogs::VehicleModel>(Wardogs::BuildVehicleModel("SK_TNK_02",
         {"root_J","body_J","body2_J","wheelSpinR_01_J","wheelSpinR_02_J","wheelSpinR_03_J","wheelSpinL_01_J","wheelSpinL_02_J","wheelSpinL_03_J"},
-        {{0,0,0},{330,140,190},{-300,-140,0},{250,137,45},{0,137,45},{-250,137,45},{250,-137,45},{0,-137,45},{-250,-137,45}}));
+        {{0,0,0},{330,140,190},{-300,-140,0},{250,137,45},{0,137,45},{-250,137,45},{250,-137,45},{0,-137,45},{-250,-137,45}},Wardogs::VehiclePart::Hull));
     static const auto turret=std::make_shared<const Wardogs::VehicleModel>(Wardogs::BuildVehicleModel("SK_TNK_02_Turret",
-        {"rootTurret_J","turretPitch_Attach","muzzleFlash_01_Socket"},{{0,0,0},{97,0,64},{901,0,70}}));
+        {"rootTurret_J","turretPitch_Attach","muzzleFlash_01_Socket"},{{0,0,0},{97,0,64},{901,0,70}},Wardogs::VehiclePart::Gun));
     static const std::vector<Wardogs::Vector> hullRef{{250,137,45},{0,137,45},{-250,137,45},{250,-137,45},{0,-137,45},{-250,-137,45}};
     auto part=[&](std::uint64_t actor,std::uint64_t group,const std::shared_ptr<const Wardogs::VehicleModel>& model,Wardogs::Vector at,double yaw,const std::vector<Wardogs::Vector>& ref,bool occupied){
         Wardogs::VehicleView v;v.actor=actor;v.group=group;v.gun=model==turret;v.model=model;v.occupied=occupied;

@@ -3,6 +3,7 @@
 // frame (wheels, hull box, gun line), seat groups and the vehicle index.
 #include "../src/core/Vehicles.h"
 #include <cmath>
+#include <iostream>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -67,20 +68,22 @@ inline void VehicleEspChecks(){
     // Model frames from the 2026-12-11 bone tables.
     {   const std::vector<std::string> names{"rootTurret_J","turretYaw_Attach","turretPitch_Attach","muzzleFlash_01_Socket","turretBarrel_01_Attach"};
         const std::vector<Vector> ref{{0,0,0},{0,0,0},{97,0,64},{901,0,70},{344,0,70}};
-        const auto m=BuildVehicleModel("SK_TNK_02_Turret",names,ref);
+        const auto m=BuildVehicleModel("SK_TNK_02_Turret",names,ref,VehiclePart::Gun);
         Expect(m.pivot==2&&m.muzzle==3,"model: tank turret pivots at its pitch joint, ends at the muzzle");
         Expect(m.wheels.empty(),"model: turret has no wheels");
         Expect(m.read==std::vector<int>({2,3}),"model: turret reads pivot and muzzle");
         Expect(Near(m.lo,{0,0,0})&&Near(m.hi,{901,0,70}),"model: turret bounds");}
     {   const std::vector<std::string> names{"root_J","vehicleTurretHousing_Attach","vehicleTurretHousing_Transform","mountHinge_J","vehicleTurretRotation_J","vehicleTurretConversion_J","vehicleRotation_J","vehicleWeapon_Pitch_J","vehicleWeapon_Attach","muzzle_Attach"};
-        const auto m=BuildVehicleModel("SK_Browning_Mounted",names,std::vector<Vector>(names.size()));
+        const auto m=BuildVehicleModel("SK_Browning_Mounted",names,std::vector<Vector>(names.size()),VehiclePart::Gun);
         Expect(m.pivot==7&&m.muzzle==9,"model: mounted gun pivots at its pitch joint");}
-    {   const std::vector<std::string> names{"root_J","body_J","frontRWheelSpin_J","frontLWheelSpin_J","rearLWheelSpin_J","rearRWheelSpin_J","wheelSpinL_01_J"};
-        const auto m=BuildVehicleModel("SK_WHL_01",names,std::vector<Vector>(names.size()));
+    {   const std::vector<std::string> names{"root_J","body_J","frontRWheelSpin_J","frontLWheelSpin_J","rearLWheelSpin_J","rearRWheelSpin_J","wheelSpinL_01_J","muzzleFlash_01_Socket"};
+        const auto m=BuildVehicleModel("SK_WHL_01",names,std::vector<Vector>(names.size()),VehiclePart::Hull);
         Expect(m.wheels==std::vector<int>({2,3,4,5,6}),"model: wheel spin joints, both spellings");
-        Expect(m.muzzle<0,"model: hull without a muzzle");
+        Expect(m.muzzle<0&&m.pivot<0,"model: a hull's muzzle socket is not a gun");
+        const auto bare=BuildVehicleModel("SK_Odd_Hull",{"root_J","body_J"},{{0,0,0},{100,0,0}},VehiclePart::Hull);
+        Expect(bare.read.empty()&&bare.pivot<0,"model: a hull without wheel joints reads no bones");
         Expect(m.read==std::vector<int>({2,3,4,5,6}),"model: hull reads wheels only");}
-    {   const auto m=BuildVehicleModel("SK_Odd",{"a","b","c"},{{0,0,0},{50,0,0},{0,0,10}});
+    {   const auto m=BuildVehicleModel("SK_Odd",{"a","b","c"},{{0,0,0},{50,0,0},{0,0,10}},VehiclePart::Gun);
         Expect(m.pivot==0&&m.muzzle==1,"model: no named joints: root to the farthest bone");}
 
     // Hull box: bounds through the mesh's world transform.
@@ -170,5 +173,61 @@ inline void VehicleEspChecks(){
         VehicleIndexer giveUp;auto badReads=bad.Reads();
         for(int i=0;i<40;++i)giveUp.Update(1,{0x1100},badReads);
         Expect(bad.skeletonReads==VehicleIndexer::ModelTries,"index: unreadable skeleton tried a bounded number of times");}
+}
+}
+
+#include "OptimizationChecks.h"
+namespace OptimizationTests::VehicleEspTests {
+// The motion reader's vehicle path (review 2026-12-11): seats and vehicle
+// bones are read in the capture's one batch, nothing outside it.
+inline void CaptureVehicleChecks(){
+    constexpr std::uint64_t base=0x10000000;
+    OptimizationTests::MotionRig rig(3,base);
+    const Vector local=rig.seed.local.position;
+    VehicleIndex index;index.world=rig.seed.world;
+    VehicleEntry hull;hull.actor=0x81000000;hull.root=hull.mesh=0x81100000;hull.group=hull.actor;hull.part=VehiclePart::Hull;
+    hull.model=std::make_shared<const VehicleModel>(BuildVehicleModel("SK_WHL_01",{"root_J","frontRWheelSpin_J"},{{0,0,0},{100,50,30}},VehiclePart::Hull));
+    hull.buffers={Array{0x82000000,2,2},Array{0x83000000,2,2}};hull.worldOffset=int(Offsets::ProjectileWorldTransform);
+    hull.position={local.x+1000,local.y,local.z};hull.positioned=true;
+    index.entries={hull};index.groupOf={{hull.actor,hull.actor},{hull.mesh,hull.actor}};
+    Transform world;world.translation=hull.position;rig.memory.Put(hull.mesh+Offsets::ProjectileWorldTransform,world);
+    rig.memory.Put(hull.mesh+Offsets::CurrentReadComponentTransforms,std::int32_t(1));
+    Transform wheel;wheel.translation={100,50,30};rig.memory.Put(0x83000000+sizeof(Transform),wheel);
+    Transform other;other.translation={7,7,7};rig.memory.Put(0x82000000+sizeof(Transform),other); // the buffer the game is writing
+    // Player 0 sits on the hull mesh (driver); player 1 on a component the
+    // hull owns (gunner-style, owner read next capture); player 2 on foot.
+    const auto& ps=rig.seed.players;
+    rig.memory.Put(ps[0].motion->root+Offsets::SceneAttachParent,hull.mesh);
+    rig.memory.Put(ps[1].motion->root+Offsets::SceneAttachParent,std::uint64_t(0x84000000));
+    rig.memory.Put(std::uint64_t(0x84000000)+Offsets::ComponentOwner,hull.actor);
+    rig.memory.Put(ps[2].motion->root+Offsets::SceneAttachParent,std::uint64_t(0));
+    rig.memory.Put(rig.seed.local.motion->root+Offsets::SceneAttachParent,std::uint64_t(0));
+    auto find=[](const Frame& f,std::uint64_t pawn){for(const auto& p:f.players)if(p.pawn==pawn)return &p;return (const Player*)nullptr;};
+    auto capture=[&](const VehicleIndex* vi,double range){
+        rig.memory.batches.clear();
+        auto f=rig.reader.Capture(rig.seed,OptimizationTests::CompatibilityPolicy(true),nullptr,AllProjectileKinds,vi,range);
+        Expect(rig.memory.batches.size()==1&&rig.memory.strayReads==0,"CaptureVehicles: read outside the one batch");
+        Expect(f.valid,"CaptureVehicles: frame invalid");
+        return f;};
+    const auto first=capture(&index,100000);
+    Expect(find(first,ps[0].pawn)&&find(first,ps[0].pawn)->seatedIn==hull.actor,"CaptureVehicles: driver seated");
+    Expect(find(first,ps[1].pawn)&&find(first,ps[1].pawn)->seatedIn==0,"CaptureVehicles: unknown parent waits for its owner");
+    Expect(find(first,ps[2].pawn)&&find(first,ps[2].pawn)->seatedIn==0,"CaptureVehicles: on-foot player not seated");
+    Expect(first.local.seatedIn==0,"CaptureVehicles: local on foot");
+    Expect(first.vehicles.size()==1&&first.vehicles[0].occupied&&!first.vehicles[0].localInside,"CaptureVehicles: occupied vehicle read");
+    Expect(first.vehicles[0].pointValid.size()==1&&first.vehicles[0].pointValid[0]
+        &&Near(first.vehicles[0].points[0],world.Apply(wheel.translation)),"CaptureVehicles: wheel from the buffer the index names");
+    const auto second=capture(&index,100000);
+    Expect(rig.Queued(std::uint64_t(0x84000000)+Offsets::ComponentOwner),"CaptureVehicles: owner queued the next capture");
+    Expect(find(second,ps[1].pawn)->seatedIn==hull.actor,"CaptureVehicles: gunner seated through the owner");
+    // The index names a buffer that failed its checks: no points, not the other buffer.
+    {   VehicleIndex torn=index;torn.entries[0].buffers[1]={0x83000000,5,5};
+        const auto f=capture(&torn,100000);
+        Expect(f.vehicles.size()==1&&!f.vehicles[0].pointValid[0],"CaptureVehicles: half-written buffer not read");}
+    const auto outOfRange=capture(&index,100);
+    Expect(outOfRange.vehicles.empty()&&find(outOfRange,ps[0].pawn)->seatedIn==hull.actor,"CaptureVehicles: out of range: no parts, seats still read");
+    const auto off=capture(nullptr,0);
+    Expect(!rig.Queued(ps[0].motion->root+Offsets::SceneAttachParent)&&find(off,ps[0].pawn)->seatedIn==0&&off.vehicles.empty(),"CaptureVehicles: feature off reads no seats");
+    std::cout<<"PASS: capture reads seats and vehicle bones in its single batch\n";
 }
 }

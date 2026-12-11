@@ -59,15 +59,17 @@ struct VehicleModel {
     std::vector<int> read;         // bones read per frame: wheels, then pivot and muzzle
     Vector lo{},hi{};              // reference-pose bounds (component space): the hull box
 };
-inline VehicleModel BuildVehicleModel(std::string_view asset,const std::vector<std::string>& names,const std::vector<Vector>& reference){
+// Hulls draw wheels and a box (a hull's own muzzle sockets, exhausts on the
+// tank hull, are not a gun); guns draw a line from pivot to muzzle.
+inline VehicleModel BuildVehicleModel(std::string_view asset,const std::vector<std::string>& names,const std::vector<Vector>& reference,VehiclePart part){
     VehicleModel m;m.label=VehicleLabel(asset);m.bones=int(names.size());
-    auto first=[&](std::string_view part){
-        for(int i=0;i<int(names.size());++i)if(ContainsNoCase(names[i],part))return i;
+    auto first=[&](std::string_view word){
+        for(int i=0;i<int(names.size());++i)if(ContainsNoCase(names[i],word))return i;
         return -1;};
-    for(int i=0;i<int(names.size());++i)if(ContainsNoCase(names[i],"wheelspin"))m.wheels.push_back(i);
-    m.muzzle=first("muzzle");
-    const bool gunLike=m.muzzle>=0||first("pitch")>=0||first("turret")>=0;
-    if(gunLike||m.wheels.empty()){
+    if(part==VehiclePart::Hull)
+        for(int i=0;i<int(names.size());++i)if(ContainsNoCase(names[i],"wheelspin"))m.wheels.push_back(i);
+    if(part==VehiclePart::Gun){
+        m.muzzle=first("muzzle");
         m.pivot=first("pitch");
         if(m.pivot<0)m.pivot=first("rotation");
         if(m.pivot<0&&!names.empty())m.pivot=0;
@@ -78,9 +80,6 @@ inline VehicleModel BuildVehicleModel(std::string_view asset,const std::vector<s
         }
         if(m.muzzle<0)m.pivot=-1;
     }
-    // Hulls draw wheels and a box; a hull's own muzzle sockets (exhausts on
-    // the tank hull) are not a gun.
-    if(!m.wheels.empty()){m.pivot=-1;m.muzzle=-1;}
     m.read=m.wheels;
     if(m.pivot>=0){m.read.push_back(m.pivot);m.read.push_back(m.muzzle);}
     if(!reference.empty()){
@@ -217,7 +216,7 @@ private:
         if(!asset)asset=r.pointer(e.mesh+Offsets::SkinnedAssetFallback);
         if(asset&&(asset!=e.asset||!e.model)){
             e.asset=asset;
-            auto model=ModelFor(asset,r);
+            auto model=ModelFor(asset,e.part,r);
             changed=model!=e.model;e.model=std::move(model);
         }
         for(int k=0;k<2;++k){Array a{};if(r.array(e.mesh+(k?Offsets::ComponentTransformsBuffer1:Offsets::ComponentTransformsBuffer0),a))e.buffers[k]=a;}
@@ -225,14 +224,14 @@ private:
         if(const int offset=r.world(e.mesh,t);offset>=0&&t.Valid()){e.worldOffset=offset;e.position=t.translation;e.positioned=true;}
         return changed;
     }
-    std::shared_ptr<const VehicleModel> ModelFor(std::uint64_t asset,const VehicleReads& r){
+    std::shared_ptr<const VehicleModel> ModelFor(std::uint64_t asset,VehiclePart part,const VehicleReads& r){
         if(auto it=models_.find(asset);it!=models_.end())return it->second;
         int& tries=modelTries_[asset];
         if(tries>=ModelTries)return nullptr;
         ++tries;
         std::vector<std::string> names;std::vector<Vector> reference;
         if(!r.skeleton(asset,names,reference)||names.empty()||names.size()!=reference.size())return nullptr;
-        auto model=std::make_shared<const VehicleModel>(BuildVehicleModel(r.name(asset),names,reference));
+        auto model=std::make_shared<const VehicleModel>(BuildVehicleModel(r.name(asset),names,reference,part));
         models_.emplace(asset,model);
         return model;
     }

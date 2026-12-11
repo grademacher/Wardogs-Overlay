@@ -355,8 +355,8 @@ public:
             if(!Read(e.mesh+std::uint64_t(e.worldOffset),v.world)||!v.world.Valid())continue;
             if((v.world.translation-e.position).Length()>5000)continue; // moved 50 m in 0.1 s: not this vehicle
             std::int32_t current=-1;Read(e.mesh+Offsets::CurrentReadComponentTransforms,current);
-            int k=current==0||current==1?r.buffer[current]:-1;
-            if(k<0)k=r.buffer[0]>=0?0:r.buffer[1]>=0?1:-1;
+            // The buffer the game reads this frame; the other may be half written.
+            const int k=current==0||current==1?r.buffer[current]:r.buffer[0]>=0?0:r.buffer[1];
             const auto& bones=e.model->read;
             v.points.assign(bones.size(),{});v.pointValid.assign(bones.size(),false);
             if(k>=0)for(std::size_t i=0;i<bones.size();++i){
@@ -375,6 +375,9 @@ public:
         if(!seed.valid||!seed.local.motion||!Pointer(seed.controller)||!Pointer(seed.cameraManager)||seed.cameraOffset<0) return {};
         if(world_!=seed.world){lastLife_.clear();poseMarks_.clear();poseCache_.clear();badPending_.clear();lastSeen_.clear();lightCount_.clear();recentPoses_.clear();recentCount_.clear();hasLastLocal_=false;hasLastCamera_=false;attachOwners_.clear();ownersToRead_.clear();world_=seed.world;}
         if(vehicles&&vehicles->world!=seed.world)vehicles=nullptr;
+        // No index (feature off, no vehicles, or a new level): owners cached
+        // for the old one must not seat anyone later.
+        if(!vehicles){attachOwners_.clear();ownersToRead_.clear();}
         std::unordered_set<std::uint64_t> roster;
         for(const auto& p:seed.players)roster.insert(p.pawn);
         std::erase_if(lastLife_,[&](const auto& pair){return !roster.contains(pair.first);});
