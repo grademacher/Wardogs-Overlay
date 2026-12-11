@@ -41,8 +41,8 @@ inline bool LooksLikeProjectile(std::string_view name){
     return false;
 }
 // position: mines only, read on the index thread (they don't move once
-// placed); 0,0,0 until the first read. placed: mines only, the actor has an
-// owner; the placement preview while a player holds a mine has none.
+// placed); 0,0,0 until the first read. placed: mines only, not the placement
+// preview shown while a player holds a mine (see ClassifyMine).
 struct ProjectileEntry {std::uint64_t actor{},root{};ProjectileKind kind{};Vector position{};bool placed{};};
 struct ProjectileIndex {std::uint64_t world{};std::vector<ProjectileEntry> entries;};
 // Address of the root's world-space position (Transform translation).
@@ -68,11 +68,25 @@ inline std::vector<std::array<double,4>> GroundRing(const ProjectionContext& pro
     return out;
 }
 
+// Mine fields that tell a placed mine from the placement preview (firing
+// range 2026-12-10 track dumps, 4 previews and 8 placed): the preview has no
+// owner and reads 1, 4 at actor+0x348/0x34C; placed mines have an owner and
+// read 0, 0 there. Only the full preview pattern hides a mine, so an enemy
+// mine whose owner never reaches this client still shows.
+struct MineFields {std::uint64_t owner{};std::uint32_t marker{},stage{};};
+enum class MineState : std::uint8_t {Preview,Placed};
+inline MineState ClassifyMine(const MineFields& f){
+    return !f.owner&&f.marker==1&&f.stage==4?MineState::Preview:MineState::Placed;
+}
+// One mine's fields as read this pass (for the per-mine log line).
+struct MineCheck {std::uint64_t actor{};MineFields fields{};MineState state{};Vector position{};};
+
 class ProjectileIndexer {
 public:
     using PointerOf=std::function<std::uint64_t(std::uint64_t)>; // 0 on read failure
     using NameOf=std::function<std::string(std::uint64_t type)>;  // "" on failure
     using PositionOf=std::function<bool(std::uint64_t address,Vector& out)>;
+    using MineFieldsOf=std::function<bool(std::uint64_t actor,MineFields& out)>; // false on read failure
     // Feed the current actor list. Types are looked up only for actors not
     // seen before (a failed lookup is retried next call), names once per type,
     // roots only for matched actors. A world change clears everything first.
@@ -115,16 +129,19 @@ public:
         for(const auto a:actors)if(a&&!seen_.contains(a))out.push_back(a);
         return out;
     }
-    // Mine addresses to read (position and owner): mines not read yet or not
-    // placed yet, or all (refresh).
+    // Mine addresses to read (position, owner, preview marker): mines not read
+    // yet or not placed yet, or all (refresh).
     void MineAddresses(bool all,std::vector<std::uint64_t>& out) const {
         out.clear();
-        for(const auto& e:index_.entries)if(NeedsRead(e,all)){out.push_back(ProjectilePositionAddress(e));out.push_back(e.actor+Offsets::ActorOwner);}
+        for(const auto& e:index_.entries)if(NeedsRead(e,all)){
+            out.push_back(ProjectilePositionAddress(e));out.push_back(e.actor+Offsets::ActorOwner);out.push_back(e.actor+Offsets::MinePreviewMarker);}
     }
-    // Read mine positions and owners (same choice as MineAddresses). True
-    // when a placed mine moved or a mine became placed.
-    bool RefreshMines(const PositionOf& read,const PointerOf& ownerOf,bool all){
+    // Read mine positions, and the fields of mines not placed yet (same
+    // choice as MineAddresses). True when a placed mine moved or a mine became
+    // placed. checks (optional) gets each mine whose fields were read.
+    bool RefreshMines(const PositionOf& read,const MineFieldsOf& fieldsOf,bool all,std::vector<MineCheck>* checks=nullptr){
         bool changed=false;
+        if(checks)checks->clear();
         for(auto& e:index_.entries){
             if(!NeedsRead(e,all))continue;
             Vector p{};
@@ -133,8 +150,13 @@ public:
             // not drawn: keep its position but don't republish for it.
             if((p-e.position).Length()>1){e.position=p;changed|=e.placed;}
             // Placed only ever turns on: placing a mine spawns a new actor, so a
-            // failed owner read later must not hide a placed one.
-            if(!e.placed&&ownerOf(e.actor+Offsets::ActorOwner)){e.placed=true;changed=true;}
+            // failed read later must not hide a placed one. Unread fields
+            // decide nothing; the mine is checked again next pass.
+            MineFields fields;
+            if(e.placed||!fieldsOf(e.actor,fields))continue;
+            const auto state=ClassifyMine(fields);
+            if(checks)checks->push_back({e.actor,fields,state,e.position});
+            if(state==MineState::Placed){e.placed=true;changed=true;}
         }
         return changed;
     }

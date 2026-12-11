@@ -198,35 +198,58 @@ inline void ProjectileIndexChecks(){
         const ProjectileIndexer::PositionOf read=[&](std::uint64_t address,Vector& out){++reads;
             Expect(address==0xEE00+Offsets::ProjectileWorldTransform+offsetof(Transform,translation),"Mines: wrong position address");
             if(fail)return false;out=at;return true;};
-        const ProjectileIndexer::PointerOf ownerOf=[&](std::uint64_t address)->std::uint64_t{
-            Expect(address==0xE000+Offsets::ActorOwner,"Mines: wrong owner address");return fail?0:owner;};
-        fail=true;Expect(!ix.RefreshMines(read,ownerOf,false)&&ix.Index().entries[0].position.x==0,"Mines: failed read stored");
-        fail=false;Expect(ix.RefreshMines(read,ownerOf,false)&&ix.Index().entries[0].position.x==500&&ix.Index().entries[0].placed,"Mines: first position not stored");
-        reads=0;Expect(!ix.RefreshMines(read,ownerOf,false)&&reads==0,"Mines: known position read again before the refresh");
-        at.x=900;Expect(ix.RefreshMines(read,ownerOf,true)&&ix.Index().entries[0].position.x==900,"Mines: refresh did not pick up a moved mine");
-        Expect(!ix.RefreshMines(read,ownerOf,true),"Mines: unchanged refresh reported a change");
+        const ProjectileIndexer::MineFieldsOf fieldsOf=[&](std::uint64_t actor,MineFields& out){
+            Expect(actor==0xE000,"Mines: wrong actor for the mine fields");if(fail)return false;out={owner,0,0};return true;};
+        fail=true;Expect(!ix.RefreshMines(read,fieldsOf,false)&&ix.Index().entries[0].position.x==0,"Mines: failed read stored");
+        fail=false;Expect(ix.RefreshMines(read,fieldsOf,false)&&ix.Index().entries[0].position.x==500&&ix.Index().entries[0].placed,"Mines: first position not stored");
+        reads=0;Expect(!ix.RefreshMines(read,fieldsOf,false)&&reads==0,"Mines: known position read again before the refresh");
+        at.x=900;Expect(ix.RefreshMines(read,fieldsOf,true)&&ix.Index().entries[0].position.x==900,"Mines: refresh did not pick up a moved mine");
+        Expect(!ix.RefreshMines(read,fieldsOf,true),"Mines: unchanged refresh reported a change");
         std::vector<std::uint64_t> addresses;ix.MineAddresses(false,addresses);
         Expect(addresses.empty(),"Mines: known mines listed for the first read");
-        ix.MineAddresses(true,addresses);Expect(addresses.size()==2,"Mines: mine position and owner missing from the refresh list");
+        ix.MineAddresses(true,addresses);
+        Expect(addresses.size()==3&&addresses[1]==0xE000+Offsets::ActorOwner&&addresses[2]==0xE000+Offsets::MinePreviewMarker,"Mines: position, owner and preview marker missing from the refresh list");
     }
-    {   // MinePreviewNotPlaced (firing range 2026-12-10): the placement preview
-        // is a mine actor with no owner (actor+0x160 null); a placed mine has one.
-        // A mine without an owner yet is re-checked every pass.
+    // Mine placed or preview (firing range 2026-12-10 track dumps): the
+    // placement preview has no owner and carries 1, 4 at actor+0x348; placed
+    // mines have an owner and 0, 0 there. Only the preview pattern hides a mine.
+    Expect(ClassifyMine({0x8800,0,0})==MineState::Placed,"ClassifyMine: owned mine not placed");
+    Expect(ClassifyMine({0,1,4})==MineState::Preview,"ClassifyMine: preview not recognized");
+    Expect(ClassifyMine({0,0,0})==MineState::Placed,"ClassifyMine: mine without an owner on this client hidden (enemy mine)");
+    Expect(ClassifyMine({0x8800,1,4})==MineState::Placed,"ClassifyMine: owned mine hidden by the marker alone");
+    {   // MinePreviewNotPlaced: a preview is re-checked every pass and shows
+        // once it reads as placed.
         ProjectileIndexer ix;std::vector<std::uint64_t> one{0xE000};
         ix.Update(1,one,typeOf,rootOf,nameOf);
-        std::uint64_t owner=0;Vector at{500,600,700};
+        MineFields fields{0,1,4};Vector at{500,600,700};
         const ProjectileIndexer::PositionOf read=[&](std::uint64_t,Vector& out){out=at;return true;};
-        const ProjectileIndexer::PointerOf ownerOf=[&](std::uint64_t)->std::uint64_t{return owner;};
-        ix.RefreshMines(read,ownerOf,false);
+        const ProjectileIndexer::MineFieldsOf fieldsOf=[&](std::uint64_t,MineFields& out){out=fields;return true;};
+        std::vector<MineCheck> checks;
+        ix.RefreshMines(read,fieldsOf,false,&checks);
         Expect(!ix.Index().entries[0].placed,"MinePreviewNotPlaced: preview marked placed");
+        Expect(checks.size()==1&&checks[0].actor==0xE000&&checks[0].state==MineState::Preview&&checks[0].fields.stage==4&&checks[0].position.x==500,"MinePreviewNotPlaced: preview check not reported");
         // The preview follows the player: its moves are not drawn, so they must
         // not republish the index every pass (firing range 2026-12-10 log spam).
         at={800,600,700};
-        Expect(!ix.RefreshMines(read,ownerOf,false),"MinePreviewNotPlaced: moving preview reported as a change");
+        Expect(!ix.RefreshMines(read,fieldsOf,false),"MinePreviewNotPlaced: moving preview reported as a change");
         std::vector<std::uint64_t> addresses;ix.MineAddresses(false,addresses);
         Expect(!addresses.empty(),"MinePreviewNotPlaced: unplaced mine not re-checked");
-        owner=0x8800;
-        Expect(ix.RefreshMines(read,ownerOf,false)&&ix.Index().entries[0].placed,"MinePreviewNotPlaced: owner arriving later not picked up");
+        fields={0x8800,0,0};
+        Expect(ix.RefreshMines(read,fieldsOf,false,&checks)&&ix.Index().entries[0].placed,"MinePreviewNotPlaced: owner arriving later not picked up");
+        Expect(checks.size()==1&&checks[0].state==MineState::Placed,"MinePreviewNotPlaced: placed check not reported");
+        Expect(!ix.RefreshMines(read,fieldsOf,true,&checks)&&checks.empty(),"MinePreviewNotPlaced: placed mine reported again");
+    }
+    {   // EnemyMineWithoutOwnerShown: if the owner never reaches this client,
+        // a mine without the preview pattern still shows.
+        ProjectileIndexer ix;std::vector<std::uint64_t> one{0xE000};
+        ix.Update(1,one,typeOf,rootOf,nameOf);
+        const ProjectileIndexer::PositionOf read=[&](std::uint64_t,Vector& out){out={500,600,700};return true;};
+        bool readable=false;
+        const ProjectileIndexer::MineFieldsOf fieldsOf=[&](std::uint64_t,MineFields& out){out={0,0,0};return readable;};
+        ix.RefreshMines(read,fieldsOf,false);
+        Expect(!ix.Index().entries[0].placed,"EnemyMineWithoutOwnerShown: unread fields decided");
+        readable=true;
+        Expect(ix.RefreshMines(read,fieldsOf,false)&&ix.Index().entries[0].placed,"EnemyMineWithoutOwnerShown: ownerless mine hidden");
     }
     std::cout<<"PASS: projectile index marks frag, Molotov, C4 and mortar shells only, looks each actor and type up once, retries failed reads, drops removed actors, resets per world, reports unmatched explosive names; active filter rejects far, zero and invalid positions\n";
 }

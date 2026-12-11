@@ -523,10 +523,13 @@ static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
     auto publish=[&](std::shared_ptr<const Wardogs::ProjectileIndex> index){
         std::lock_guard lock(stateMutex);projectileIndex=std::move(index);projectileStatus=statusText;};
     std::vector<std::uint64_t> actors;
+    // Each mine's owner and preview marker, logged once per state (live check
+    // that enemy mines read as placed; firing range 2026-12-10 only saw ours).
+    std::unordered_map<std::uint64_t,Wardogs::MineState> minesLogged;std::vector<Wardogs::MineCheck> mineChecks;
     while(running&&!stop.stop_requested()){
         const auto opts=GetSettings();
         if(!opts.esp||(!opts.grenades&&!opts.mortars&&!opts.mines)){
-            level=0;indexer.Reset();statusText.clear();publish(nullptr);
+            level=0;indexer.Reset();minesLogged.clear();statusText.clear();publish(nullptr);
             std::this_thread::sleep_for(std::chrono::milliseconds(200));continue;
         }
         std::shared_ptr<const Wardogs::Frame> seed;{std::lock_guard lock(stateMutex);seed=discovery;}
@@ -571,7 +574,17 @@ static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
             std::vector<Wardogs::Reader::Range> ranges;for(const auto a:mineAddresses)ranges.push_back({a,sizeof(Wardogs::Vector)});
             memory.Prefetch(ranges);
             changed|=indexer.RefreshMines([&](std::uint64_t a,Wardogs::Vector& v){return reader.Read(a,v);},
-                [&](std::uint64_t a){return reader.Ptr(a);},all);
+                [&](std::uint64_t actor,Wardogs::MineFields& f){
+                    return reader.Read(actor+O::ActorOwner,f.owner)&&reader.Read(actor+O::MinePreviewMarker,f.marker)&&reader.Read(actor+O::MinePreviewMarker+4,f.stage);},
+                all,&mineChecks);
+            for(const auto& c:mineChecks){
+                auto [it,isNew]=minesLogged.try_emplace(c.actor,c.state);
+                if(!isNew&&it->second==c.state)continue;
+                it->second=c.state;
+                Log("Projectiles: mine %llx %s, %.0f m away (owner %llx, marker %u/%u)",(unsigned long long)c.actor,
+                    c.state==Wardogs::MineState::Placed?"placed":"placement preview",(c.position-seed->local.position).Length()/100.,
+                    (unsigned long long)c.fields.owner,c.fields.marker,c.fields.stage);
+            }
          }}
         for(const auto& name:indexer.TakeUnmatched())Log("Projectiles: type '%s' looks like an explosive but is not marked",name.c_str());
         if(statusText.empty()&&indexer.NameLookups()==0&&started-arrayFoundAt>GraceSeconds){
@@ -584,6 +597,7 @@ static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
             auto count=[&](Wardogs::ProjectileKind k){return std::size_t(std::count_if(index.entries.begin(),index.entries.end(),[&](const auto& e){return e.kind==k;}));};
             Log("Projectiles: index %zu grenades, %zu shells, %zu mines",count(Wardogs::ProjectileKind::Grenade),count(Wardogs::ProjectileKind::MortarShell),count(Wardogs::ProjectileKind::Mine));
             publish(std::make_shared<const Wardogs::ProjectileIndex>(index));
+            std::erase_if(minesLogged,[&](const auto& m){return std::none_of(index.entries.begin(),index.entries.end(),[&](const auto& e){return e.actor==m.first;});});
         }
         if(started-lastBeat>=10){lastBeat=started;
             Log("Projectiles: %zu actors | %zu indexed | %zu type names read",actors.size(),indexer.Index().entries.size(),indexer.NameLookups());}
