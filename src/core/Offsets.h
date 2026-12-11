@@ -48,14 +48,17 @@ namespace Wardogs::Offsets {
     inline constexpr std::uint64_t WorldGameState = 0x01B0; // SDK 516586: UWorld.GameState (CppSDK\SDK\Engine_classes.hpp:12753)
     inline constexpr std::uint64_t WorldPersistentLevel = 0x0030; // live-verified 2026-11-14 via --find-actors: level actor TArray validated against 11/11 roster pawns
     inline constexpr std::uint64_t LevelActors = 0x00A0; // live-verified 2026-11-14 via --find-actors (2299 actors in-match)
-    // Grenade projectiles (pooled actors in the level list; class pointer is
-    // NOT stable across matches — detect behaviorally via the countdown).
-    inline constexpr std::uint64_t ProjectileFuseTime = 0x00FC; // live-verified 2026-11-14 via --watch-projectiles: float seconds-to-detonation, counts through 0 at the blast (twin timer at +0x104)
-    inline constexpr std::uint64_t ProjectileFuseTimeAlt = 0x0104; // live-verified 2026-11-14: second countdown float, same behavior
-    inline constexpr std::uint64_t ProjectilePositionA = 0x0108; // live-verified 2026-11-14: replicated position copy on the actor struct (flight tracked 46-60 m at 10 Hz)
-    inline constexpr std::uint64_t ProjectilePositionB = 0x0320; // live-verified 2026-11-14: second position copy
-    inline constexpr std::uint64_t ProjectilePositionC = 0x0500; // live-verified 2026-11-14 (first match's grenade type): position offset varies by grenade class — try all three
-    inline constexpr bool ProjectileOffsetsVerified = true;
+    // Grenade/mortar indicator (capture 2026-12-10, firing range, after that
+    // day's update; research/2026-12-10-projectile-capture.md). Throwables and
+    // mortar shells are new actors per throw/shot, identified by type name.
+    // Position: the root component's world transform (attached C4 keeps a fixed
+    // relative location; the world transform follows what it is stuck to).
+    inline constexpr std::uint64_t ProjectileWorldTransform = 0x0210; // live-verified 2026-12-10 via --watch-projectiles --classes --track: root+0x210 Transform equals the flight path of frag, C4 and BP_120x800mm_C; only valid candidate of 0x1D0/0x1E0/0x210
+    inline constexpr double ShellGravity = 980.;  // cm/s^2; live-fitted 2026-12-10 over three BP_120x800mm_C flights (90-599 m)
+    inline constexpr double ShellDrag = 4e-5;     // 1/cm, quadratic drag a=-k|v|v; live-fitted 2026-12-10 (landing replay error <=7 m at 10 s out)
+    inline constexpr std::uint64_t ActorOwner = 0x0160; // live 2026-12-10 (firing range, track dumps): null on a mine's placement preview (4/4), the placing player's object on every placed AT mine and claymore (8/8); repeated at +0x1A8
+    inline constexpr std::uint64_t MinePreviewMarker = 0x0348; // live 2026-12-10 (firing range, track dumps): u32 1 then u32 4 (+0x34C) on a mine's placement preview (4/4), 0 and 0 on every placed AT mine and claymore (8/8)
+    inline constexpr double PlayerFeetDrop = 60.; // cm from the local read position down to the ground; live 2026-12-10 (grenades at rest 57-63 cm below)
     inline constexpr std::uint64_t GameStatePlayerArray = 0x02D0; // SDK 516586: AGameStateBase.PlayerArray (CppSDK\SDK\Engine_classes.hpp:33337)
     inline constexpr std::uint64_t UObjectClass = 0x10;
     inline constexpr std::uint64_t PawnPlayerState = 0x02D8; // SDK 516586: APawn.PlayerState (CppSDK\SDK\Engine_classes.hpp:27833)

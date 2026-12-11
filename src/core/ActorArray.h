@@ -1,6 +1,6 @@
 #pragma once
 // Locates UWorld->PersistentLevel->Actors inside a captured world. Shared by
-// the overlay grenade sweep and the diagnostic actor/projectile modes.
+// the overlay's projectile index thread and the diagnostic actor/projectile modes.
 #include <array>
 #include <cstdint>
 #include <cstring>

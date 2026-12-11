@@ -62,6 +62,13 @@ static_assert(offsetof(Transform,scale)==0x40);
 struct Array { std::uint64_t data{}; std::int32_t count{}, capacity{}; };
 static_assert(sizeof(Array)==16);
 struct Camera { Vector location{},rotation{}; float fov{}; };
+// Grenade and mortar indicator (design 2026-12-10): what a capture carries.
+// Mine: placed AT mines and claymores; static once placed.
+enum class ProjectileKind : std::uint8_t {Grenade,MortarShell,Mine};
+// A projectile read this capture inside the plausibility distance.
+struct ActiveProjectile {std::uint64_t actor{};ProjectileKind kind{};Vector position{};};
+// Predicted landing of a mortar shell; secondsLeft > 0.
+struct ShellImpact {std::uint64_t actor{};Vector point{};double secondsLeft{};};
 // Construct once for a rendered frame; all points and segments share exactly
 // the same camera basis, viewport and focal length. No memory reads occur here.
 class ProjectionContext {
@@ -373,6 +380,10 @@ struct Frame {
     // Robust squad signal for matchmade squads, whose shared-Guid behaviour is
     // unverified; pre-made squads also match by Guid (Player.squad).
     std::vector<std::uint64_t> squadMemberStates;
+    // Grenades and mortar shells read this capture (index from the projectile
+    // thread), and mortar landing predictions made from them (motion thread).
+    std::vector<ActiveProjectile> projectiles;
+    std::vector<ShellImpact> shellImpacts;
 };
 // What the ESP will actually draw. Readers use it to skip poses and health for
 // players that would be filtered out anyway.
@@ -470,6 +481,9 @@ public:
         }
         return {};
     }
+    // Seconds a failed name read is not retried. The projectile index thread
+    // sets it short: a type it misses must be retried on its next pass.
+    double nameMissHold=30.;
     std::string Name(std::uint32_t id) {
         if(auto it=names_.find(id);it!=names_.end()) return it->second;
         if((id>>16)>8191) return {};
@@ -478,7 +492,7 @@ public:
         // after 30 s so a briefly unreadable pool page can't stick.
         const double now=std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
         if(auto miss=nameMisses_.find(id);miss!=nameMisses_.end()){
-            if(now-miss->second<30.) return {};
+            if(now-miss->second<nameMissHold) return {};
             nameMisses_.erase(miss);
         }
         // A discovered layout preference decodes first; the rest stay as

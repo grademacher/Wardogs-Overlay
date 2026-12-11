@@ -23,6 +23,7 @@
 #include "core/Console.h"
 #include "core/Dma.h"
 #include "overlay/MotionReader.h"
+#include "overlay/ShellTracker.h"
 #include "overlay/RawMotion.h"
 #include "overlay/ReadChannel.h"
 #include "overlay/EspBox.h"
@@ -39,11 +40,11 @@
 #include "imgui_impl_dx11.h"
 #include "FuserColors.h"
 using Microsoft::WRL::ComPtr;
-enum ColorSlot {BoxColor,BoneColor,DistanceColor,NameColor,IndicatorColor,DownedColor,HealthHigh,HealthMid,HealthLow,OutlineColor,ValueColor,WeaponOther,WeaponSMG,WeaponPistol,WeaponSniper,WeaponMarksman,WeaponAssault,WeaponLMG,WeaponShotgun,WeaponLauncher,MapLonestar,MapValkyra,MapManticore,MapUnknown,SnaplineColor,GrenadeColor,SquadColor,ColorCount};
-static const char* colorLabels[ColorCount]={"Box","Skeleton","Distance","Player names","Indicator","Downed players","Health - high","Health - medium","Health - low","Outline","Player value","Weapon - Other","Weapon - SMG","Weapon - Pistol","Weapon - Sniper","Weapon - Marksman","Weapon - Assault","Weapon - LMG","Weapon - Shotgun","Weapon - Launcher","Map - Lonestar","Map - Valkyra","Map - Manticore","Map - Unknown","Snaplines","Grenades","Squad"};
-static const wchar_t* colorKeys[ColorCount]={L"Box",L"Skeleton",L"Distance",L"Names",L"Indicator",L"Downed",L"HealthHigh",L"HealthMid",L"HealthLow",L"Outline",L"PlayerValue",L"WeaponOther",L"WeaponSMG",L"WeaponPistol",L"WeaponSniper",L"WeaponMarksman",L"WeaponAssault",L"WeaponLMG",L"WeaponShotgun",L"WeaponLauncher",L"MapLonestar",L"MapValkyra",L"MapManticore",L"MapUnknown",L"Snaplines",L"Grenades",L"Squad"};
+enum ColorSlot {BoxColor,BoneColor,DistanceColor,NameColor,IndicatorColor,DownedColor,HealthHigh,HealthMid,HealthLow,OutlineColor,ValueColor,WeaponOther,WeaponSMG,WeaponPistol,WeaponSniper,WeaponMarksman,WeaponAssault,WeaponLMG,WeaponShotgun,WeaponLauncher,MapLonestar,MapValkyra,MapManticore,MapUnknown,SnaplineColor,GrenadeColor,SquadColor,MortarColor,MineColor,ColorCount};
+static const char* colorLabels[ColorCount]={"Box","Skeleton","Distance","Player names","Indicator","Downed players","Health - high","Health - medium","Health - low","Outline","Player value","Weapon - Other","Weapon - SMG","Weapon - Pistol","Weapon - Sniper","Weapon - Marksman","Weapon - Assault","Weapon - LMG","Weapon - Shotgun","Weapon - Launcher","Map - Lonestar","Map - Valkyra","Map - Manticore","Map - Unknown","Snaplines","Grenades","Squad","Mortars","Mines"};
+static const wchar_t* colorKeys[ColorCount]={L"Box",L"Skeleton",L"Distance",L"Names",L"Indicator",L"Downed",L"HealthHigh",L"HealthMid",L"HealthLow",L"Outline",L"PlayerValue",L"WeaponOther",L"WeaponSMG",L"WeaponPistol",L"WeaponSniper",L"WeaponMarksman",L"WeaponAssault",L"WeaponLMG",L"WeaponShotgun",L"WeaponLauncher",L"MapLonestar",L"MapValkyra",L"MapManticore",L"MapUnknown",L"Snaplines",L"Grenades",L"Squad",L"Mortars",L"Mines"};
 struct Settings {
-    bool esp=true,box=true,skeleton=true,distance=true,team=true,downed=false,indicator=true,health=true,healthHideFull=false,grenades=true,grenadeRadar=true,visibilityTint=true;
+    bool esp=true,box=true,skeleton=true,distance=true,team=true,downed=false,indicator=true,health=true,healthHideFull=false,grenades=true,grenadeRadar=true,visibilityTint=true,mortars=true,mines=true;
     bool names=true,weapon=false,playerValue=false,blackBackground=true,map=false,compactLabels=false;
     bool radar=true,radarDowned=false,snaplines=false;
     bool skeletonArms=true,skeletonHands=true,skeletonFeet=false,skeletonHead=true;
@@ -53,12 +54,14 @@ struct Settings {
     int radarRange=200,radarSize=240,radarX=0,radarY=0,radarBlipBorder=2;
     int squadX=0,squadY=30;
     int range=1000,indicatorRange=300,mapRange=1000,snaplineFreeZone=200;
+    int grenadeRadius=40,mortarRadius=60,mineRadius=30; // meters (design 2026-12-10)
+    int grenadePointer=5; // meters; off-screen pointer to grenades this close, 0 = off (Garrett 2026-12-10)
     int espToggleKey=0x75; // VK_F6; polled on the TARGET PC via the win32kbase key-state array
     std::array<ImVec4,ColorCount> colors{{
         {.39f,.86f,1,1},{.39f,.86f,1,1},{1,1,1,1},{1,1,1,1},{.39f,.86f,1,1},{1,.72f,.25f,1},
         {.2f,.9f,.25f,1},{1,.85f,.1f,1},{1,.15f,.15f,1},FuserColors::Outline,
         {.35f,1,.55f,1},{1,1,1,1},{.25f,.85f,1,1},{1,.85f,.35f,1},{1,.35f,.5f,1},{.8f,.55f,1,1},{.4f,1,.5f,1},{1,.6f,.2f,1},{.9f,.5f,.8f,1},{1,.3f,.2f,1}, {.15f,.6f,1,1},{1,.2f,.2f,1},{.15f,.9f,.3f,1},{.7f,.7f,.7f,1},{.39f,.86f,1.f,.75f},{1,.55f,.15f,1},
-        {.25f,1,.55f,1}
+        {.25f,1,.55f,1},{1,.19f,.19f,1},{1,.85f,.2f,1}
     }};
 };
 static Settings settings;
@@ -84,9 +87,11 @@ static std::atomic<bool> mapRescan{false};
 static std::shared_ptr<const Wardogs::Frame> discovery;
 static double discoveryAt{},discoveryMs{};
 static std::string status="Starting DMA...";
-struct GrenadeBlip {Wardogs::Vector position;float fuse{};};
-static std::shared_ptr<const std::vector<GrenadeBlip>> grenadeView=std::make_shared<const std::vector<GrenadeBlip>>();
-static void GrenadeWorker(std::uint64_t base,std::stop_token stop);
+// Grenade/mortar indicator (design 2026-12-10): the index thread publishes
+// which actors are grenades and shells; the motion reader reads them per frame.
+static std::shared_ptr<const Wardogs::ProjectileIndex> projectileIndex;
+static std::string projectileStatus; // empty when healthy; shown in the menu
+static void ProjectileWorker(std::uint64_t base,std::stop_token stop);
 static Settings GetSettings(){std::lock_guard lock(stateMutex);return settings;}
 static void Status(std::string s){
     bool changed;{std::lock_guard lock(stateMutex);changed=status!=s;status=s;}
@@ -100,7 +105,7 @@ static void SettingsFile(bool save) {
     boolean(L"MMap",settings.map);boolean(L"BlackBackground",settings.blackBackground);boolean(L"Enabled",settings.esp);boolean(L"Box",settings.box);boolean(L"Skeleton",settings.skeleton);
     boolean(L"Distance",settings.distance);boolean(L"TeamCheck",settings.team);boolean(L"ShowDowned",settings.downed);
     boolean(L"Indicator",settings.indicator);boolean(L"HealthBar",settings.health);boolean(L"HealthBarHideFull",settings.healthHideFull);boolean(L"PlayerNames",settings.names);boolean(L"CurrentWeapon",settings.weapon);boolean(L"PlayerValue",settings.playerValue);boolean(L"VisibilityTint",settings.visibilityTint);
-    boolean(L"Grenades",settings.grenades);boolean(L"GrenadeRadar",settings.grenadeRadar);
+    boolean(L"Grenades",settings.grenades);boolean(L"GrenadeRadar",settings.grenadeRadar);boolean(L"Mortars",settings.mortars);boolean(L"Mines",settings.mines);
     boolean(L"Radar",settings.radar);boolean(L"RadarDowned",settings.radarDowned);boolean(L"CompactLabels",settings.compactLabels);boolean(L"Snaplines",settings.snaplines);
     boolean(L"SkeletonArms",settings.skeletonArms);boolean(L"SkeletonHands",settings.skeletonHands);boolean(L"SkeletonFeet",settings.skeletonFeet);boolean(L"SkeletonHead",settings.skeletonHead);
     boolean(L"Compass",settings.compass);boolean(L"SquadPanel",settings.squadPanel);boolean(L"SquadEsp",settings.squadEsp);boolean(L"SquadRadar",settings.squadRadar);boolean(L"RadarDownedLock",settings.radarDownedLock);boolean(L"Smoothing",settings.smoothing);boolean(L"StepFill",settings.stepFill);
@@ -126,6 +131,8 @@ static void SettingsFile(bool save) {
     number(L"RadarX",settings.radarX,0,100);number(L"RadarY",settings.radarY,0,100);
     number(L"SquadPanelX",settings.squadX,0,100);number(L"SquadPanelY",settings.squadY,0,100);
     number(L"EspToggleKey",settings.espToggleKey,0,255);
+    number(L"GrenadeRadius",settings.grenadeRadius,10,100);number(L"MortarRadius",settings.mortarRadius,10,150);number(L"MineRadius",settings.mineRadius,10,100);
+    number(L"GrenadePointer",settings.grenadePointer,0,20);
 }
 static void Discover(std::uint64_t base,std::stop_token stop) {
     Dma::transferThreadName="discovery";
@@ -292,8 +299,8 @@ static void Worker() {
         std::jthread mapThread([base](std::stop_token stop){
             try{MapWorker(base,stop);}catch(const std::exception& e){Log("Map reader stopped: %s",e.what());std::lock_guard lock(stateMutex);mapView={};mapStatus="Map reader error";}
         });
-        std::jthread grenadeThread([base](std::stop_token stop){
-            try{GrenadeWorker(base,stop);}catch(const std::exception& e){Log("Grenade reader stopped: %s",e.what());}
+        std::jthread projectileThread([base](std::stop_token stop){
+            try{ProjectileWorker(base,stop);}catch(const std::exception& e){Log("Projectile reader stopped: %s",e.what());}
         });
         std::jthread keyThread([pid](std::stop_token stop){
             try{KeyWorker(pid,stop);}catch(const std::exception& e){Log("Hotkey reader stopped: %s",e.what());}
@@ -337,6 +344,12 @@ static void Worker() {
                 }
                 return true;
             };
+            Wardogs::ShellTracker shells;
+            // Per-projectile log (live check): first sighting, a shell's
+            // prediction every 0.5 s, and the end (a shell's last position
+            // against its last prediction = the impact error).
+            struct Seen {Wardogs::ProjectileKind kind{};double first{},lastPrediction{-1};Wardogs::Vector last{},predicted{};bool hasPrediction{};double secondsLeft{};};
+            std::unordered_map<std::uint64_t,Seen> seenProjectiles;
             while(running){
                 const auto trigger=readChannel.WaitTrigger(.1);
                 if(!trigger){if(!housekeeping())break;continue;}
@@ -346,8 +359,8 @@ static void Worker() {
                     if(!housekeeping())break;
                     continue;
                 }
-                std::shared_ptr<const Wardogs::Frame> seed;double age{},cost{};
-                {std::lock_guard lock(stateMutex);seed=discovery;age=Seconds()-discoveryAt;cost=discoveryMs;}
+                std::shared_ptr<const Wardogs::Frame> seed;double age{},cost{};std::shared_ptr<const Wardogs::ProjectileIndex> projectiles;
+                {std::lock_guard lock(stateMutex);seed=discovery;age=Seconds()-discoveryAt;cost=discoveryMs;projectiles=projectileIndex;}
                 memory.Clear();Wardogs::Frame frame;
                 // Game clock read just before and after the scatter: did the read
                 // cross a game frame change? Informational only, so sampled on
@@ -358,8 +371,41 @@ static void Worker() {
                 // current world, pawn identities, life tags and positions each read.
                 const bool rosterOverdue=seed&&seed->valid&&age>=Wardogs::DiscoveryBudgetMs(cost)/1000.;
                 const auto readStart=Clock::now();
-                if(seed&&seed->valid)frame=reader.Capture(*seed,MakePolicy(opts));
+                if(seed&&seed->valid)frame=reader.Capture(*seed,MakePolicy(opts),opts.esp&&(opts.grenades||opts.mortars||opts.mines)?projectiles.get():nullptr,
+                    Wardogs::ProjectileKindMask(opts.grenades,opts.mortars,opts.mines));
                 const double readMs=std::chrono::duration<double,std::milli>(Clock::now()-readStart).count();
+                // Mortar landing predictions, timed on the scatter sample time
+                // and aimed at the ground under the player (design 2026-12-10).
+                if(frame.resetVisual)shells.Clear(); // world change or local respawn: tracks are stale
+                if(frame.valid&&opts.esp&&opts.mortars)
+                    frame.shellImpacts=shells.Update(frame.projectiles,frame.captureTime>0?frame.captureTime:Seconds(),frame.local.position.z-Wardogs::Offsets::PlayerFeetDrop);
+                else shells.Clear();
+                if(frame.valid){
+                    const auto at=frame.captureTime>0?frame.captureTime:Seconds();
+                    auto meters=[&](Wardogs::Vector p){return (p-frame.local.position).Length()/100.;};
+                    for(const auto& p:frame.projectiles){
+                        auto [it,isNew]=seenProjectiles.try_emplace(p.actor);
+                        if(isNew){it->second.kind=p.kind;it->second.first=at;
+                            Log("Projectile %llx: %s first seen %.0f m away",(unsigned long long)p.actor,p.kind==Wardogs::ProjectileKind::MortarShell?"shell":p.kind==Wardogs::ProjectileKind::Mine?"mine":"grenade",meters(p.position));}
+                        it->second.last=p.position;
+                    }
+                    for(const auto& i:frame.shellImpacts){
+                        auto it=seenProjectiles.find(i.actor);if(it==seenProjectiles.end())continue;
+                        it->second.predicted=i.point;it->second.hasPrediction=true;it->second.secondsLeft=i.secondsLeft;
+                        if(at-it->second.lastPrediction>=.5){it->second.lastPrediction=at;
+                            Log("Projectile %llx: shell landing predicted %.0f m from you in %.1f s",(unsigned long long)i.actor,std::hypot(i.point.x-frame.local.position.x,i.point.y-frame.local.position.y)/100.,i.secondsLeft);}
+                    }
+                    for(auto it=seenProjectiles.begin();it!=seenProjectiles.end();){
+                        const bool present=std::any_of(frame.projectiles.begin(),frame.projectiles.end(),[&](const auto& p){return p.actor==it->first;});
+                        if(present){++it;continue;}
+                        const auto& e=it->second;
+                        if(e.kind==Wardogs::ProjectileKind::MortarShell)
+                            Log("Projectile %llx: shell gone after %.1f s, last seen %.0f m from you%s",(unsigned long long)it->first,at-e.first,meters(e.last),
+                                e.hasPrediction?(" | last prediction "+std::to_string(int(std::lround(std::hypot(e.predicted.x-e.last.x,e.predicted.y-e.last.y)/100.)))+" m from its last position, "+std::to_string(e.secondsLeft).substr(0,4)+" s before").c_str():" | never predicted");
+                        else Log(e.kind==Wardogs::ProjectileKind::Mine?"Projectile %llx: mine gone after %.1f s, last seen %.0f m from you":"Projectile %llx: grenade gone after %.1f s, last seen %.0f m from you",(unsigned long long)it->first,at-e.first,meters(e.last));
+                        it=seenProjectiles.erase(it);
+                    }
+                }
                 const auto now=Seconds();
                 if(seed&&seed->valid&&motionStatus!=frame.status){motionStatus=frame.status;Log("Motion: %s",motionStatus.c_str());}
                 if((rosterOverdue||frame.resetVisual||frame.identityRejects||frame.lifeRejects)&&now-lastRescan>=2){rescan=true;lastRescan=now;}
@@ -460,194 +506,124 @@ static void Worker() {
         Dma::Transfer(true,[&]{Dma::pid=0;});
     }
 }
-// Live grenade warning thread: continuously sweeps the level actor array for
-// the behavioral grenade signature captured 2026-11-14 — a fuse float at
-// actor+0xFC in (0, 15] s that decreases between sweeps, with a valid
-// position copy (+0x108, fallback +0x320) within 80 m of the operator. No
-// class dependency, so it catches enemy grenades too. Confirmed grenades are
-// refreshed every 100 ms tick and dropped on blast (fuse < -2), pool-snap
-// (>100 m jump), or a stalled countdown. Full sweep ~1 s at 10 Hz; one 0x330
-// read per actor per sweep, so the DMA budget stays small.
-static void GrenadeWorker(std::uint64_t base,std::stop_token stop){
-    Dma::transferThreadName="grenade";
+// Projectile index thread (design 2026-12-10; replaces the behavioral fuse
+// sweep). Since the 2026-12-10 game update every grenade, Molotov, C4 and
+// mortar shell is a new actor in the level list, removed when it goes off.
+// Every 100 ms this re-reads the list (one array read), looks up the type of
+// each actor not seen before (one batched read) and each new type's name
+// once, and publishes the matching actors with their root components. The
+// motion reader reads their positions in its per-frame batch.
+static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
+    Dma::transferThreadName="projectiles";
     Dma::FrameMemory memory;
     Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
         [&](const auto& ranges){memory.Prefetch(ranges);});
+    reader.nameMissHold=0.5; // capture 2026-12-10: a placed claymore's type name missed one run in two
     namespace O=Wardogs::Offsets;
-    std::uint64_t level=0;std::size_t arrayOffset=0;int listMisses=0,rejTwin=0,rejGap=0;double lastBeat=0;
-    std::vector<std::uint64_t> actors;double lastList=0;std::size_t cursor=0;
-    struct Track {Wardogs::Vector pos{};float fuse{};double updated{};std::uint64_t posOff{};double lastTraj{};int zeroReads{};std::string className;};
-    std::unordered_map<std::uint64_t,Track> live;
-    struct Cand {float f1{},f2{};double when{};bool twin{};};
-    std::unordered_map<std::uint64_t,Cand> candidates;
-    bool f8Held=false;
+    constexpr double ListInterval=0.1,GraceSeconds=20,MineRefresh=2;double lastMineRefresh=0;
+    Wardogs::ProjectileIndexer indexer;
+    std::uint64_t world=0,level=0,newLevel=0;std::size_t levelOffset=0,arrayOffset=0;int listMisses=0;
+    double arrayFoundAt=0,lastBeat=0;std::string statusText;
+    auto publish=[&](std::shared_ptr<const Wardogs::ProjectileIndex> index){
+        std::lock_guard lock(stateMutex);projectileIndex=std::move(index);projectileStatus=statusText;};
+    std::vector<std::uint64_t> actors;
+    // Each mine's owner and preview marker, logged once per state (live check
+    // that enemy mines read as placed; firing range 2026-12-10 only saw ours).
+    std::unordered_map<std::uint64_t,Wardogs::MineState> minesLogged;std::vector<Wardogs::MineCheck> mineChecks;
     while(running&&!stop.stop_requested()){
-        const bool f8=(GetAsyncKeyState(VK_F8)&0x8000)!=0;
-        if(f8&&!f8Held)Log("Grenades: MARK throw at t=%.1f",Seconds());
-        f8Held=f8;
         const auto opts=GetSettings();
-        if(!opts.esp||!opts.grenades){
-            {std::lock_guard lock(stateMutex);grenadeView=std::make_shared<const std::vector<GrenadeBlip>>();}
+        if(!opts.esp||(!opts.grenades&&!opts.mortars&&!opts.mines)){
+            level=0;indexer.Reset();minesLogged.clear();statusText.clear();publish(nullptr);
             std::this_thread::sleep_for(std::chrono::milliseconds(200));continue;
         }
         std::shared_ptr<const Wardogs::Frame> seed;{std::lock_guard lock(stateMutex);seed=discovery;}
         if(!seed||!seed->valid){std::this_thread::sleep_for(std::chrono::milliseconds(300));continue;}
-        const Wardogs::Vector localPos=seed->local.position;
-        const double now=Seconds();memory.Clear();
-        if(!level){
+        const double started=Seconds();memory.Clear();
+        if(!level||seed->world!=world){
             std::vector<std::uint64_t> pawns;
             for(const auto& p:seed->players)if(p.pawn)pawns.push_back(p.pawn);
-            const auto world=reader.Ptr(base+O::GWorld);
-            const auto path=FindActorArray(reader,world,pawns);
-            if(path.pawnHits<3){std::this_thread::sleep_for(std::chrono::milliseconds(1000));continue;}
-            level=reader.Ptr(world+path.levelOffset);arrayOffset=path.arrayOffset;
-            Log("Grenades: actor array live (World+0x%02zX/level+0x%02zX, %d actors).",path.levelOffset,path.arrayOffset,path.count);
+            if(seed->local.pawn)pawns.push_back(seed->local.pawn);
+            // The firing range has only the local pawn; a match has many.
+            const int needHits=std::min<int>(3,int(pawns.size()));
+            const auto path=FindActorArray(reader,seed->world,pawns);
+            if(needHits<1||path.pawnHits<needHits){std::this_thread::sleep_for(std::chrono::milliseconds(1000));continue;}
+            level=reader.Ptr(seed->world+path.levelOffset);levelOffset=path.levelOffset;arrayOffset=path.arrayOffset;world=seed->world;
+            arrayFoundAt=started;statusText.clear();listMisses=0;
+            Log("Projectiles: actor array live (World+0x%02zX/level+0x%02zX, %d actors).",path.levelOffset,path.arrayOffset,path.count);
         }
-        if(now-lastList>=2){
-            lastList=now;
-            Wardogs::Array arr{};std::vector<std::uint64_t> entries;
-            if(level&&reader.Read(level+arrayOffset,arr)&&Wardogs::Pointer(arr.data)&&arr.count>0&&arr.count<100000){
-                const int take=std::min(arr.count,20000);entries.resize(take);
-                if(!reader.ReadRaw(arr.data,entries.data(),take*8))entries.clear();
+        // A new match can reuse the world's address; its level (and type
+        // objects) are new, so the type cache must not carry over. The new
+        // level must read the same twice in a row (one torn read resets nothing).
+        if(const auto now=reader.Ptr(world+levelOffset);now&&now!=level){
+            if(now==newLevel){
+                Log("Projectiles: level changed under the same world (new match) - index rebuilt.");
+                level=0;newLevel=0;indexer.Reset();minesLogged.clear();publish(nullptr);continue;
             }
-            if(entries.empty()){
-                if(++listMisses>=2){level=0;actors.clear();live.clear();candidates.clear();}
-            }else{
-                listMisses=0;actors.clear();
-                for(const auto a:entries)if(a)actors.push_back(a);
-                if(cursor>=actors.size())cursor=0; // keep position: a reset here stranded the back half of the table (sweep takes ~4 s under DMA contention, refresh is 2 s)
+            newLevel=now;
+        }else newLevel=0;
+        Wardogs::Array arr{};actors.clear();
+        if(level&&reader.Read(level+arrayOffset,arr)&&Wardogs::Pointer(arr.data)&&arr.count>0&&arr.count<100000){
+            const int take=arr.count;actors.resize(take); // count checked < 100000 above
+            if(!reader.ReadRaw(arr.data,actors.data(),take*8))actors.clear();
+        }
+        if(actors.empty()){
+            if(++listMisses>=5){level=0;indexer.Reset();publish(nullptr);}
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));continue;
+        }
+        listMisses=0;std::erase(actors,0ull);
+        const auto fresh=indexer.Unseen(actors);
+        {   // New actors' types, and indexed actors' types and roots (re-checked each pass).
+            std::vector<Wardogs::Reader::Range> ranges;ranges.reserve(fresh.size()+2*indexer.Index().entries.size());
+            for(const auto a:fresh)ranges.push_back({a+O::UObjectClass,8});
+            for(const auto& e:indexer.Index().entries){ranges.push_back({e.actor+O::UObjectClass,8});ranges.push_back({e.actor+O::ActorRootComponent,8});}
+            if(!ranges.empty())memory.Prefetch(ranges);
+        }
+        bool changed=indexer.Update(world,actors,
+            [&](std::uint64_t a){return reader.Ptr(a+O::UObjectClass);},
+            [&](std::uint64_t a){return reader.Ptr(a+O::ActorRootComponent);},
+            [&](std::uint64_t type){std::uint32_t id{};return reader.Read(type+0x18,id)&&id?reader.Name(id):std::string{};});
+        // Mines don't move once placed: read new ones now, all every 2 s.
+        {const bool all=started-lastMineRefresh>=MineRefresh;if(all)lastMineRefresh=started;
+         std::vector<std::uint64_t> mineAddresses;indexer.MineAddresses(all,mineAddresses);
+         if(!mineAddresses.empty()){
+            std::vector<Wardogs::Reader::Range> ranges;for(const auto a:mineAddresses)ranges.push_back({a,sizeof(Wardogs::Vector)});
+            memory.Prefetch(ranges);
+            changed|=indexer.RefreshMines([&](std::uint64_t a,Wardogs::Vector& v){return reader.Read(a,v);},
+                [&](std::uint64_t actor,Wardogs::MineFields& f){
+                    return reader.Read(actor+O::ActorOwner,f.owner)&&reader.Read(actor+O::MinePreviewMarker,f.marker)&&reader.Read(actor+O::MinePreviewMarker+4,f.stage);},
+                all,&mineChecks);
+            for(const auto& c:mineChecks){
+                auto [it,isNew]=minesLogged.try_emplace(c.actor,c.state);
+                if(!isNew&&it->second==c.state)continue;
+                it->second=c.state;
+                Log("Projectiles: mine %llx %s, %.0f m away (owner %llx, marker %u/%u)",(unsigned long long)c.actor,
+                    c.state==Wardogs::MineState::Placed?"placed":"placement preview",(c.position-seed->local.position).Length()/100.,
+                    (unsigned long long)c.fields.owner,c.fields.marker,c.fields.stage);
             }
+         }}
+        for(const auto& name:indexer.TakeUnmatched())Log("Projectiles: type '%s' looks like an explosive but is not marked",name.c_str());
+        if(!statusText.empty()&&indexer.NameLookups()>0){ // names readable again
+            Log("Projectiles: type names readable again - warnings back on.");
+            statusText.clear();changed=true;
         }
-        if(actors.empty()){std::this_thread::sleep_for(std::chrono::milliseconds(500));continue;}
-        // Recheck pending candidates EVERY tick: a grenade fuse is 4-6 s and a
-        // full sweep is ~2-4 s, so waiting for the next sweep to confirm meant
-        // the grenade had usually detonated (live log 17:12: both real grenades
-        // were sighted once, then exploded unconfirmed). A handful of small
-        // reads per tick is cheap; confirmation lands ~0.3 s after discovery.
-        for(auto it=candidates.begin();it!=candidates.end();){
-            const auto a=it->first;const auto& c=it->second;
-            std::array<std::uint8_t,0x30> buf{};
-            if(!reader.ReadRaw(a+0xF0,buf.data(),buf.size())){++it;continue;}
-            float f1,f2;
-            std::memcpy(&f1,buf.data()+(O::ProjectileFuseTime-0xF0),sizeof(f1));
-            std::memcpy(&f2,buf.data()+(O::ProjectileFuseTimeAlt-0xF0),sizeof(f2));
-            const bool ok1=std::isfinite(f1)&&f1>0.05f&&f1<=15,ok2=std::isfinite(f2)&&f2>0.05f&&f2<=15;
-            if(!ok1){it=candidates.erase(it);continue;} // detonated or left range before confirming
-            const double dt=now-c.when;
-            const double r1=dt>0.01?(c.f1-f1)/dt:0,r2=dt>0.01?(c.f2-f2)/dt:0;
-            const bool confirmed=dt>=0.25&&(c.f1-f1)>=0.2&&(c.twin&&ok2
-                ?(r1>0.5&&r1<1.6&&r2>0.5&&r2<1.6)
-                :(r1>0.7&&r1<1.6));
-            if(confirmed){
-                // Position offset varies by grenade class (+0x108/+0x320 on one
-                // type, +0x500 on another — live 2026-11-14). Try all known
-                // offsets and keep whichever lands near the operator.
-                constexpr std::uint64_t posOffsets[]={O::ProjectilePositionA,O::ProjectilePositionB,O::ProjectilePositionC};
-                std::array<std::uint8_t,0x530> full{};
-                const bool got=reader.ReadRaw(a,full.data(),full.size());
-                Wardogs::Vector pos{};std::uint64_t posOff=0;double best=1e9;
-                if(got)for(const auto off:posOffsets){
-                    Wardogs::Vector p;std::memcpy(&p,full.data()+off,sizeof(p));
-                    if(!p.Valid()||(p.x==0&&p.y==0&&p.z==0))continue; // 0,0,0 = uninitialized field, not a position
-                    const double d=(p-localPos).Length()/100.;
-                    if(d<best){best=d;pos=p;posOff=off;}
-                }
-                if(posOff&&best<=120){
-                    // Grenade/mortar discrimination (2026-11-19): decode the
-                    // projectile's class name once at confirmation (cached,
-                    // discovery-class cost) and log it — the label split lands
-                    // after we see real frag vs mortar class names live.
-                    std::string cname;
-                    if(const auto klass=reader.Ptr(a+O::UObjectClass)){
-                        std::uint32_t cid{};
-                        if(reader.Read(klass+0x18,cid)&&cid)cname=reader.Name(cid);
-                    }
-                    Log("Grenades: LIVE 0x%llX fuse %.1f at %.0f m (pos +0x%02llX, class '%s')",static_cast<unsigned long long>(a),f1,best,static_cast<unsigned long long>(posOff),cname.c_str());
-                    live[a]={pos,f1,now,posOff,0,0,cname};}
-                else{
-                    Log("Grenades: confirmed but no near position (valid=%d)",got?1:0);
-                    if(got)for(const auto off:posOffsets){
-                        Wardogs::Vector p;std::memcpy(&p,full.data()+off,sizeof(p));
-                        Log("  +0x%02llX: %.0f,%.0f,%.0f %s",static_cast<unsigned long long>(off),p.x,p.y,p.z,p.Valid()?"valid":"invalid");
-                    }
-                    Log("  you at %.0f,%.0f,%.0f",localPos.x,localPos.y,localPos.z);
-                }
-                it=candidates.erase(it);continue;
-            }
-            if(dt>4){Log("Grenades: candidate 0x%llX dropped (rates %.2f/%.2f twin=%d)",static_cast<unsigned long long>(a),r1,r2,c.twin?1:0);it=candidates.erase(it);continue;}
-            ++it;
+        if(statusText.empty()&&indexer.NameLookups()==0&&started-arrayFoundAt>GraceSeconds){
+            statusText="Projectile types unreadable";
+            Log("Projectiles: no type names readable after %.0f s - grenade and mortar warnings unavailable.",GraceSeconds);
+            publish(nullptr);
         }
-        // Batch-prefetch the chunk's fuse pages in one scatter pass; per-actor
-        // reads afterwards are cache hits. (Individual reads each triggered a
-        // scatter round trip, stretching the full sweep to 5-10 s in testing —
-        // thrown grenades expired before their chunk came up.)
-        const std::size_t chunk=actors.size()/10+1;
-        std::vector<std::uint64_t> chunkActors;chunkActors.reserve(chunk);
-        std::vector<Wardogs::Reader::Range> ranges;ranges.reserve(chunk);
-        for(std::size_t n=0;n<chunk;++n){
-            if(cursor>=actors.size())cursor=0;
-            const auto a=actors[cursor++];
-            if(live.count(a)||candidates.count(a))continue;
-            chunkActors.push_back(a);
-            ranges.push_back({a+0xF0,0x30}); // fuse pair +0xFC/+0x104 with margin
+        if(changed&&statusText.empty()){
+            const auto& index=indexer.Index();
+            auto count=[&](Wardogs::ProjectileKind k){return std::size_t(std::count_if(index.entries.begin(),index.entries.end(),[&](const auto& e){return e.kind==k;}));};
+            Log("Projectiles: index %zu grenades, %zu shells, %zu mines",count(Wardogs::ProjectileKind::Grenade),count(Wardogs::ProjectileKind::MortarShell),count(Wardogs::ProjectileKind::Mine));
+            publish(std::make_shared<const Wardogs::ProjectileIndex>(index));
+            std::erase_if(minesLogged,[&](const auto& m){return std::none_of(index.entries.begin(),index.entries.end(),[&](const auto& e){return e.actor==m.first;});});
         }
-        memory.Prefetch(ranges);
-        for(const auto a:chunkActors){
-            std::array<std::uint8_t,0x30> buf{};
-            if(!reader.ReadRaw(a+0xF0,buf.data(),buf.size()))continue;
-            float f1,f2;
-            std::memcpy(&f1,buf.data()+(O::ProjectileFuseTime-0xF0),sizeof(f1));
-            std::memcpy(&f2,buf.data()+(O::ProjectileFuseTimeAlt-0xF0),sizeof(f2));
-            const bool ok1=std::isfinite(f1)&&f1>0.05f&&f1<=15,ok2=std::isfinite(f2)&&f2>0.05f&&f2<=15;
-            if(ok1&&!ok2)++rejTwin;else if(ok1&&ok2&&std::fabs(f1-f2)>3)++rejGap;
-            // Primary fuse +0xFC is the signature; the +0x104 twin corroborates
-            // when valid, but is NOT required — the 17:04 live session showed
-            // this match's grenade type counting on +0xFC alone (twin gate
-            // rejected every real grenade). Slow-drift decoys still fail the
-            // countdown-rate window at recheck time.
-            if(!ok1||(ok2&&std::fabs(f1-f2)>3))continue;
-            if(candidates.size()>64)candidates.clear();
-            candidates[a]={f1,f2,now,ok2};
-            Log("Grenades: candidate 0x%llX f1=%.2f f2=%.2f",static_cast<unsigned long long>(a),f1,f2);
-        }
-        for(auto it=live.begin();it!=live.end();){
-            auto& t=it->second;
-            std::array<std::uint8_t,0x530> buf{};
-            float fuse=std::numeric_limits<float>::quiet_NaN();Wardogs::Vector pos{};
-            if(reader.ReadRaw(it->first,buf.data(),buf.size())){
-                std::memcpy(&fuse,buf.data()+O::ProjectileFuseTime,sizeof(fuse));
-                std::memcpy(&pos,buf.data()+t.posOff,sizeof(pos));
-            }
-            const bool blast=!std::isfinite(fuse)||fuse<-2.f;
-            const bool zeroPos=pos.x==0&&pos.y==0&&pos.z==0;
-            t.zeroReads=zeroPos?t.zeroReads+1:0;
-            const bool snapped=!zeroPos&&pos.Valid()&&(pos-t.pos).Length()/100.>100;
-            // zeroReads: real grenades never blank their position mid-flight;
-            // recurring system-timer decoys flip to 0,0,0 right after confirming
-            if(blast||snapped||now-t.updated>3||t.zeroReads>=5){
-                Log("Grenades: drop 0x%llX (%s, fuse %.1f)",static_cast<unsigned long long>(it->first),
-                    blast?"blast":snapped?"pool-snap":t.zeroReads>=5?"position-blanked":"stalled",fuse);
-                it=live.erase(it);continue;
-            }
-            if(pos.Valid()&&!zeroPos)t.pos=pos;
-            if(fuse<t.fuse)t.updated=now;
-            t.fuse=fuse;
-            if(now-t.lastTraj>=0.5){t.lastTraj=now;
-                Log("  nade traj 0x%llX (%s): %.0f,%.0f,%.0f fuse %.1f | %.0f m from you",static_cast<unsigned long long>(it->first),
-                    t.className.c_str(),t.pos.x,t.pos.y,t.pos.z,t.fuse,(t.pos-localPos).Length()/100.);}
-            ++it;
-        }
-        auto out=std::make_shared<std::vector<GrenadeBlip>>();
-        out->reserve(live.size());
-        for(const auto& [a,t]:live)out->push_back({t.pos,t.fuse});
-        {std::lock_guard lock(stateMutex);grenadeView=std::move(out);}
-        if(now-lastBeat>=10){lastBeat=now;
-            Log("Grenades: %zu actors | %zu candidates | %zu live | twin-rejects %d | gap-rejects %d",
-                actors.size(),candidates.size(),live.size(),rejTwin,rejGap);
-            rejTwin=rejGap=0;}
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if(started-lastBeat>=10){lastBeat=started;
+            Log("Projectiles: %zu actors | %zu indexed | %zu type names read",actors.size(),indexer.Index().entries.size(),indexer.NameLookups());}
+        const double spent=Seconds()-started;
+        if(spent<ListInterval)std::this_thread::sleep_for(std::chrono::duration<double>(ListInterval-spent));
     }
-    {std::lock_guard lock(stateMutex);grenadeView=std::make_shared<const std::vector<GrenadeBlip>>();}
+    statusText.clear();publish(nullptr);
 }
 static ComPtr<ID3D11Device> device;
 static ComPtr<ID3D11DeviceContext> context;
@@ -975,23 +951,69 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
         }
 
     }
-    if(opts.grenades){
-        std::shared_ptr<const std::vector<GrenadeBlip>> nades;{std::lock_guard lock(stateMutex);nades=grenadeView;}
-        for(const auto& n:*nades){
-            double x{},y{};
-            if(!projection.Project(n.position,x,y))continue;
-            if(x<-30||x>width+30||y<-30||y>height+30)continue;
-            const ImVec2 c{float(x),float(y)};
-            const auto fill=PackedColor(opts.colors[GrenadeColor]);
-            const auto outline=PackedColor(opts.colors[OutlineColor]);
-            const bool danger=n.fuse>0.f&&n.fuse<2.5f;
-            const float r=(danger?9.f:7.f)*scale;
+    // Grenade and mortar indicator (design 2026-12-10). Grenades: a dot on the
+    // grenade with its distance. Mortar shells: a dot on the ground where the
+    // shell is predicted to land, with seconds until impact.
+    {const auto grenadeFill=PackedColor(opts.colors[GrenadeColor]),mortar=PackedColor(opts.colors[MortarColor]),outline=PackedColor(opts.colors[OutlineColor]);
+     auto onScreen=[&](double x,double y){return x>=-30&&x<=width+30&&y>=-30&&y<=height+30;};
+     const auto mineFill=PackedColor(opts.colors[MineColor]);
+     for(const auto& n:frame.projectiles){
+        const bool mine=n.kind==Wardogs::ProjectileKind::Mine;
+        if(mine?!opts.mines:(n.kind!=Wardogs::ProjectileKind::Grenade||!opts.grenades))continue;
+        const double meters=(n.position-frame.local.position).Length()/100.;
+        if(meters>std::max(mine?opts.mineRadius:opts.grenadeRadius,mine?0:opts.grenadePointer))continue;
+        double x{},y{};
+        const bool visible=projection.Project(n.position,x,y)&&onScreen(x,y);
+        const auto mark=Wardogs::ChooseGrenadeMark(mine,meters,visible,mine?opts.mineRadius:opts.grenadeRadius,opts.grenadePointer);
+        if(mark==Wardogs::GrenadeMark::None)continue;
+        if(mark==Wardogs::GrenadeMark::Pointer){
+            // Off-screen pointer: a grenade landing beside or behind the
+            // player gets an arrow on a ring around the crosshair, inside the
+            // player arrows' ring.
+            double dx{},dy{};
+            if(!Wardogs::OffscreenDirection(frame.camera,n.position,dx,dy))continue;
+            const float ux=float(dx),uy=float(dy),ring=std::min(width,height)*.2f;
+            const ImVec2 c{width*.5f+ux*ring,height*.5f+uy*ring};
+            const ImVec2 tip{c.x+ux*16*scale,c.y+uy*16*scale};
+            const ImVec2 baseA{c.x-ux*11*scale-uy*10*scale,c.y-uy*11*scale+ux*10*scale};
+            const ImVec2 baseB{c.x-ux*11*scale+uy*10*scale,c.y-uy*11*scale-ux*10*scale};
+            draw->AddTriangleFilled(tip,baseA,baseB,grenadeFill);
+            draw->AddTriangle(tip,baseA,baseB,outline,2.f*scale);
+            char label[16];std::snprintf(label,sizeof(label),"%d m",int(std::lround(meters)));
+            const ImVec2 at{c.x-ux*(labelSize+8.f*scale),c.y-uy*(labelSize+8.f*scale)-labelSize*.5f};
+            ClearLabel(draw,at,label,grenadeFill,outline,labelSize,compact);
+            continue;
+        }
+        const ImVec2 c{float(x),float(y)};const float r=7.f*scale;
+        const auto fill=mine?mineFill:grenadeFill;
+        if(mine){ // diamond, so a mine reads differently from a grenade
+            draw->AddQuadFilled({c.x,c.y-r-scale},{c.x+r+scale,c.y},{c.x,c.y+r+scale},{c.x-r-scale,c.y},outline);
+            draw->AddQuadFilled({c.x,c.y-r+scale},{c.x+r-scale,c.y},{c.x,c.y+r-scale},{c.x-r+scale,c.y},fill);
+        }else{
             draw->AddCircleFilled(c,r,outline,24);
             draw->AddCircleFilled(c,r-2.f*scale,fill,24);
-            char label[16];std::snprintf(label,sizeof(label),"%.1f",std::max(0.f,n.fuse));
-            ClearLabel(draw,{c.x,c.y-r-labelSize-4.f*scale},label,fill,outline,labelSize,compact);
         }
-    }
+        char label[16];std::snprintf(label,sizeof(label),"%d m",int(std::lround(meters)));
+        ClearLabel(draw,{c.x,c.y-r-labelSize-4.f*scale},label,fill,outline,labelSize,compact);
+     }
+     if(opts.mortars)for(const auto& impact:frame.shellImpacts){
+        const Wardogs::Vector d=impact.point-frame.local.position;
+        if(std::hypot(d.x,d.y)/100.>opts.mortarRadius)continue;
+        double x{},y{};
+        if(!projection.Project(impact.point,x,y)||!onScreen(x,y)){
+            // Landing on or right beside the player: the centre is out of view,
+            // so the countdown goes under the crosshair instead.
+            if(std::hypot(d.x,d.y)>1000)continue;
+            const std::string label="MORTAR "+Wardogs::MortarLabel(impact.secondsLeft,std::hypot(d.x,d.y)/100.);
+            ClearLabel(draw,{width*.5f,height*.5f+60.f*scale},label.c_str(),mortar,outline,labelSize,compact);
+            continue;
+        }
+        // Landing mark only (Garrett 2026-12-10: the 5 m ground ring is not needed).
+        draw->AddCircleFilled({float(x),float(y)},5.f*scale,outline,16);
+        draw->AddCircleFilled({float(x),float(y)},3.5f*scale,mortar,16);
+        const std::string label=Wardogs::MortarLabel(impact.secondsLeft,std::hypot(d.x,d.y)/100.);
+        ClearLabel(draw,{float(x),float(y)-labelSize-6.f*scale},label.c_str(),mortar,outline,labelSize,compact);
+     }}
     recentLabelPlayers=labelPlayers;
 }
 // Radar position is a percentage of the free screen area (0/0 = top-left,
@@ -1128,12 +1150,23 @@ static void DrawRadar(const Wardogs::Frame* frame,const Settings& opts,float wid
             // just grows the dot (live feedback 2026-11-17).
             draw->AddCircleFilled(point,3.5f+float(opts.radarBlipBorder),player.downed?PackedColor(opts.colors[DownedColor]):squad?PackedColor(opts.colors[SquadColor]):IM_COL32(255,95,105,255),16);
         }
-        if(opts.grenades&&opts.grenadeRadar){
-            std::shared_ptr<const std::vector<GrenadeBlip>> nades;{std::lock_guard lock(stateMutex);nades=grenadeView;}
-            for(const auto& n:*nades){
+        if(opts.esp&&opts.grenadeRadar){
+            for(const auto& n:frame->projectiles){
+                const bool mine=n.kind==Wardogs::ProjectileKind::Mine;
+                if(mine?!opts.mines:(n.kind!=Wardogs::ProjectileKind::Grenade||!opts.grenades))continue;
+                if((n.position-frame->local.position).Length()/100.>(mine?opts.mineRadius:opts.grenadeRadius))continue;
                 double x{},y{};if(!projection.Project(n.position,x,y))continue;
                 const ImVec2 point{center.x+float(x)*plotRadius,center.y+float(y)*plotRadius};
-                draw->AddCircleFilled(point,3.f+float(opts.radarBlipBorder),PackedColor(opts.colors[GrenadeColor]),12);
+                const float r=3.f+float(opts.radarBlipBorder);
+                if(mine)draw->AddQuadFilled({point.x,point.y-r-1},{point.x+r+1,point.y},{point.x,point.y+r+1},{point.x-r-1,point.y},PackedColor(opts.colors[MineColor]));
+                else draw->AddCircleFilled(point,r,PackedColor(opts.colors[GrenadeColor]),12);
+            }
+            if(opts.mortars)for(const auto& impact:frame->shellImpacts){
+                const Wardogs::Vector d=impact.point-frame->local.position;
+                if(std::hypot(d.x,d.y)/100.>opts.mortarRadius)continue;
+                double x{},y{};if(!projection.Project(impact.point,x,y))continue;
+                const ImVec2 point{center.x+float(x)*plotRadius,center.y+float(y)*plotRadius};
+                draw->AddCircle(point,5.f+float(opts.radarBlipBorder),PackedColor(opts.colors[MortarColor]),16,2.f);
             }
         }
         // Fixed up-pointing arrow: the plot rotates with the selected frame's yaw.
@@ -1240,7 +1273,18 @@ static bool Menu(const std::string& message,double readMs,double ageMs){
     changed|=ImGui::SliderInt("Player range",&edit.range,1,1000,"%d m",ImGuiSliderFlags_AlwaysClamp);
     changed|=ImGui::Checkbox("Indicator",&edit.indicator);
     changed|=ImGui::Checkbox("Grenade warning",&edit.grenades);
-    if(edit.grenades){ImGui::Indent(16);changed|=ImGui::Checkbox("Show grenades on radar",&edit.grenadeRadar);ImGui::Unindent(16);}
+    if(edit.grenades){ImGui::Indent(16);changed|=ImGui::SliderInt("Grenade radius",&edit.grenadeRadius,10,100,"%d m",ImGuiSliderFlags_AlwaysClamp);
+        changed|=ImGui::SliderInt("Off-screen pointer",&edit.grenadePointer,0,20,edit.grenadePointer?"%d m":"off",ImGuiSliderFlags_AlwaysClamp);
+        if(ImGui::IsItemHovered())ImGui::SetTooltip("Arrow around the crosshair toward a grenade this close that is out of view.");
+        ImGui::Unindent(16);}
+    changed|=ImGui::Checkbox("Mortar warning",&edit.mortars);
+    if(edit.mortars){ImGui::Indent(16);changed|=ImGui::SliderInt("Mortar radius",&edit.mortarRadius,10,150,"%d m",ImGuiSliderFlags_AlwaysClamp);ImGui::Unindent(16);}
+    changed|=ImGui::Checkbox("Mine warning",&edit.mines);
+    if(ImGui::IsItemHovered())ImGui::SetTooltip("Placed AT mines and claymores, yours and your team's included.");
+    if(edit.mines){ImGui::Indent(16);changed|=ImGui::SliderInt("Mine radius",&edit.mineRadius,10,100,"%d m",ImGuiSliderFlags_AlwaysClamp);ImGui::Unindent(16);}
+    if(edit.grenades||edit.mortars||edit.mines)changed|=ImGui::Checkbox("Show grenades, mortars and mines on radar",&edit.grenadeRadar);
+    {std::string why;{std::lock_guard lock(stateMutex);why=projectileStatus;}
+     if(!why.empty()&&(edit.grenades||edit.mortars||edit.mines))ImGui::TextDisabled("Grenade/mortar/mine warning: %s",why.c_str());}
     changed|=ImGui::SliderInt("Indicator range",&edit.indicatorRange,50,1000,"%d m",ImGuiSliderFlags_AlwaysClamp);
     changed|=ImGui::Checkbox("Snaplines",&edit.snaplines);
     changed|=ImGui::SliderInt("Snapline free zone",&edit.snaplineFreeZone,0,1000,"%d px",ImGuiSliderFlags_AlwaysClamp);
@@ -1329,7 +1373,14 @@ static Wardogs::Frame TestFrame(double time){
         p.position={1500.+(i/10)*250,(i%10-4.5)*200+std::sin(time)*50,0};p.hasBones=true;p.boneValid.fill(true);
         const Wardogs::Vector pose[22]={{0,0,90},{0,0,75},{0,0,60},{0,0,45},{0,0,25},{0,0,5},{0,-12,0},{0,-12,-40},{0,-12,-85},{10,-12,-90},{0,-18,50},{0,-35,30},{0,-45,10},{0,-48,5},{0,12,0},{0,12,-40},{0,12,-85},{10,12,-90},{0,18,50},{0,35,30},{0,45,10},{0,48,5}};
         for(int b=0;b<22;++b)p.bones[b]=p.position+pose[b];f.players.push_back(std::move(p));
-    }return f;
+    }
+    // One grenade in flight and one predicted mortar landing, so the indicator
+    // drawing runs too.
+    f.projectiles.push_back({0x900,Wardogs::ProjectileKind::Grenade,{800.+std::sin(time)*100,-150,60}});
+    f.shellImpacts.push_back({0x901,{2500,300,-60},std::max(0.1,9.-std::fmod(time,9.))});
+    f.projectiles.push_back({0x902,Wardogs::ProjectileKind::Mine,{1200,250,-60}});
+    f.projectiles.push_back({0x903,Wardogs::ProjectileKind::Grenade,{-300,120,-60}}); // behind and right: off-screen pointer
+    return f;
 }
 static bool CapturePng(const std::filesystem::path& path,bool opaque=false){
     ComPtr<ID3D11Texture2D> back,stage;if(FAILED(swap->GetBuffer(0,IID_PPV_ARGS(&back))))return false;

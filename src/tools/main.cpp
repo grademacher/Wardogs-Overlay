@@ -4789,8 +4789,294 @@ static int FindActorsMode(int argc,char** argv){
 // float fields that counted down monotonically are reported as fuse-timer
 // candidates. F8 marks are logged for timeline correlation but are no longer
 // required for tracking.
+// --watch-projectiles --classes: names every projectile type for the
+// grenade/mortar indicator (design 2026-12-10). Logs a type histogram of the
+// level actor list at start, then samples every actor's position on its
+// root's world transform (0x1D0/0x1E0/0x210; the capture of 2026-12-10 found
+// throwables and shells are new actors per throw or shot, not pooled) about
+// three times a second. An actor whose position moves at projectile speed
+// within the radius is tracked every 0.1 s with a 0x800 slab; when it leaves
+// the list or comes to rest, the slabs are searched for a stored target point
+// (a vector that never changes and sits near the end point) and a velocity
+// field (a vector matching the measured velocity). --track=<name,...> follows
+// actors whose type name contains one of the names from the moment they
+// appear (or are already in the level), at full rate, without the motion sweep.
+static int WatchProjectileClassesMode(int seconds,double radius,const std::vector<std::string>& trackNames){
+    const std::uint64_t base=AttachGame();
+    if(!base)return 1;
+    VmmGuard guard;
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
+        [&](const auto& ranges){memory.Prefetch(ranges);});
+    namespace O=Wardogs::Offsets;
+    memory.Clear();
+    auto frame=reader.Capture(ToolPolicy(false),false,false);
+    for(int tries=0;!frame.valid&&tries<30&&running;++tries){ // first read after attach, or still loading
+        if(tries%5==0)Log("waiting for the player read: %s",frame.status.c_str());
+        std::this_thread::sleep_for(std::chrono::seconds(1));memory.Clear();frame=reader.Capture(ToolPolicy(false),false,false);}
+    if(!frame.valid){Log("ERROR: %s (enter a match or the firing range).",frame.status.c_str());return 1;}
+    std::vector<std::uint64_t> pawnList;
+    for(const auto& p:frame.players)if(p.pawn)pawnList.push_back(p.pawn);
+    if(frame.local.pawn&&std::find(pawnList.begin(),pawnList.end(),frame.local.pawn)==pawnList.end())pawnList.push_back(frame.local.pawn);
+    // Firing range: only the local pawn (and maybe a few) exists, so accept
+    // the array holding every pawn we know of, up to the usual 3.
+    const int needHits=std::min<int>(3,int(pawnList.size()));
+    const auto world=reader.Ptr(base+O::GWorld);
+    const auto path=FindActorArray(reader,world,pawnList);
+    if(needHits<1||path.pawnHits<needHits){Log("ERROR: actor array not found (%d of %d pawns matched).",path.pawnHits,needHits);return 1;}
+    Log("actor array: World+0x%02zX/level+0x%02zX, %d actors, %d of %zu known pawns in it.",path.levelOffset,path.arrayOffset,path.count,path.pawnHits,pawnList.size());
+    const auto level=reader.Ptr(world+path.levelOffset);
+    Wardogs::Vector localPos=frame.local.position;
+    auto readList=[&](std::vector<std::uint64_t>& out){
+        out.clear();Wardogs::Array arr{};
+        if(!reader.Read(level+path.arrayOffset,arr)||!Wardogs::Pointer(arr.data)||arr.count<=0||arr.count>=100000)return false;
+        const int take=std::min(arr.count,20000);out.resize(take);
+        if(!reader.ReadRaw(arr.data,out.data(),take*8)){out.clear();return false;}
+        std::erase(out,0ull);return true;
+    };
+    std::unordered_map<std::uint64_t,std::string> typeNames;std::unordered_set<std::uint64_t> missLogged;
+    auto typeName=[&](std::uint64_t type)->const std::string&{
+        auto it=typeNames.find(type);
+        if(it!=typeNames.end())return it->second;
+        std::string name;std::uint32_t id{};
+        // Name reads miss often on a cold pool page (2026-12-10: a placed
+        // claymore's type came back '?' in two runs of three): retry.
+        for(int attempt=0;attempt<5&&name.empty();++attempt){
+            if(attempt)memory.Clear(); // a failed page stays failed until the cache is cleared
+            reader.nameMissHold=0;
+            if(type&&reader.Read(type+0x18,id)&&id)name=reader.Name(id);
+        }
+        if(name.empty()&&!missLogged.count(type)){missLogged.insert(type);
+            const auto block=reader.Ptr(base+Wardogs::Offsets::GNames+0x10+std::uint64_t(id>>16)*8);
+            std::uint16_t header{};std::uint8_t first[16]{};
+            const bool headerRead=block&&reader.Read(block+std::uint64_t(id&0xFFFF)*8+8,header);
+            const bool bytesRead=block&&reader.ReadRaw(block+std::uint64_t(id&0xFFFF)*8,first,16);
+            // Is the page in RAM at all? A direct read (paging allowed) and a
+            // virtual-to-physical lookup, apart from the scatter cache.
+            const auto entryVa=block+std::uint64_t(id&0xFFFF)*8;
+            std::uint8_t direct[16]{};DWORD got=0;ULONG64 pa=0;
+            const bool directRead=block&&VMMDLL_MemReadEx(Dma::vmm,Dma::pid,entryVa,direct,16,&got,0)&&got==16;
+            const bool mapped=block&&VMMDLL_MemVirt2Phys(Dma::vmm,Dma::pid,entryVa,&pa);
+            Log("type-name-miss-page: id 0x%X entry 0x%llX direct read %s (len %d) | physical %s 0x%llX",id,static_cast<unsigned long long>(entryVa),
+                directRead?"ok":"failed",directRead?(*reinterpret_cast<std::uint16_t*>(direct+8))>>6:0,mapped?"yes":"no",static_cast<unsigned long long>(pa));
+            Log("type-name-miss: type 0x%llX id 0x%X (block %u, block ptr 0x%llX, header %s 0x%04X len %d, entry bytes %s %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X)",
+                static_cast<unsigned long long>(type),id,id>>16,static_cast<unsigned long long>(block),headerRead?"read":"unread",header,header>>6,bytesRead?"read":"unread",
+                first[0],first[1],first[2],first[3],first[4],first[5],first[6],first[7],first[8],first[9],first[10],first[11],first[12],first[13],first[14],first[15]);
+        }
+        return typeNames.emplace(type,name.empty()?std::string("?"):name).first->second;
+    };
+    constexpr std::uint64_t PosOffsets[]={0x108,0x320,0x500};
+    constexpr std::size_t RootSlot=3,Slots=4;
+    struct Info {std::uint64_t type{},root{};std::array<Wardogs::Vector,Slots> pos{};std::array<bool,Slots> primed{};double sampled{};int fast{};};
+    std::unordered_map<std::uint64_t,Info> table;
+    std::unordered_set<std::uint64_t> atStart;
+    auto addActor=[&](std::uint64_t a){
+        auto& info=table[a];
+        info.type=reader.Ptr(a+O::UObjectClass);
+        info.root=reader.Ptr(a+O::ActorRootComponent);
+    };
+    std::vector<std::uint64_t> actors;
+    if(!readList(actors)){Log("ERROR: actor list unreadable.");return 1;}
+    memory.Clear();
+    for(const auto a:actors){atStart.insert(a);addActor(a);}
+    {
+        std::map<std::uint64_t,int> counts;
+        for(const auto& [a,info]:table)++counts[info.type];
+        std::vector<std::pair<int,std::uint64_t>> sorted;
+        for(const auto& [t,c]:counts)sorted.push_back({c,t});
+        std::sort(sorted.begin(),sorted.end(),[](const auto& x,const auto& y){return x.first>y.first;});
+        for(const auto& [c,t]:sorted)Log("class-histogram: %d type 0x%llX '%s'",c,static_cast<unsigned long long>(t),typeName(t).c_str());
+    }
+    Log("actor array live: %zu actors, %zu types. Watching %d s, radius %.0f m.",table.size(),typeNames.size(),seconds,radius);
+    Log("PROTOCOL: throw each grenade type and fire mortar shells (F8 at each release/launch); one shell onto flat ground next to you; one launcher round if available.");
+    struct Track {std::uint64_t type{},root{};std::size_t slot{};std::uint64_t addr{};double started{},lastMove{};bool named{};
+        std::vector<double> times;std::vector<Wardogs::Vector> positions;std::vector<std::array<std::uint8_t,0x800>> slabs;
+        std::array<std::uint8_t,0x400> rootFirst{},rootLast{};bool haveRoot{};};
+    std::unordered_map<std::uint64_t,Track> tracked;
+    auto slotName=[&](std::size_t s){static char buf[24];if(s==RootSlot)std::snprintf(buf,sizeof(buf),"root+0x%llX",static_cast<unsigned long long>(O::SceneRelativeLocation));
+        else std::snprintf(buf,sizeof(buf),"+0x%llX",static_cast<unsigned long long>(PosOffsets[s]));return std::string(buf);};
+    auto finish=[&](std::uint64_t a,Track& t,const char* reason){
+        const auto last=t.positions.empty()?Wardogs::Vector{}:t.positions.back();
+        // Named tracks: first and last actor and root bytes to track-dumps\ for
+        // offline comparison (2026-12-10: mine placement preview vs placed mine).
+        if(t.named&&!t.slabs.empty()){
+            std::filesystem::create_directories("track-dumps");
+            char path[96];std::snprintf(path,sizeof(path),"track-dumps/%llX-%s.bin",static_cast<unsigned long long>(a),reason);
+            if(FILE* f=std::fopen(path,"wb")){
+                std::fwrite(t.slabs.front().data(),1,0x800,f);std::fwrite(t.slabs.back().data(),1,0x800,f);
+                std::fwrite(t.rootFirst.data(),1,0x400,f);std::fwrite(t.rootLast.data(),1,0x400,f);std::fclose(f);
+                Log("projectile-dump: actor 0x%llX '%s' %s (%zu samples, root %s)",static_cast<unsigned long long>(a),typeName(t.type).c_str(),path,t.slabs.size(),t.haveRoot?"yes":"no");
+            }
+        }
+        Log("projectile-end: actor 0x%llX '%s' reason %s flight %.2f s lastpos %.0f,%.0f,%.0f you %.0f,%.0f,%.0f",
+            static_cast<unsigned long long>(a),typeName(t.type).c_str(),reason,t.times.empty()?0.:t.times.back()-t.started,
+            last.x,last.y,last.z,localPos.x,localPos.y,localPos.z);
+        const std::size_t n=t.slabs.size();
+        if(n<3)return;
+        int constants=0,velocities=0;
+        for(std::size_t o=0;o+sizeof(Wardogs::Vector)<=0x800;o+=8){
+            std::vector<Wardogs::Vector> v(n);
+            for(std::size_t i=0;i<n;++i)std::memcpy(&v[i],t.slabs[i].data()+o,sizeof(Wardogs::Vector));
+            if(!v[0].Valid()||(v[0].x==0&&v[0].y==0&&v[0].z==0))continue;
+            if(t.slot!=RootSlot&&o==PosOffsets[t.slot])continue;
+            bool constant=true;
+            for(std::size_t i=1;i<n&&constant;++i)constant=(v[i]-v[0]).Length()<1;
+            if(constant&&constants<8&&(v[0]-last).Length()<5000){
+                Log("projectile-field: actor 0x%llX +0x%03zX constant-vector %.0f,%.0f,%.0f",static_cast<unsigned long long>(a),o,v[0].x,v[0].y,v[0].z);++constants;}
+            if(constant||velocities>=8)continue;
+            int match=0,usable=0;
+            for(std::size_t i=0;i+1<n;++i){
+                const double dt=t.times[i+1]-t.times[i];if(dt<=0.01)continue;
+                const auto d=t.positions[i+1]-t.positions[i];
+                const Wardogs::Vector vel{d.x/dt,d.y/dt,d.z/dt};
+                if(vel.Length()<100)continue;++usable;
+                if((v[i]-vel).Length()<=0.1*vel.Length())++match;
+            }
+            if(usable>=2&&match>=0.8*usable){
+                Log("projectile-field: actor 0x%llX +0x%03zX velocity-match %.0f,%.0f,%.0f",static_cast<unsigned long long>(a),o,v[0].x,v[0].y,v[0].z);++velocities;}
+        }
+        if(!constants&&!velocities)Log("projectile-field: actor 0x%llX none",static_cast<unsigned long long>(a));
+    };
+    // --track= also follows matching actors already in the level (placed
+    // mines and claymores), logged as projectile-present.
+    for(const auto& [a,e]:table){
+        const auto& nm=typeName(e.type);
+        for(const auto& want:trackNames)if(nm.find(want)!=std::string::npos&&e.root){
+            auto& t=tracked[a];t.type=e.type;t.root=e.root;t.slot=RootSlot;
+            t.addr=e.root+O::SceneRelativeLocation;t.started=Seconds();t.lastMove=t.started;t.named=true;
+            Log("projectile-present: actor 0x%llX '%s'",static_cast<unsigned long long>(a),nm.c_str());break;}
+    }
+    const auto deadline=Clock::now()+std::chrono::seconds(seconds);
+    double lastList=Seconds(),lastRoster=Seconds(),lastBeat=0,lastNameRetry=Seconds();std::size_t cursor=0;bool f8Held=false;
+    while(running&&Clock::now()<deadline){
+        memory.Clear();
+        const double now=Seconds();
+        const bool f8=(GetAsyncKeyState(VK_F8)&0x8000)!=0;
+        if(f8&&!f8Held)Log("MARK: release at t=%.1f",now);
+        f8Held=f8;
+        if(now-lastRoster>=1){
+            lastRoster=now;
+            if(Wardogs::Vector p{};frame.local.pawn&&reader.Read(reader.Ptr(frame.local.pawn+O::ActorRootComponent)+O::SceneRelativeLocation,p)&&p.Valid())localPos=p;
+        }
+        if(now-lastList>=0.25){
+            lastList=now;
+            if(readList(actors)){
+                std::unordered_set<std::uint64_t> current(actors.begin(),actors.end());
+                // Unnamed types are retried when a new actor of that type
+                // appears and every 2 s (2026-12-10: the claymore's name page was
+                // out of RAM; does placing one bring it back?).
+                auto retryName=[&](std::uint64_t type){
+                    auto it=typeNames.find(type);if(it==typeNames.end()||it->second!="?")return;
+                    typeNames.erase(it);
+                    if(const auto& nm=typeName(type);nm!="?")Log("type-name-late: type 0x%llX '%s' readable at t=%.1f",static_cast<unsigned long long>(type),nm.c_str(),now);
+                };
+                if(now-lastNameRetry>=2){lastNameRetry=now;std::vector<std::uint64_t> unnamed;
+                    for(const auto& [t,n]:typeNames)if(n=="?")unnamed.push_back(t);
+                    for(const auto t:unnamed)retryName(t);}
+                for(const auto a:actors)if(!table.count(a)){addActor(a);retryName(table[a].type);
+                    const auto& nm=typeName(table[a].type);
+                    Log("new-actor: 0x%llX '%s'",static_cast<unsigned long long>(a),nm.c_str());
+                    // --track=: follow named types from the moment they appear,
+                    // whether or not they move (shell flights, stuck C4).
+                    for(const auto& want:trackNames)if(nm.find(want)!=std::string::npos&&table[a].root){
+                        auto& t=tracked[a];t.type=table[a].type;t.root=table[a].root;t.slot=RootSlot;
+                        t.addr=table[a].root+O::SceneRelativeLocation;t.started=now;t.lastMove=now;t.named=true;
+                        Log("projectile-born: actor 0x%llX '%s'",static_cast<unsigned long long>(a),nm.c_str());break;}}
+                for(auto it=tracked.begin();it!=tracked.end();){
+                    if(!current.count(it->first)){finish(it->first,it->second,"vanished");it=tracked.erase(it);}else ++it;}
+                std::erase_if(table,[&](const auto& e){return !current.count(e.first);});
+                actors.assign(current.begin(),current.end());
+            }
+        }
+        // Sweep a third of the table per 0.1 s tick, one batch.
+        std::vector<Wardogs::Reader::Range> ranges;std::vector<std::uint64_t> chunk;
+        const std::size_t take=trackNames.empty()?actors.size()/3+1:0; // named tracking only: no motion sweep, full 10 Hz
+        for(std::size_t k=0;k<take&&!actors.empty();++k){
+            if(cursor>=actors.size())cursor=0;
+            const auto a=actors[cursor++];
+            if(tracked.count(a))continue;
+            auto it=table.find(a);if(it==table.end())continue;
+            chunk.push_back(a);
+            ranges.push_back({a+0x100,0x420});
+            if(it->second.root)ranges.push_back({it->second.root+O::SceneRelativeLocation,sizeof(Wardogs::Vector)});
+        }
+        for(const auto& [a,t]:tracked)ranges.push_back({a,0x800});
+        memory.Prefetch(ranges);
+        for(const auto a:chunk){
+            auto& info=table[a];
+            std::array<std::uint8_t,0x420> s{};
+            if(!reader.ReadRaw(a+0x100,s.data(),s.size()))continue;
+            const double dt=info.sampled?now-info.sampled:0;info.sampled=now;
+            bool anyFast=false;
+            for(std::size_t slot=0;slot<Slots;++slot){
+                Wardogs::Vector p{};
+                if(slot==RootSlot){if(!info.root||!reader.Read(info.root+O::SceneRelativeLocation,p))continue;}
+                else std::memcpy(&p,s.data()+(PosOffsets[slot]-0x100),sizeof(p));
+                if(!p.Valid()||(p.x==0&&p.y==0&&p.z==0)){info.primed[slot]=false;continue;}
+                if(!info.primed[slot]||dt<=0){info.pos[slot]=p;info.primed[slot]=true;continue;}
+                const double moved=(p-info.pos[slot]).Length()/100.,speed=moved/dt;
+                const double dist=(p-localPos).Length()/100.;
+                info.pos[slot]=p;
+                if(moved>100||speed<5||speed>400||dist>radius)continue;
+                anyFast=true;
+                if(++info.fast<2||tracked.count(a))continue;
+                float fFC=std::numeric_limits<float>::quiet_NaN(),f104=fFC;
+                reader.Read(a+0xFC,fFC);reader.Read(a+0x104,f104);
+                Log("projectile-moving: actor 0x%llX type '%s' (0x%llX) pooled=%s posoff %s speed %.0f dist %.0f fuseFC %.2f fuse104 %.2f",
+                    static_cast<unsigned long long>(a),typeName(info.type).c_str(),static_cast<unsigned long long>(info.type),
+                    atStart.count(a)?"yes":"no",slotName(slot).c_str(),speed,dist,fFC,f104);
+                auto& t=tracked[a];t.type=info.type;t.root=info.root;t.slot=slot;t.addr=slot==RootSlot?info.root+O::SceneRelativeLocation:a+PosOffsets[slot];
+                t.started=now;t.lastMove=now;
+                break;
+            }
+            if(!anyFast)info.fast=0;
+        }
+        for(auto it=tracked.begin();it!=tracked.end();){
+            const auto a=it->first;auto& t=it->second;
+            std::array<std::uint8_t,0x800> slab{};
+            Wardogs::Vector p{};
+            const bool got=reader.ReadRaw(a,slab.data(),slab.size())&&reader.Read(t.addr,p)&&p.Valid();
+            if(!got){++it;continue;}
+            // World transform of the root (the player reader tries 0x1D0/0x1E0/0x210):
+            // follows an attached projectile (stuck C4) where the relative location
+            // does not, so motion is judged on it when one is readable.
+            std::string world;Wardogs::Vector judged=p;bool haveWorld=false;
+            for(const int off:{0x1D0,0x1E0,0x210}){Wardogs::Transform tr{};char b[80];
+                if(t.root&&reader.Read(t.root+off,tr)&&tr.Valid()){std::snprintf(b,sizeof(b)," world+0x%X %.0f,%.0f,%.0f",off,tr.translation.x,tr.translation.y,tr.translation.z);world+=b;
+                    if(!haveWorld){judged=tr.translation;haveWorld=true;}}}
+            p=judged;
+            if(!t.named&&!t.positions.empty()&&(p-t.positions.back()).Length()/100.>100){finish(a,t,"snap");it=tracked.erase(it);continue;}
+            if(t.positions.empty()||(p-t.positions.back()).Length()>1)t.lastMove=now;
+            if(t.named?now-t.started>120:now-t.lastMove>(haveWorld?3.:1.)){finish(a,t,"still");it=tracked.erase(it);continue;}
+            float fFC{};std::memcpy(&fFC,slab.data()+0xFC,4);
+            Wardogs::Vector rel{};reader.Read(t.addr,rel);
+            world+=" rel "+std::to_string(long(rel.x))+","+std::to_string(long(rel.y))+","+std::to_string(long(rel.z));
+            Log("projectile-track: actor 0x%llX t=%.2f pos %.0f,%.0f,%.0f fuseFC %.2f%s",static_cast<unsigned long long>(a),now-t.started,p.x,p.y,p.z,fFC,world.c_str());
+            t.times.push_back(now);t.positions.push_back(p);
+            if(t.slabs.size()<200)t.slabs.push_back(slab);
+            else t.slabs.back()=slab; // keep the latest as the last sample
+            if(t.named&&t.root){std::array<std::uint8_t,0x400> rb{};
+                if(reader.ReadRaw(t.root,rb.data(),rb.size())){if(!t.haveRoot)t.rootFirst=rb;t.rootLast=rb;t.haveRoot=true;}}
+            ++it;
+        }
+        if(now-lastBeat>=10){lastBeat=now;Log("watch: %zu actors, %zu types named, %zu tracked",table.size(),typeNames.size(),tracked.size());}
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    for(auto& [a,t]:tracked)finish(a,t,"timeout");
+    return 0;
+}
 static int WatchProjectilesMode(int argc,char** argv){
     int seconds=300;double radius=60;std::uint64_t hotClass=0;std::uint64_t hotPosOff=0x500;
+    for(int i=2;i<argc;++i)if(std::string_view(argv[i])=="--classes"){
+        std::vector<std::string> trackNames;
+        for(int k=2;k<argc;++k){const std::string_view arg(argv[k]);
+            if(arg.starts_with("--track=")){std::string list(arg.substr(8));std::size_t at=0;
+                while(at<=list.size()){const auto comma=list.find(',',at);const auto part=list.substr(at,comma==std::string::npos?std::string::npos:comma-at);
+                    if(!part.empty())trackNames.push_back(part);if(comma==std::string::npos)break;at=comma+1;}}
+            if(arg.starts_with("--seconds="))seconds=std::atoi(std::string(arg.substr(10)).c_str());
+            if(arg.starts_with("--radius="))radius=std::atof(std::string(arg.substr(9)).c_str());}
+        return WatchProjectileClassesMode(seconds,radius,trackNames);
+    }
     for(int i=2;i<argc;++i){
         const std::string_view arg(argv[i]);
         if(arg.starts_with("--seconds="))seconds=std::atoi(std::string(arg.substr(10)).c_str());
@@ -5462,7 +5748,7 @@ static int Usage(){
         "--scan-ripref      find RIP-relative refs to an address: <module.sys> 0xTARGET [--range=N]",
         "--find-squad        resolve squad membership [--squadmate=name]",
         "--find-actors       standalone level actor array discovery",
-        "--watch-projectiles grenade/mortar motion discovery [--seconds=N]",
+        "--watch-projectiles grenade/mortar motion discovery [--seconds=N] [--classes: name every moving projectile, type histogram, shell target/velocity fields] [--track=<name,...>: follow named types from the moment they appear]",
         "--watch-spectate    spectator-field diff [--seconds=N]",
         "--dump-vehicles     dump vehicle actors [--seconds=N --radius=m --class=name]",
         "--bench-read        isolate per-execute DMA costs (hot/cold/invalid pages)",
