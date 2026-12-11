@@ -50,7 +50,8 @@ public:
             if(p.kind!=ProjectileKind::MortarShell)continue;
             auto& track=tracks_[p.actor];
             if(!track.samples.empty()){
-                const double gap=std::max(0.,time-track.samples.back().time),jump=(p.position-track.samples.back().position).Length();
+                // Gap since the last read (a still shell stores no new samples).
+                const double gap=std::max(0.,time-track.lastSeen),jump=(p.position-track.samples.back().position).Length();
                 if(jump>ReuseSlack+MaxShellSpeed*gap||(track.done&&jump>DoneMove))track=Track{};
             }
             if(track.samples.empty())track.first=time;
@@ -82,9 +83,10 @@ public:
             track.lastEase=time;
             if(!track.shown)continue;
             if(track.landing<=time){
-                // Out of time: done, unless steady estimates still have it flying.
-                if(!(settled&&steady&&landing-time>.5))track.done=true;
-                continue;
+                // Out of time: done, unless steady estimates still have it
+                // flying; then the countdown takes the estimate at once.
+                if(!(settled&&steady&&landing-time>.5)){track.done=true;continue;}
+                track.landing=landing;
             }
             out.push_back({p.actor,track.point,track.landing-time});
         }

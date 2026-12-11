@@ -45,7 +45,7 @@ inline bool LooksLikeProjectile(std::string_view name){
 // position: mines only, read on the index thread (they don't move once
 // placed); 0,0,0 until the first read. placed: mines only, not the placement
 // preview shown while a player holds a mine (see ClassifyMine).
-struct ProjectileEntry {std::uint64_t actor{},root{};ProjectileKind kind{};Vector position{};bool placed{},owned{},placedOnce{};std::uint64_t type{};};
+struct ProjectileEntry {std::uint64_t actor{},root{};ProjectileKind kind{};Vector position{};bool placed{},owned{},placedOnce{};std::uint64_t type{},newRoot{};};
 struct ProjectileIndex {std::uint64_t world{};std::vector<ProjectileEntry> entries;};
 // Address of the root's world-space position (Transform translation).
 inline std::uint64_t ProjectilePositionAddress(const ProjectileEntry& e){return e.root+Offsets::ProjectileWorldTransform+offsetof(Transform,translation);}
@@ -113,13 +113,17 @@ public:
     // seen before (a failed lookup is retried next call), names once per type,
     // roots only for matched actors; indexed actors have their type and root
     // read again each call, so a reused address does not keep an old kind or
-    // root (review 2026-12-11). A world change clears everything first. A list
-    // much shorter than the last one is a bad read and removes nothing.
+    // root (review 2026-12-11; a new root counts once read twice in a row). A
+    // world change clears everything first. A list much shorter than the last
+    // one is a bad read and removes nothing, unless it stays that short for
+    // ShortListPasses reads in a row (a real drop, e.g. end-of-round cleanup).
     // Returns true when the index changed.
     bool Update(std::uint64_t world,const std::vector<std::uint64_t>& actors,const PointerOf& typeOf,const PointerOf& rootOf,const NameOf& nameOf){
         bool changed=false;
         if(world!=index_.world){seen_.clear();types_.clear();index_={world,{}};lastCount_=0;changed=true;}
-        const bool shortRead=lastCount_>=ShortListMin&&actors.size()<lastCount_*ShortListShare;
+        bool shortRead=lastCount_>=ShortListMin&&actors.size()<lastCount_*ShortListShare;
+        shortReads_=shortRead?shortReads_+1:0;
+        if(shortReads_>=ShortListPasses){shortRead=false;shortReads_=0;}
         if(!shortRead){
             lastCount_=actors.size();
             std::unordered_set<std::uint64_t> present(actors.begin(),actors.end());
@@ -133,7 +137,10 @@ public:
             const auto type=typeOf(it->actor);
             if(type&&type!=it->type){seen_.erase(it->actor);it=index_.entries.erase(it);changed=true;continue;}
             const auto root=type?rootOf(it->actor):0;
-            if(root&&root!=it->root){*it={it->actor,root,it->kind};it->type=type;changed=true;}
+            if(root&&root!=it->root){
+                if(root==it->newRoot){*it={it->actor,root,it->kind};it->type=type;changed=true;}
+                else it->newRoot=root;
+            }else if(root)it->newRoot=0;
             ++it;
         }
         std::unordered_set<std::uint64_t> failedNames; // one name read per type per pass
@@ -207,7 +214,7 @@ public:
     }
     // Forget everything (the index was withdrawn): the next Update rebuilds
     // and reports a change.
-    void Reset(){seen_.clear();types_.clear();index_={};lastCount_=0;}
+    void Reset(){seen_.clear();types_.clear();index_={};lastCount_=0;shortReads_=0;nameLookups_=0;}
     const ProjectileIndex& Index() const {return index_;}
     std::size_t NameLookups() const {return nameLookups_;}
     // Projectile-looking type names that matched no row since the last call.
@@ -217,7 +224,8 @@ private:
     static bool NeedsRead(const ProjectileEntry& e,bool all){return e.kind==ProjectileKind::Mine&&(all||IsZero(e.position)||!e.placed);}
     static constexpr std::size_t ShortListMin=100;  // lists this long or longer are checked for short reads
     static constexpr double ShortListShare=.75;      // a list under this share of the last one is a bad read
-    ProjectileIndex index_;std::size_t lastCount_{};
+    static constexpr int ShortListPasses=3;          // ...unless it stays that short this many reads in a row
+    ProjectileIndex index_;std::size_t lastCount_{};int shortReads_{};
     std::unordered_map<std::uint64_t,bool> seen_;
     std::unordered_map<std::uint64_t,const ProjectileType*> types_;
     std::vector<std::string> unmatched_;

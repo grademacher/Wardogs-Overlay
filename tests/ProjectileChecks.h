@@ -141,6 +141,13 @@ inline void ProjectileIndexChecks(){
         Expect(!ix.Update(1,shortList,typeOf,rootOf,nameOf)&&ix.Index().entries.size()==1,"ShortListKeepsEntries: a short read dropped the grenade");
         auto without=big;without.pop_back();
         Expect(ix.Update(1,without,typeOf,rootOf,nameOf)&&ix.Index().entries.empty(),"ShortListKeepsEntries: a full list without the grenade kept it");
+        // Review 2026-12-11: a real, lasting drop (end-of-round cleanup) is
+        // accepted after three short reads in a row, or the index locks.
+        ix.Update(1,big,typeOf,rootOf,nameOf);
+        const std::vector<std::uint64_t> dropped(big.begin(),big.begin()+100);
+        ix.Update(1,dropped,typeOf,rootOf,nameOf);ix.Update(1,dropped,typeOf,rootOf,nameOf);
+        Expect(ix.Update(1,dropped,typeOf,rootOf,nameOf)&&ix.Index().entries.empty(),"ShortListKeepsEntries: a lasting drop never accepted");
+        Expect(!ix.Update(1,dropped,typeOf,rootOf,nameOf),"ShortListKeepsEntries: the accepted list still treated as short");
     }
     {   // IndexedEntriesRevalidated (review 2026-12-11): an indexed actor whose
         // address is reused by another type, or whose root changes, is not
@@ -149,6 +156,9 @@ inline void ProjectileIndexChecks(){
         ix.Update(1,one,typeOf,rootOf,nameOf);
         Expect(ix.Index().entries.size()==1,"IndexedEntriesRevalidated: grenade not indexed");
         rootOfActor[0x9200]=0x92A0;
+        // A root change counts once read twice in a row (a torn read would
+        // otherwise reset a placed mine).
+        Expect(!ix.Update(1,one,typeOf,rootOf,nameOf)&&ix.Index().entries[0].root==0x9290,"IndexedEntriesRevalidated: one changed root read taken");
         Expect(ix.Update(1,one,typeOf,rootOf,nameOf)&&ix.Index().entries.size()==1&&ix.Index().entries[0].root==0x92A0,"IndexedEntriesRevalidated: new root not picked up");
         failType=true;failRoot=true;
         Expect(!ix.Update(1,one,typeOf,rootOf,nameOf)&&ix.Index().entries.size()==1,"IndexedEntriesRevalidated: a failed re-read dropped the entry");
@@ -157,6 +167,13 @@ inline void ProjectileIndexChecks(){
         Expect(ix.Update(1,one,typeOf,rootOf,nameOf)&&ix.Index().entries.size()==1&&ix.Index().entries[0].kind==ProjectileKind::MortarShell,"IndexedEntriesRevalidated: reused address kept the old kind");
         typeOfActor[0x9200]=0x40;
         Expect(ix.Update(1,one,typeOf,rootOf,nameOf)&&ix.Index().entries.empty(),"IndexedEntriesRevalidated: reused by an unmarked type, still indexed");
+    }
+    {   // ResetClearsNameCount (review 2026-12-11): after a reset the
+        // "types unreadable" check starts from zero names again.
+        ProjectileIndexer ix;std::vector<std::uint64_t> one{0x9300};typeOfActor[0x9300]=0x10;rootOfActor[0x9300]=0x9390;
+        ix.Update(1,one,typeOf,rootOf,nameOf);
+        Expect(ix.NameLookups()>0,"ResetClearsNameCount: no name read");
+        ix.Reset();Expect(ix.NameLookups()==0,"ResetClearsNameCount: name count kept across a reset");
     }
     {   // IndexerRetriesFailedLookups: type, name and root reads that fail are retried.
         ProjectileIndexer ix;std::vector<std::uint64_t> one{0xA000};typeOfActor[0xA000]=0x20;rootOfActor[0xA000]=0xAA00;
@@ -431,6 +448,16 @@ inline void ShellTrackerChecks(){
             if(i*.01>4&&!out.empty())shownB=true;
         }
         Expect(shownB,"ShellAddressReused: the second shell on a reused address never shown");
+    }
+    {   // ReuseAfterStillShell (review 2026-12-11): a shell that sat still
+        // before its address was reused is measured from its last read, not
+        // its last move, so the new shell starts fresh (not shown at once).
+        ShellTracker tracker;const std::size_t still=SampleAt(f.landingTime-10);
+        for(std::size_t i=SampleAt(f.landingTime-13);i<=still;++i)tracker.Update({Shell(f.at[i])},i*.01,0);
+        for(std::size_t i=still+1;i<=still+100;++i)tracker.Update({Shell(f.at[still])},i*.01,0);
+        Expect((f.at[still]-f.at[50]).Length()>15000,"ReuseAfterStillShell: test shells too close");
+        for(std::size_t i=0;i<100;++i)
+            Expect(tracker.Update({Shell(f.at[50+i])},(still+101+i)*.01,0).empty(),"ReuseAfterStillShell: new shell inherited the old track");
     }
     {   // EarlyCountdownRecovers (review 2026-12-11): when the settled
         // estimate moves 4 s later with 3 s shown, the countdown catches up

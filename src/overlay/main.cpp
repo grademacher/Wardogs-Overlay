@@ -522,7 +522,7 @@ static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
     namespace O=Wardogs::Offsets;
     constexpr double ListInterval=0.1,GraceSeconds=20,MineRefresh=2;double lastMineRefresh=0;
     Wardogs::ProjectileIndexer indexer;
-    std::uint64_t world=0,level=0;std::size_t levelOffset=0,arrayOffset=0;int listMisses=0;
+    std::uint64_t world=0,level=0,newLevel=0;std::size_t levelOffset=0,arrayOffset=0;int listMisses=0;
     double arrayFoundAt=0,lastBeat=0;std::string statusText;
     auto publish=[&](std::shared_ptr<const Wardogs::ProjectileIndex> index){
         std::lock_guard lock(stateMutex);projectileIndex=std::move(index);projectileStatus=statusText;};
@@ -552,11 +552,15 @@ static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
             Log("Projectiles: actor array live (World+0x%02zX/level+0x%02zX, %d actors).",path.levelOffset,path.arrayOffset,path.count);
         }
         // A new match can reuse the world's address; its level (and type
-        // objects) are new, so the type cache must not carry over.
+        // objects) are new, so the type cache must not carry over. The new
+        // level must read the same twice in a row (one torn read resets nothing).
         if(const auto now=reader.Ptr(world+levelOffset);now&&now!=level){
-            Log("Projectiles: level changed under the same world (new match) - index rebuilt.");
-            level=0;indexer.Reset();minesLogged.clear();publish(nullptr);continue;
-        }
+            if(now==newLevel){
+                Log("Projectiles: level changed under the same world (new match) - index rebuilt.");
+                level=0;newLevel=0;indexer.Reset();minesLogged.clear();publish(nullptr);continue;
+            }
+            newLevel=now;
+        }else newLevel=0;
         Wardogs::Array arr{};actors.clear();
         if(level&&reader.Read(level+arrayOffset,arr)&&Wardogs::Pointer(arr.data)&&arr.count>0&&arr.count<100000){
             const int take=arr.count;actors.resize(take); // count checked < 100000 above
