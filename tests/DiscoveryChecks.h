@@ -129,7 +129,7 @@ inline void WeaponChecks() {
     {const auto u=DescribeItem("Gameplay.Other.Thing");Check(u.label.empty()&&!u.known,"foreign tag must not be drawn");}
     Check(DescribeItem("Id.Item.").label.empty()&&!DescribeItem("Id.Item.").known,"bare item prefix");
     Check(DescribeItem("").label.empty()&&!DescribeItem("").known,"empty tag");
-    Check(DescribeItem("Id.Item."+std::string(300,'x')).label.size()<=128,"oversize tag not truncated");
+    {const auto u=DescribeItem("Id.Item."+std::string(300,'x'));Check(u.label==std::string(128,'x')&&!u.known,"oversize tag not truncated to 128");}
     const std::string bushmaster="Bushmaster",health="Health",bow="Bow";
     Check(HeldItemText(bushmaster,K::Assault,true)=="Assault","type mode gun");
     Check(HeldItemText(bushmaster,K::Assault,false)=="Bushmaster","name mode gun");
@@ -319,6 +319,18 @@ inline void DiscoveryChecks() {
      Reader r(base,[&](auto a,auto d,auto n){return broken.Read(a,d,n);});
      const auto f=r.Capture(TestPolicy(true),true,true);
      Check(!f.valid&&f.status=="Player array contents unavailable","missing player array not reported");}
+    // Held-item tags the table does not know: an unknown item tag keeps its raw
+    // name (status 5); a name outside the item namespace draws nothing (4).
+    auto heldAs=[&](std::uint32_t id,const std::string& name){
+        Memory copy=mem;PutName(copy,id,name);PutAt(copy,two.held+Offsets::HeldItemId,id);
+        Reader r(base,[&copy](auto a,auto d,auto n){return copy.Read(a,d,n);});
+        const auto f=r.Capture(TestPolicy(true),true,true);const auto* p=find(f,two.pawn);
+        return p?*p:Player{};
+    };
+    {const auto p=heldAs(50,"Id.Item.NewThing");
+     Check(p.weapon=="NewThing"&&p.weaponKind==WeaponKind::Other&&p.weaponStatus==5,"unknown item tag should show raw with status 5");}
+    {const auto p=heldAs(60,"Gameplay.Other.Thing");
+     Check(p.weapon.empty()&&p.weaponStatus==4,"non-item tag should draw nothing with status 4");}
 
     // World change on a live reader: caches reset, capture reports the wait,
     // and restoring the world recovers the full roster.

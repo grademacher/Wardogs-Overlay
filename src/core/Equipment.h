@@ -61,8 +61,9 @@ inline HeldItem DescribeItem(std::string_view tag) {
     if(it!=Detail::items.end()&&it->tag==tag)return {std::string(it->label),it->kind,true};
     // Families: "<Family>.<variant>[.<variant>]"; the dot is required.
     auto family=[&](std::string_view name){return tag.size()>name.size()+1&&tag.starts_with(name)&&tag[name.size()]=='.';};
-    if(family("SmokeGrenade")){
-        const auto color=tag.substr(sizeof("SmokeGrenade"));
+    constexpr std::string_view smoke="SmokeGrenade";
+    if(family(smoke)){
+        const auto color=tag.substr(smoke.size()+1); // after "SmokeGrenade."
         return {color=="White"||color=="Black"?"Smoke":"Signal nade",WeaponKind::Other,true};
     }
     if(family("IED"))return {"IED",WeaponKind::Other,true};
