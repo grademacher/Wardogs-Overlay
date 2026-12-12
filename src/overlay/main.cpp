@@ -160,12 +160,14 @@ static void Discover(std::uint64_t base,std::stop_token stop) {
             for(const auto& p:frame.players)if(p.weaponStatus>=0&&p.weaponStatus<7)++counts[p.weaponStatus];
             Log("Weapons: known %zu | unknown tag %zu | inventory unavailable %zu | no held item %zu | tag read failed %zu | name unresolved %zu",
                 counts[6],counts[5],counts[1],counts[2],counts[3],counts[4]);
-            // Each new item name once per session, so it can be added to the
-            // held-item table (Equipment.h).
+            lastWeaponReport=Seconds();
+        }
+        // Each new item name once per session, as soon as it is seen, so it can
+        // be added to the held-item table (Equipment.h). Discovery thread only.
+        if(valid&&opts.weapon){
             static std::unordered_set<std::string> loggedUnknown;
             for(const auto& p:frame.players)
                 if(p.weaponStatus==5&&loggedUnknown.insert(p.weapon).second)Log("Weapons: unknown held item '%s' (shown raw)",p.weapon.c_str());
-            lastWeaponReport=Seconds();
         }
         // Skeleton setups that found no pose, by what each array showed
         // (2026-12-09: on-screen enemies stayed 'no skeleton setup yet').
