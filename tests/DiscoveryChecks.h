@@ -71,6 +71,9 @@ inline void Utf8Checks() {
     std::cout<<"PASS: Utf8 surrogate pairs, invalid surrogates and control characters\n";
 }
 
+// Can HeldItemText be called with a label of type T (forwarded as is)?
+template<class T> concept TextFromLabel=requires(T&& label){HeldItemText(std::forward<T>(label),WeaponKind::Other,false);};
+
 inline void WeaponChecks() {
     // Every held item probed live on 2026-12-12 (firing range, one probe per
     // item): full tag as the game reports it -> label and kind.
@@ -127,10 +130,15 @@ inline void WeaponChecks() {
     Check(DescribeItem("Id.Item.").label.empty()&&!DescribeItem("Id.Item.").known,"bare item prefix");
     Check(DescribeItem("").label.empty()&&!DescribeItem("").known,"empty tag");
     Check(DescribeItem("Id.Item."+std::string(300,'x')).label.size()<=128,"oversize tag not truncated");
-    Check(HeldItemText("Bushmaster",K::Assault,true)=="Assault","type mode gun");
-    Check(HeldItemText("Bushmaster",K::Assault,false)=="Bushmaster","name mode gun");
-    Check(HeldItemText("Health",K::Other,true)=="Health","type mode item must keep its label");
-    Check(HeldItemText("Bow",K::Sniper,true)=="Sniper","bow is a sniper");
+    const std::string bushmaster="Bushmaster",health="Health",bow="Bow";
+    Check(HeldItemText(bushmaster,K::Assault,true)=="Assault","type mode gun");
+    Check(HeldItemText(bushmaster,K::Assault,false)=="Bushmaster","name mode gun");
+    Check(HeldItemText(health,K::Other,true)=="Health","type mode item must keep its label");
+    Check(HeldItemText(bow,K::Sniper,true)=="Sniper","bow is a sniper");
+    // The returned view points into the label: a temporary would dangle, so
+    // only lvalue labels may be passed (compile-time check).
+    static_assert(TextFromLabel<const std::string&>&&TextFromLabel<std::string&>,"lvalue labels must be accepted");
+    static_assert(!TextFromLabel<std::string>&&!TextFromLabel<const char*>,"temporary labels must be rejected");
     std::cout<<"PASS: held item lookup\n";
 }
 

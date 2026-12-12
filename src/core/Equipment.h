@@ -81,6 +81,8 @@ inline std::string_view WeaponKindName(WeaponKind kind) {
 inline std::string_view HeldItemText(const std::string& label,WeaponKind kind,bool typeMode) {
     return typeMode&&kind!=WeaponKind::Other?WeaponKindName(kind):std::string_view(label);
 }
+// The result can view the label, so a temporary label would dangle.
+std::string_view HeldItemText(std::string&&,WeaponKind,bool)=delete;
 // Do not equate purchase history with the currently carried inventory.
 inline constexpr bool PlayerValueAvailable=false;
 }
