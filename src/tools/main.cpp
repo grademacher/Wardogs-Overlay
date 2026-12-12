@@ -3981,11 +3981,10 @@ static int ProbeLifeMode(int argc,char** argv){
     else Log("VERDICT: mixed -> inspect the pairs above.");
     return 0;
 }
-// --probe-weapon: one-shot weapon-resolution dump for the local player and
-// every roster player: inventory/held pointers, the ItemId gameplay tag (raw
-// id + decoded name), the held item's class name, and the Reader's resulting
-// label/kind/status — every input of the weapon path, including the 2026-11-19
-// class-name fallback internals.
+// --probe-weapon: one-shot held-item dump for the local player and every
+// roster player: inventory/held pointers, the ItemId gameplay tag (raw id +
+// decoded name), the held-item lookup's label/kind/known, and the Reader's
+// status — every input of the weapon label path.
 static int ProbeWeaponMode(int argc,char** argv){
     const std::uint64_t base=AttachGame();
     if(!base)return 1;
@@ -3996,25 +3995,20 @@ static int ProbeWeaponMode(int argc,char** argv){
     memory.Clear();
     auto frame=reader.Capture(ToolPolicy(false),true,true);
     if(!frame.valid){Log("ERROR: %s (enter a match or the firing range).",frame.status.c_str());return 1;}
-    Log("local + %zu roster player(s); legend: who pawn | inv held | tagId 'tag' | 'class' | 'label' kind status",frame.players.size());
+    Log("local + %zu roster player(s); legend: who pawn | inv held | tagId 'tag' | 'label' kind known | reader status",frame.players.size());
     auto dump=[&](const Wardogs::Player& p,const char* who){
         const auto inventory=p.pawn?reader.Ptr(p.pawn+Wardogs::Offsets::PlayerInventory):0;
         const auto held=inventory?reader.Ptr(inventory+Wardogs::Offsets::InventoryHeldItem):0;
         std::uint32_t id{};
         const bool idOk=held&&reader.Read(held+Wardogs::Offsets::HeldItemId,id)&&id;
         const auto tag=idOk?reader.Name(id):std::string{};
-        const auto klass=held?reader.Ptr(held+Wardogs::Offsets::UObjectClass):0;
-        std::uint32_t cid{};
-        const auto cname=(klass&&reader.Read(klass+0x18,cid)&&cid)?reader.Name(cid):std::string{};
-        // Compute labels here too — the Reader weapon block only runs for
-        // roster players, so the local row would otherwise always read empty.
-        const auto tagLabel=Wardogs::WeaponLabel(tag);
-        const auto classLabel=Wardogs::WeaponClassLabel(cname);
-        const auto& label=!tagLabel.empty()?tagLabel:classLabel;
-        Log("%s %016llX | %016llX %016llX | %08X '%s' | '%s' | '%s' kind %d status %d (probe label '%s')",who,
+        // Look the tag up here too: the Reader weapon block only runs for
+        // roster players, so the local row's reader status stays 0.
+        const auto item=Wardogs::DescribeItem(tag);
+        Log("%s %016llX | %016llX %016llX | %08X '%s' | '%s' kind %d known %d | status %d",who,
             static_cast<unsigned long long>(p.pawn),
             static_cast<unsigned long long>(inventory),static_cast<unsigned long long>(held),
-            id,tag.c_str(),cname.c_str(),p.weapon.c_str(),int(p.weaponKind),p.weaponStatus,label.c_str());
+            id,tag.c_str(),item.label.c_str(),int(item.kind),int(item.known),p.weaponStatus);
     };
     dump(frame.local,"*");
     for(const auto& p:frame.players)dump(p," ");
@@ -6248,7 +6242,7 @@ static int Usage(){
         "--verify-downed     verify the downed-state read [--seconds=N]",
         "--watch-visible     diff visibility fields [--seconds=N --focus=name --marks=crouch --scenes=f6|off --csv=off]",
         "--watch-sound       hunt sound/movement correlates [--seconds=N --players=N --focus=name --csv=off]",
-        "--probe-weapon      one-shot weapon-resolution dump (tag + class fallback)",
+        "--probe-weapon      one-shot held-item dump (tag, label, kind)",
         "--probe-life        compare the pawn life-tag fallback with the verified PlayerState tag [--seconds=N]",
         "--probe-movement    look for player position copies fresher than the root [--seconds=N --players=N]",
         "--find-clock        solo render-time hunt: world clock, then fields equal to it [--seconds=N --radius=M --actors=N]",
