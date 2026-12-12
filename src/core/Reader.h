@@ -281,8 +281,8 @@ struct Player {
     int visible=-1;
     std::string weapon;WeaponKind weaponKind=WeaponKind::Other;
     // 0 disabled, 1 inventory unavailable, 2 no held item, 3 tag read failed,
-    // 4 name unresolved, 5 non-weapon tag, 6 resolved, 7 resolved via class
-    // (tag unreadable), 8 resolved via class (tag not a weapon).
+    // 4 name unresolved (empty or not an item tag), 5 unknown item tag (raw
+    // label shown), 6 known item.
     int weaponStatus{};
     double playerValue=-1;
     bool downed=false,dead=false,hasBones=false;
@@ -701,20 +701,16 @@ public:
                 if(held){
                     std::uint32_t id{};player.weaponStatus=3;
                     if(Read(held+Offsets::HeldItemId,id)&&id){
-                        auto tag=Name(id);
-                        player.weapon=WeaponLabel(tag);
-                        if(!player.weapon.empty()){player.weaponKind=ClassifyWeapon(player.weapon);player.weaponStatus=6;}
+                        // Discovery cadence only; Name() caches. No class-name
+                        // fallback: every held item's class is WDItem (2026-12-12).
+                        const auto tag=Name(id);
+                        auto item=DescribeItem(tag);
+                        // Empty label: the id decoded to nothing, to a name
+                        // outside the item namespace, or to a bare prefix.
+                        if(item.label.empty())player.weaponStatus=4;
                         else {
-                            // Class-name fallback (2026-11-19): resolves the
-                            // held item's UClass name through the pool when the
-                            // ItemId tag decodes to nothing or a non-weapon
-                            // tag. Discovery cadence only; Name() caches.
-                            const auto klass=Ptr(held+Offsets::UObjectClass);
-                            std::uint32_t cid{};
-                            const auto cname=(klass&&Read(klass+0x18,cid)&&cid)?Name(cid):std::string{};
-                            player.weapon=WeaponClassLabel(cname);
-                            if(!player.weapon.empty()){player.weaponKind=ClassifyWeapon(player.weapon);player.weaponStatus=tag.empty()?7:8;}
-                            else player.weaponStatus=tag.empty()?4:5;
+                            player.weapon=std::move(item.label);player.weaponKind=item.kind;
+                            player.weaponStatus=item.known?6:5;
                         }
                     }
                 }
