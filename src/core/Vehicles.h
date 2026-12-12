@@ -110,6 +110,16 @@ inline bool VehiclePoint(const Transform& world,const Transform& bone,Vector& ou
     out=world.Apply(bone.translation);
     return out.Valid()&&(out-world.translation).Length()<=MaxBoneReach;
 }
+// A point moved sideways onto the hull's centerline (its +X/+Z plane): the
+// rocket pods are one weapon whose mesh origin sits on one side (Garrett
+// 2026-12-12: one line, on one pod), so their line starts centered.
+inline Vector CenterOnHull(const Transform& hull,Vector p){
+    const Vector o=hull.Apply({0,0,0}),side=hull.Apply({0,100,0})-o;
+    const double n=side.Length();
+    if(!(n>0))return p;
+    const Vector y=side*(1/n),d=p-o;
+    return p-y*(d.x*y.x+d.y*y.y+d.z*y.z);
+}
 // The end of an aim line: length cm from the pivot along the mesh's +X.
 inline Vector AimEnd(const Transform& world,Vector pivot,double length){
     const Vector o=world.Apply({0,0,0}),x=world.Apply({100,0,0});

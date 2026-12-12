@@ -1062,6 +1062,8 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
         auto dot=[&](Wardogs::Vector at,float r){
             double x{},y{};if(!projection.Project(at,x,y))return;
             draw->AddCircleFilled({float(x),float(y)},r+scale,outline,12);draw->AddCircleFilled({float(x),float(y)},r,fill,12);};
+        std::unordered_map<std::uint64_t,const Wardogs::Transform*> hulls; // group -> its hull's mesh transform
+        for(const auto& v:frame.vehicles)if(!v.gun&&v.actor==v.group)hulls[v.group]=&v.world;
         for(const auto& v:frame.vehicles){
             if(!v.model||!Wardogs::DrawVehicleGroup(v.occupied,opts.vehiclesEmpty,v.localInside,Wardogs::VehicleRelation(frame.local,v),opts.vehiclesHideFriendly))continue;
             const double meters=(v.world.translation-frame.local.position).Length()/100.;
@@ -1071,9 +1073,11 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
                 const std::size_t at=m.wheels.size();
                 if(m.pivot>=0&&m.muzzle>=0&&v.pointValid.size()>=at+2&&v.pointValid[at]&&v.pointValid[at+1]){
                     line(v.points[at],v.points[at+1],2.5f*scale);dot(v.points[at+1],2.5f*scale);}
-                else if(m.aim>0&&v.pointValid.size()>=at+1&&v.pointValid[at]){ // rocket pods: along the mesh's facing
-                    const auto end=Wardogs::AimEnd(v.world,v.points[at],m.aim);
-                    line(v.points[at],end,2.5f*scale);dot(end,2.5f*scale);}
+                else if(m.aim>0&&v.pointValid.size()>=at+1&&v.pointValid[at]){ // rocket pods: along the mesh's facing, on the hull's centerline
+                    const auto hull=hulls.find(v.group);
+                    const auto start=hull!=hulls.end()?Wardogs::CenterOnHull(*hull->second,v.points[at]):v.points[at];
+                    const auto end=Wardogs::AimEnd(v.world,start,m.aim);
+                    line(start,end,2.5f*scale);dot(end,2.5f*scale);}
                 continue;
             }
             const auto corners=Wardogs::HullCorners(v.world,m.lo,m.hi);

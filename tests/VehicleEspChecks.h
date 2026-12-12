@@ -100,6 +100,10 @@ inline void VehicleEspChecks(){
         Expect(m.pivot==0&&m.muzzle<0&&m.aim==PodAimLength&&m.read==std::vector<int>({0}),"model: one-bone pod reads its root and aims");
         Transform world{};world.translation={1000,0,0};const double h=3.14159265358979323846/4;world.rotation={0,0,std::sin(h),std::cos(h)}; // facing +Y
         Expect(Near(AimEnd(world,{1000,0,-21},400),{1000,400,-21}),"aim: along the mesh's facing");
+        // Hull facing +Y at (1000,0,0): its side axis is -X; a pod 120 cm to
+        // one side moves onto the centerline, keeping height and length.
+        Expect(Near(CenterOnHull(world,{880,300,-21}),{1000,300,-21}),"aim: pod line centered on the hull");
+        Transform flat{};Expect(Near(CenterOnHull(flat,{5,7,9}),{5,0,9}),"aim: centered, unrotated hull");
         const auto hull=BuildVehicleModel("SK_ROT_02",{"Root"},{{0,0,0}},VehiclePart::Hull);
         Expect(hull.aim==0&&hull.read.empty(),"model: a one-bone hull does not aim");}
 
