@@ -72,27 +72,62 @@ inline void Utf8Checks() {
 }
 
 inline void WeaponChecks() {
-    const std::pair<std::string_view,WeaponKind> expected[]{
-        {"A91",WeaponKind::Assault},{"AK47M",WeaponKind::Assault},{"Fal",WeaponKind::Assault},{"Galil",WeaponKind::Assault},
-        {"KH2002",WeaponKind::Assault},{"M4",WeaponKind::Assault},{"TAR21",WeaponKind::Assault},{"WEPN_037",WeaponKind::Assault},
-        {"RFB",WeaponKind::Marksman},{"SKS",WeaponKind::Marksman},{"SVDM",WeaponKind::Marksman},{"WEPN_034",WeaponKind::Marksman},
-        {"LMG_02",WeaponKind::LMG},{"M249",WeaponKind::LMG},{"WEPN_036",WeaponKind::LMG},
-        {"AT4",WeaponKind::Launcher},{"CGM4",WeaponKind::Launcher},
-        {"Deagle",WeaponKind::Pistol},{"G60",WeaponKind::Pistol},{"Judge",WeaponKind::Pistol},{"M1911",WeaponKind::Pistol},
-        {"MP5",WeaponKind::SMG},{"MP7",WeaponKind::SMG},{"SMG3",WeaponKind::SMG},{"Vector",WeaponKind::SMG},{"WEPN_031",WeaponKind::SMG},
-        {"M12G",WeaponKind::Shotgun},
-        {"MRAD",WeaponKind::Sniper},{"Mosin",WeaponKind::Sniper},{"SV98",WeaponKind::Sniper},{"WEPN_035",WeaponKind::Sniper}
+    // Every held item probed live on 2026-12-12 (firing range, one probe per
+    // item): full tag as the game reports it -> label and kind.
+    using K=WeaponKind;
+    struct Row{std::string_view tag,label;WeaponKind kind;};
+    const Row expected[]{
+        {"Id.Item.WEPN_033","Bushmaster",K::Assault},{"Id.Item.A91","A-91",K::Assault},{"Id.Item.KH2002","KH-2002",K::Assault},
+        {"Id.Item.AK74M","AK-74",K::Assault},{"Id.Item.TAR21","T-21",K::Assault},{"Id.Item.WEPN_029","Galil",K::Assault},
+        {"Id.Item.M4","M4",K::Assault},{"Id.Item.WEPN_037","TCX-SPR",K::Assault},{"Id.Item.WEPN_030","FAL",K::Assault},
+        {"Id.Item.WEPN_031","PP-19 Bizon",K::SMG},{"Id.Item.SMG_03","PP-19 Vityaz",K::SMG},{"Id.Item.MP9","AMP-9",K::SMG},
+        {"Id.Item.WEPN_028","MP5",K::SMG},{"Id.Item.Vector","Super-45",K::SMG},
+        {"Id.Item.M249","M249",K::LMG},{"Id.Item.LMG_02","PKM",K::LMG},{"Id.Item.WEPN_036","EVO-3",K::LMG},
+        {"Id.Item.SKS","SKS",K::Marksman},{"Id.Item.SVDM","SVD",K::Marksman},{"Id.Item.RFB","BMR-308",K::Marksman},
+        {"Id.Item.WEPN_034","M14",K::Marksman},
+        {"Id.Item.WEPN_035","Scout TD",K::Sniper},{"Id.Item.Mosin","Mosin",K::Sniper},{"Id.Item.SV98","SV-98",K::Sniper},
+        {"Id.Item.MK22","MK22",K::Sniper},{"Id.Item.SR_04","AMR 50",K::Sniper},{"Id.Item.CombatBow","Bow",K::Sniper},
+        {"Id.Item.MP43","MP43",K::Shotgun},{"Id.Item.M500","M500",K::Shotgun},
+        {"Id.Item.Glock17","GGX 17",K::Pistol},{"Id.Item.WEPN_032","GGX 18",K::Pistol},{"Id.Item.Judge","Judge",K::Pistol},
+        {"Id.Item.WEPN_026","M1911",K::Pistol},{"Id.Item.WEPN_027","Deagle",K::Pistol},
+        {"Id.Item.Launcher_04","Verba",K::Launcher},{"Id.Item.RPG7","RPG-7",K::Launcher},{"Id.Item.MMGL","MGL-40",K::Launcher},
+        {"Id.Item.CGM4","MAAWS",K::Launcher},
+        {"Id.Item.M67Grenade","Frag",K::Other},{"Id.Item.Molotov","Molotov",K::Other},
+        {"ID.Item.SmokeGrenade.White","Smoke",K::Other},{"ID.Item.SmokeGrenade.Black","Smoke",K::Other},
+        {"ID.Item.SmokeGrenade.Yellow","Signal nade",K::Other},{"ID.Item.SmokeGrenade.Red","Signal nade",K::Other},
+        {"ID.Item.SmokeGrenade.Blue","Signal nade",K::Other},{"ID.Item.SmokeGrenade.Orange","Signal nade",K::Other},
+        {"Id.Item.IED.Trigger","IED",K::Other},{"Id.Item.C4Trigger","C4",K::Other},{"ID.Item.ATMine","AT mine",K::Other},
+        {"Id.Item.Claymore","Claymore",K::Other},
+        {"ID.Item.MedKit.Standard","Health",K::Other},{"Id.Item.Defibrillator.Standard","Health",K::Other},
+        {"Id.Item.Resuscitator.Cheap","Health",K::Other},{"Id.Item.Resuscitator.Standard","Health",K::Other},
+        {"Id.Item.Bandage","Health",K::Other},{"Id.Item.SuperBandage","Health",K::Other},{"Id.Item.StimPen","Health",K::Other},
+        {"ID.Item.BuildTool.Hammer.Small","Hammer",K::Other},{"ID.Item.BuildTool.Hammer.Medium","Hammer",K::Other},
+        {"ID.Item.BuildTool.Hammer.Large","Hammer",K::Other},
+        {"ID.Item.RepairTool.Wrench.Standard","Repair",K::Other},{"ID.Item.RepairTool.Drill.Light","Repair",K::Other},
+        {"ID.Item.RepairTool.Drill.Heavy","Repair",K::Other},
+        {"Id.Item.FuelCan","Fuel can",K::Other},{"Id.Item.Crowbar","Halligan",K::Other},
+        {"ID.Item.Binoculars","Recon",K::Other},{"ID.Item.Monocular","Recon",K::Other},{"ID.Item.RangeFinder","Recon",K::Other},
+        {"Id.Item.Fists","Fists",K::Other}
     };
-    for(const auto& [name,kind]:expected)Check(ClassifyWeapon(name)==kind,"weapon misclassified");
-    Check(ClassifyWeapon("")==WeaponKind::Other,"empty model classified");
-    Check(ClassifyWeapon("m4")==WeaponKind::Other,"classification must stay case-sensitive");
-    Check(ClassifyWeapon("M4A1")==WeaponKind::Other,"prefix must not match");
-    Check(ClassifyWeapon("AK47")==WeaponKind::Other,"truncated name must not match");
-    Check(WeaponLabel("Item.Weapon.M4")=="M4","weapon label not extracted");
-    Check(WeaponLabel("Item.Armor.Helmet").empty(),"non-weapon tag accepted");
-    Check(WeaponLabel("Item.Weapon.").empty(),"empty weapon tag accepted");
-    Check(WeaponLabel(std::string("Item.Weapon.")+std::string(200,'x')).empty(),"oversize tag accepted");
-    std::cout<<"PASS: weapon classification table and label extraction\n";
+    for(const auto& row:expected){
+        const auto item=DescribeItem(row.tag);
+        Check(item.known&&item.label==row.label&&item.kind==row.kind,(std::string("held item misdescribed: ")+std::string(row.tag)).c_str());
+    }
+    Check(DescribeItem("Id.Item.MedKit.Standard").label=="Health","Id/ID prefix case must not matter");
+    Check(DescribeItem("Item.Weapon.M4").label=="M4"&&DescribeItem("Item.Weapon.M4").known,"legacy prefix dropped");
+    Check(DescribeItem("ID.Item.RepairTool.Drill.Medium").label=="Repair","unseen family variant not covered");
+    Check(DescribeItem("ID.Item.SmokeGrenade.Green").label=="Signal nade","unseen signal color not covered");
+    {const auto u=DescribeItem("Id.Item.M4A1");Check(u.label=="M4A1"&&!u.known&&u.kind==K::Other,"prefix must not match");}
+    Check(!DescribeItem("Id.Item.MedKitX").known,"family rule must require the dot");
+    Check(!DescribeItem("Id.Item.m4").known,"table match stays case-sensitive");
+    {const auto u=DescribeItem("Gameplay.Other.Thing");Check(u.label=="Gameplay.Other.Thing"&&!u.known,"foreign tag must pass through raw");}
+    Check(DescribeItem("").label.empty()&&!DescribeItem("").known,"empty tag");
+    Check(DescribeItem("Id.Item."+std::string(300,'x')).label.size()<=128,"oversize tag not truncated");
+    Check(HeldItemText("Bushmaster",K::Assault,true)=="Assault","type mode gun");
+    Check(HeldItemText("Bushmaster",K::Assault,false)=="Bushmaster","name mode gun");
+    Check(HeldItemText("Health",K::Other,true)=="Health","type mode item must keep its label");
+    Check(HeldItemText("Bow",K::Sniper,true)=="Sniper","bow is a sniper");
+    std::cout<<"PASS: held item lookup\n";
 }
 
 namespace Discovery {
@@ -192,7 +227,7 @@ inline void DiscoveryChecks() {
     PutName(mem,TagAlive,"State.Player.Vitality.Alive");
     PutName(mem,TagCritical,"State.Player.Vitality.Critical");
     PutName(mem,TagDead,"State.Player.Vitality.Dead");
-    PutName(mem,TagWeaponM4,"Item.Weapon.M4");
+    PutName(mem,TagWeaponM4,"ID.Item.WEPN_033");
 
     const Vector p0{1000,2000,300},p1{1100,2100,300},p2{1500,2500,300},p3{2000,3000,300};
     const auto local=AddPlayer(mem,0,p0),one=AddPlayer(mem,1,p1),two=AddPlayer(mem,2,p2),three=AddPlayer(mem,3,p3);
@@ -235,7 +270,7 @@ inline void DiscoveryChecks() {
     Check(pp2->lifeKind==1&&pp2->downed&&!pp2->dead,"critical tag misresolved");
     Check(pp3->lifeKind==2&&pp3->dead&&pp3->health==0,"dead tag misresolved");
     Check(healthy.lifeTags==std::array<std::uint32_t,3>{TagAlive,TagCritical,TagDead},"frame life tags not collected");
-    Check(pp2->weapon=="M4"&&pp2->weaponKind==WeaponKind::Assault&&pp2->weaponStatus==6,"weapon resolution failed");
+    Check(pp2->weapon=="Bushmaster"&&pp2->weaponKind==WeaponKind::Assault&&pp2->weaponStatus==6,"weapon resolution failed");
     Check(pp1->weaponStatus==1,"missing inventory should report status 1");
     Check(pp3->weaponStatus==2,"empty held item should report status 2");
     Check(pp1->hasBones&&pp1->boneValid[0]&&pp2->hasBones,"skeleton assembly failed");
