@@ -61,6 +61,7 @@ inline void VehicleEspChecks(){
     Expect(ClassifyVehicleType("B_TNK_01_C")==VehiclePart::Hull,"type: tank is a hull");
     Expect(ClassifyVehicleType("WDVehicleWeapon")==VehiclePart::Gun,"type: vehicle weapon is a gun");
     Expect(ClassifyVehicleType("WDRotaryVehicle")==VehiclePart::Hull,"type: helicopter is a hull");
+    Expect(ClassifyVehicleType("B_SPW_C")==VehiclePart::Hull,"type: APC is a hull");
     Expect(!VehicleLooksUnmarked("WDRotaryVehicle"),"unmarked: helicopter is marked now");
     Expect(!ClassifyVehicleType("WDVehicleWeaponExtension"),"type: weapon extension is not a part");
     Expect(!ClassifyVehicleType("GC_Vehicle_Horn_C"),"type: horn effect is not a part");

@@ -26,10 +26,11 @@
 
 namespace Wardogs {
 enum class VehiclePart : std::uint8_t {Hull,Gun};
-// Exact classes from the 2026-12-11 survey; WDRotaryVehicle (helicopter)
-// from the overlay log 2026-12-12, its mesh field not surveyed yet.
+// Exact classes from the surveys: 2026-12-11 (wheeled, tanks, guns),
+// 2026-12-12 WDRotaryVehicle (helicopters) and B_SPW_C, the APC (live match
+// scan; its name has no vehicle word, so the guess rule would miss it).
 inline std::optional<VehiclePart> ClassifyVehicleType(std::string_view name){
-    if(name=="WDWheeledVehiclePawn"||name=="WDRotaryVehicle"||name.starts_with("B_TNK_"))return VehiclePart::Hull;
+    if(name=="WDWheeledVehiclePawn"||name=="WDRotaryVehicle"||name.starts_with("B_TNK_")||name.starts_with("B_SPW_"))return VehiclePart::Hull;
     if(name=="WDVehicleWeapon")return VehiclePart::Gun;
     return std::nullopt;
 }
