@@ -69,6 +69,8 @@ inline void VehicleEspChecks(){
     Expect(!ClassifyVehicleType("BP_PlayerCharacter_C"),"type: player is not a part");
     Expect(VehicleLooksUnmarked("BP_Heli_Transport_C"),"unmarked: helicopter-looking name is logged");
     Expect(!VehicleLooksUnmarked("GC_Vehicle_Horn_C"),"unmarked: effects are not logged");
+    Expect(!VehicleLooksUnmarked("B_Buildable_HBlock_QuadWall_C")&&!VehicleLooksUnmarked("B_Buildable_StationaryVehicle_C")
+        &&!VehicleLooksUnmarked("WDStationaryVehicle")&&!VehicleLooksUnmarked("WDStationaryVehicle_Loudspeaker"),"unmarked: buildables and stationary pieces are not vehicles (match 2026-12-12)");
     Expect(!VehicleLooksUnmarked("WDVehicleWeapon"),"unmarked: marked types are not logged");
 
     Expect(VehicleLabel("SK_TNK_02")=="TNK 02","label: SK_TNK_02");
@@ -184,12 +186,11 @@ inline void VehicleEspChecks(){
         Expect(indexer.Unseen(actors).size()==3,"index: all actors unseen at first");
         Expect(indexer.Update(1,actors,reads),"index: first pass changes the index");
         const auto& index=indexer.Index();
-        Expect(index.entries.size()==3,"index: hull and gun indexed, the helicopter-looking type kept as a guess");
+        Expect(index.entries.size()==2,"index: hull and gun indexed, the helicopter-looking type not");
         const auto unmarked=indexer.TakeUnmatched();
         Expect(unmarked.size()==1&&unmarked[0]=="BP_Heli_Transport_C","index: unmarked vehicle-looking type reported once");
         const VehicleEntry* hull=nullptr;const VehicleEntry* gun=nullptr;
-        for(const auto& e:index.entries)if(!e.guessed)(e.part==VehiclePart::Hull?hull:gun)=&e;
-        Expect(std::count_if(index.entries.begin(),index.entries.end(),[](const VehicleEntry& e){return e.guessed&&!e.model;})==1,"index: the guess has no model yet");
+        for(const auto& e:index.entries)(e.part==VehiclePart::Hull?hull:gun)=&e;
         Expect(hull&&gun,"index: one of each part");
         Expect(hull->mesh==0x2100&&gun->mesh==0x3200,"index: meshes from the part's mesh field");
         Expect(hull->model&&hull->model->label=="TNK 02"&&gun->model&&gun->model->muzzle==2,"index: models read and named");
@@ -203,37 +204,18 @@ inline void VehicleEspChecks(){
         // One missed list read keeps a vehicle; three in a row drop it.
         const std::vector<std::uint64_t> without{0x1200,0x1300};
         indexer.Update(1,without,reads);indexer.Update(1,without,reads);
-        Expect(indexer.Index().entries.size()==3,"index: two missed passes keep the hull");
+        Expect(indexer.Index().entries.size()==2,"index: two missed passes keep the hull");
         indexer.Update(1,without,reads);
-        Expect(indexer.Index().entries.size()==2,"index: three missed passes drop the hull");
+        Expect(indexer.Index().entries.size()==1,"index: three missed passes drop the hull");
         const VehicleEntry* lone=nullptr;for(const auto& e:indexer.Index().entries)if(e.actor==0x1200)lone=&e;
         Expect(lone&&lone->group==0x1200,"index: a gun without its hull is its own group");
         // A reused address with a new type is dropped and re-classified.
         g.pointers[0x1200+Offsets::UObjectClass]=otherType;
         indexer.Update(1,without,reads);
-        Expect(indexer.Index().entries.size()==2&&std::all_of(indexer.Index().entries.begin(),indexer.Index().entries.end(),[](const VehicleEntry& e){return e.guessed;}),"index: a changed type drops the entry, re-classified as its new type");
+        Expect(indexer.Index().entries.empty(),"index: a changed type drops the entry");
         // A new world starts over.
         g.pointers[0x1200+Offsets::UObjectClass]=gunType;
-        Expect(indexer.Update(2,actors,reads)&&indexer.Index().world==2&&indexer.Index().entries.size()==3,"index: world change rebuilds");}
-
-    // Types not surveyed (the APC): a vehicle-looking name with a vehicle-sized
-    // model is drawn as a hull, with its team; a small one is dropped for good.
-    {   FakeGame g;g.names={{0x7001,"B_APC_01_C"},{0x7002,"BP_Vehicle_Mirror_C"},{0x5001,"SK_APC_01"},{0x5002,"SK_Mirror"},{0xFC,"WDFactionComponent"}};
-        g.bones={{0x5001,{"root_J","wheelSpinR_01_J","hull_J","a","b","c","d","e","f","g","h","i","j","k","l","m","n","o","p","q","r","s","t","u","v","w","x","y"}},
-                 {0x5002,{"root_J","mirror_J"}}}; // reference x = 10 cm per bone: the APC is 270 cm long, the mirror 10 cm
-        g.Actor(0x10000,0x7001,0x2100,0x2100,Offsets::VehicleHullMesh,0x5001);
-        g.pointers[0x10000+0x900]=0xC0000;g.pointers[0xC0000+Offsets::UObjectClass]=0xFC;g.words[0xC0000+Offsets::FactionTag]=0x23873;
-        g.Actor(0x20000,0x7002,0x2200,0x2200,Offsets::VehicleHullMesh,0x5002);
-        g.Actor(0x30000,0x7002,0x2300,0x2300,Offsets::VehicleHullMesh,0x5002);
-        VehicleIndexer indexer;auto reads=g.Reads();
-        indexer.Update(1,{0x10000,0x20000},reads);
-        const auto& e=indexer.Index().entries;
-        Expect(e.size()==1&&e[0].actor==0x10000&&e[0].guessed&&e[0].part==VehiclePart::Hull&&e[0].model,"guess: APC drawn as a hull, the mirror dropped");
-        Expect(e[0].factionId==0x23873&&e[0].model->wheels.size()==1,"guess: APC team and wheels read");
-        const auto accepted=indexer.TakeAccepted();const auto rejected=indexer.TakeRejected();
-        Expect(accepted.size()==1&&accepted[0].first=="B_APC_01_C"&&rejected.size()==1&&rejected[0]=="BP_Vehicle_Mirror_C","guess: accepted and rejected reported");
-        indexer.Update(1,{0x10000,0x20000,0x30000},reads);
-        Expect(indexer.Index().entries.size()==1&&indexer.TakeAccepted().empty()&&indexer.TakeRejected().empty(),"guess: a rejected type stays out, reported once");}
+        Expect(indexer.Update(2,actors,reads)&&indexer.Index().world==2&&indexer.Index().entries.size()==2,"index: world change rebuilds");}
 
     // Helicopter: the hull mesh field holds something without a model, the
     // root is the mesh (class not surveyed): the root wins.

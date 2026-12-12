@@ -28,17 +28,19 @@ namespace Wardogs {
 enum class VehiclePart : std::uint8_t {Hull,Gun};
 // Exact classes from the surveys: 2026-12-11 (wheeled, tanks, guns),
 // 2026-12-12 WDRotaryVehicle (helicopters) and B_SPW_C, the APC (live match
-// scan; its name has no vehicle word, so the guess rule would miss it).
+// scan; its name has no vehicle word). New vehicles are added here after a survey.
 inline std::optional<VehiclePart> ClassifyVehicleType(std::string_view name){
     if(name=="WDWheeledVehiclePawn"||name=="WDRotaryVehicle"||name.starts_with("B_TNK_")||name.starts_with("B_SPW_"))return VehiclePart::Hull;
     if(name=="WDVehicleWeapon")return VehiclePart::Gun;
     return std::nullopt;
 }
-// Vehicle-looking type names that no rule marks, for the log (effects are
-// GC_ cues, never drawn).
+// Vehicle-looking type names that no rule marks, logged once so a new vehicle
+// can be surveyed (not drawn: Garrett 2026-12-12). Effects are GC_ cues; built fortifications and
+// stationary pieces (B_Buildable_*, *StationaryVehicle*: match 2026-12-12,
+// "QuadWall" matched "Quad") are many and never vehicles.
 inline bool VehicleLooksUnmarked(std::string_view name){
-    return !ClassifyVehicleType(name)&&!name.starts_with("GC_")&&name!="WDVehicleWeaponExtension"&&name!="MDestroyedVehicle"
-        &&name!="MVehicleEnvironmentSettingsActor"&&LooksLikeVehicle(name);
+    return !ClassifyVehicleType(name)&&!name.starts_with("GC_")&&!name.starts_with("B_Buildable")&&name.find("StationaryVehicle")==std::string_view::npos
+        &&name!="WDVehicleWeaponExtension"&&name!="MDestroyedVehicle"&&name!="MVehicleEnvironmentSettingsActor"&&LooksLikeVehicle(name);
 }
 inline bool ContainsNoCase(std::string_view text,std::string_view part){
     return std::search(text.begin(),text.end(),part.begin(),part.end(),[](char a,char b){
@@ -153,13 +155,7 @@ struct VehicleEntry {
     int worldOffset=-1;            // mesh world transform offset
     Vector position{};bool positioned=false;
     int missing{};                 // list passes in a row without this actor
-    bool guessed=false;            // a type not surveyed, kept as a hull while its model is vehicle-sized
 };
-// Types not surveyed whose name looks like a vehicle (the APC, never in the
-// firing range, Garrett 2026-12-12) are drawn as hulls once their model
-// proves vehicle-sized: this long in some direction (cm).
-inline constexpr double GuessedMinSize=200;
-inline bool VehicleSized(const VehicleModel& m){return std::max({m.hi.x-m.lo.x,m.hi.y-m.lo.y,m.hi.z-m.lo.z})>=GuessedMinSize;}
 struct VehicleIndex {
     std::uint64_t world{};
     std::vector<VehicleEntry> entries;
@@ -221,29 +217,17 @@ public:
                 if(failedNames.contains(type))continue;
                 const auto name=r.name(type);
                 if(name.empty()){failedNames.insert(type);continue;}
-                auto part=ClassifyVehicleType(name);
-                if(!part&&VehicleLooksUnmarked(name)){unmatched_.push_back(name);part=VehiclePart::Hull;guessed_.insert(type);}
-                known=types_.emplace(type,part).first;
+                if(VehicleLooksUnmarked(name))unmatched_.push_back(name);
+                known=types_.emplace(type,ClassifyVehicleType(name)).first;
             }
             if(known->second){
-                VehicleEntry e;e.actor=actor;e.type=type;e.part=*known->second;e.guessed=guessed_.contains(type);
+                VehicleEntry e;e.actor=actor;e.type=type;e.part=*known->second;
                 Refresh(e,r);
                 if(!e.root)continue; // retried next call
                 index_.entries.push_back(std::move(e));changed=true;
             }
             seen_.insert(actor);
         }
-        // A guessed type with a small model is not a vehicle: dropped for good.
-        for(auto it=index_.entries.begin();it!=index_.entries.end();){
-            if(!it->guessed||!it->model){++it;continue;}
-            if(VehicleSized(*it->model)){
-                if(accepted_.insert(it->type).second)acceptedNames_.push_back({r.name(it->type),it->model->label});
-                ++it;continue;}
-            types_[it->type]=std::nullopt;guessed_.erase(it->type);
-            if(rejected_.insert(it->type).second)rejectedNames_.push_back(r.name(it->type));
-            it=index_.entries.erase(it);changed=true;
-        }
-        std::erase_if(index_.entries,[&](const VehicleEntry& e){return e.guessed&&!types_[e.type];});
         changed|=Regroup(r);
         return changed;
     }
@@ -252,15 +236,11 @@ public:
         for(const auto a:actors)if(a&&!seen_.contains(a))out.push_back(a);
         return out;
     }
-    void Reset(){index_={};seen_.clear();types_.clear();models_.clear();modelTries_.clear();factionField_.clear();classNames_.clear();
-        guessed_.clear();accepted_.clear();rejected_.clear();acceptedNames_.clear();rejectedNames_.clear();}
+    void Reset(){index_={};seen_.clear();types_.clear();models_.clear();modelTries_.clear();factionField_.clear();classNames_.clear();}
     // The team field found for a type: offset, 0 while unknown or not found.
     std::uint64_t FactionField(std::uint64_t type) const {auto it=factionField_.find(type);return it==factionField_.end()?0:it->second.offset;}
     const VehicleIndex& Index() const {return index_;}
     std::vector<std::string> TakeUnmatched(){return std::exchange(unmatched_,{});}
-    // Guessed types accepted (type name, model label) and rejected since the last call.
-    std::vector<std::pair<std::string,std::string>> TakeAccepted(){return std::exchange(acceptedNames_,{});}
-    std::vector<std::string> TakeRejected(){return std::exchange(rejectedNames_,{});}
 private:
     // Root, mesh, model, bone buffers and position of one part.
     bool Refresh(VehicleEntry& e,const VehicleReads& r){
@@ -353,8 +333,6 @@ private:
     std::unordered_map<std::uint64_t,std::shared_ptr<const VehicleModel>> models_;
     std::unordered_map<std::uint64_t,int> modelTries_;
     std::vector<std::string> unmatched_;
-    std::unordered_set<std::uint64_t> guessed_,accepted_,rejected_;
-    std::vector<std::pair<std::string,std::string>> acceptedNames_;std::vector<std::string> rejectedNames_;
     struct FactionSearch {std::uint64_t offset{};int tries{};};
     std::unordered_map<std::uint64_t,FactionSearch> factionField_; // per type
     std::unordered_map<std::uint64_t,std::string> classNames_;    // class -> name, for the team search

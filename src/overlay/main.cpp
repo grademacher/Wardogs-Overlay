@@ -675,9 +675,7 @@ static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
             }
             if(!ranges.empty())memory.Prefetch(ranges);
             const bool vehiclesChanged=vehicles.Update(world,actors,vehicleReads);
-            for(const auto& name:vehicles.TakeUnmatched())Log("Vehicles: type '%s' looks like a vehicle but was not surveyed - drawn if its model is vehicle-sized",name.c_str());
-            for(const auto& [name,label]:vehicles.TakeAccepted())Log("Vehicles: type '%s' (not surveyed) drawn as a vehicle, model '%s'",name.c_str(),label.c_str());
-            for(const auto& name:vehicles.TakeRejected())Log("Vehicles: type '%s' (not surveyed) has a small model - not a vehicle",name.c_str());
+            for(const auto& name:vehicles.TakeUnmatched())Log("Vehicles: type '%s' looks like a vehicle but is not marked (survey it with --dump-vehicles)",name.c_str());
             const auto& index=vehicles.Index();
             for(const auto& e:index.entries)if(e.model&&modelsLogged.insert(e.asset).second)
                 Log("Vehicles: %s model '%s' - %d bones, %zu wheels%s",e.part==Wardogs::VehiclePart::Hull?"hull":"gun",e.model->label.c_str(),e.model->bones,e.model->wheels.size(),e.model->aim>0?", aim line":e.model->pivot>=0?", gun line":"");
