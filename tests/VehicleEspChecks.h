@@ -94,7 +94,14 @@ inline void VehicleEspChecks(){
         Expect(bare.read.empty()&&bare.pivot<0,"model: a hull without wheel joints reads no bones");
         Expect(m.read==std::vector<int>({2,3,4,5,6}),"model: hull reads wheels only");}
     {   const auto m=BuildVehicleModel("SK_Odd",{"a","b","c"},{{0,0,0},{50,0,0},{0,0,10}},VehiclePart::Gun);
-        Expect(m.pivot==0&&m.muzzle==1,"model: no named joints: root to the farthest bone");}
+        Expect(m.pivot==0&&m.muzzle==1&&m.aim==0,"model: no named joints: root to the farthest bone");}
+    // Rocket pods (survey 2026-12-12): one bone, an aim line along the mesh's +X.
+    {   const auto m=BuildVehicleModel("SKM_ROT_02_MisslePods_01a",{"Root"},{{0,0,-21}},VehiclePart::Gun);
+        Expect(m.pivot==0&&m.muzzle<0&&m.aim==PodAimLength&&m.read==std::vector<int>({0}),"model: one-bone pod reads its root and aims");
+        Transform world{};world.translation={1000,0,0};const double h=3.14159265358979323846/4;world.rotation={0,0,std::sin(h),std::cos(h)}; // facing +Y
+        Expect(Near(AimEnd(world,{1000,0,-21},400),{1000,400,-21}),"aim: along the mesh's facing");
+        const auto hull=BuildVehicleModel("SK_ROT_02",{"Root"},{{0,0,0}},VehiclePart::Hull);
+        Expect(hull.aim==0&&hull.read.empty(),"model: a one-bone hull does not aim");}
 
     // Hull box: bounds through the mesh's world transform.
     {   Transform t{};t.translation={100,0,0};

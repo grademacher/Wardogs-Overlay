@@ -56,9 +56,11 @@ struct VehicleModel {
     int bones{};
     std::vector<int> wheels;       // wheel spin joints (hulls)
     int pivot=-1,muzzle=-1;        // gun line (guns)
+    double aim=0;                  // >0: no muzzle; the line runs this far (cm) along the mesh's +X from the pivot (rocket pods)
     std::vector<int> read;         // bones read per frame: wheels, then pivot and muzzle
     Vector lo{},hi{};              // reference-pose bounds (component space): the hull box
 };
+inline constexpr double PodAimLength=400; // cm
 // Hulls draw wheels and a box (a hull's own muzzle sockets, exhausts on the
 // tank hull, are not a gun); guns draw a line from pivot to muzzle.
 inline VehicleModel BuildVehicleModel(std::string_view asset,const std::vector<std::string>& names,const std::vector<Vector>& reference,VehiclePart part){
@@ -78,10 +80,12 @@ inline VehicleModel BuildVehicleModel(std::string_view asset,const std::vector<s
             double farthest=0;
             for(int i=0;i<int(reference.size());++i)if(const double d=(reference[i]-reference[m.pivot]).Length();d>farthest){farthest=d;m.muzzle=i;}
         }
-        if(m.muzzle<0)m.pivot=-1;
+        // One bone, no line between bones (helicopter rocket pods, survey
+        // 2026-12-12): fixed to the hull and facing its nose, the mesh's +X.
+        if(m.muzzle<0&&m.pivot>=0)m.aim=PodAimLength;
     }
     m.read=m.wheels;
-    if(m.pivot>=0){m.read.push_back(m.pivot);m.read.push_back(m.muzzle);}
+    if(m.pivot>=0){m.read.push_back(m.pivot);if(m.muzzle>=0)m.read.push_back(m.muzzle);}
     if(!reference.empty()){
         m.lo=m.hi=reference[0];
         for(const auto& p:reference){
@@ -105,6 +109,12 @@ inline bool VehiclePoint(const Transform& world,const Transform& bone,Vector& ou
     if(!BoneUsable(bone))return false;
     out=world.Apply(bone.translation);
     return out.Valid()&&(out-world.translation).Length()<=MaxBoneReach;
+}
+// The end of an aim line: length cm from the pivot along the mesh's +X.
+inline Vector AimEnd(const Transform& world,Vector pivot,double length){
+    const Vector o=world.Apply({0,0,0}),x=world.Apply({100,0,0});
+    const Vector d=x-o;const double n=d.Length();
+    return n>0?pivot+d*(length/n):pivot;
 }
 // Seated players: head and spine only (Garrett 2026-12-11). Skeleton slots
 // 0-5 run head to pelvis.

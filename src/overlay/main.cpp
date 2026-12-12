@@ -555,7 +555,7 @@ static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
     // Bone table in component space (same read as WardogsTools --dump-vehicles).
     vehicleReads.skeleton=[&](std::uint64_t asset,std::vector<std::string>& names,std::vector<Wardogs::Vector>& reference){
         Wardogs::Array info{},pose{};
-        if(!reader.Read(asset+O::RawRefBoneInfo,info)||!Wardogs::Pointer(info.data)||info.count<2||info.count>1024||info.capacity<info.count)return false;
+        if(!reader.Read(asset+O::RawRefBoneInfo,info)||!Wardogs::Pointer(info.data)||info.count<1||info.count>1024||info.capacity<info.count)return false; // one bone: rocket pods
         if(!reader.Read(asset+O::RawRefBoneInfo+0x10,pose)||!Wardogs::Pointer(pose.data)||pose.count!=info.count)return false;
         struct Info {std::uint32_t name,number;std::int32_t parent;};
         std::vector<Info> infos(info.count);std::vector<Wardogs::Transform> local(info.count);
@@ -678,7 +678,7 @@ static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
             for(const auto& name:vehicles.TakeUnmatched())Log("Vehicles: type '%s' looks like a vehicle but is not marked",name.c_str());
             const auto& index=vehicles.Index();
             for(const auto& e:index.entries)if(e.model&&modelsLogged.insert(e.asset).second)
-                Log("Vehicles: %s model '%s' - %d bones, %zu wheels%s",e.part==Wardogs::VehiclePart::Hull?"hull":"gun",e.model->label.c_str(),e.model->bones,e.model->wheels.size(),e.model->pivot>=0?", gun line":"");
+                Log("Vehicles: %s model '%s' - %d bones, %zu wheels%s",e.part==Wardogs::VehiclePart::Hull?"hull":"gun",e.model->label.c_str(),e.model->bones,e.model->wheels.size(),e.model->aim>0?", aim line":e.model->pivot>=0?", gun line":"");
             if(vehiclesChanged){
                 std::size_t hulls=0,guns=0,noModel=0,teams=0;
                 for(const auto& e:index.entries){(e.part==Wardogs::VehiclePart::Hull?hulls:guns)++;if(!e.model)++noModel;if(e.factionData||e.factionId)++teams;}
@@ -1069,8 +1069,11 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
             const auto& m=*v.model;
             if(v.gun){
                 const std::size_t at=m.wheels.size();
-                if(m.pivot>=0&&v.pointValid.size()>=at+2&&v.pointValid[at]&&v.pointValid[at+1]){
+                if(m.pivot>=0&&m.muzzle>=0&&v.pointValid.size()>=at+2&&v.pointValid[at]&&v.pointValid[at+1]){
                     line(v.points[at],v.points[at+1],2.5f*scale);dot(v.points[at+1],2.5f*scale);}
+                else if(m.aim>0&&v.pointValid.size()>=at+1&&v.pointValid[at]){ // rocket pods: along the mesh's facing
+                    const auto end=Wardogs::AimEnd(v.world,v.points[at],m.aim);
+                    line(v.points[at],end,2.5f*scale);dot(end,2.5f*scale);}
                 continue;
             }
             const auto corners=Wardogs::HullCorners(v.world,m.lo,m.hi);
@@ -1540,9 +1543,10 @@ static Wardogs::Frame TestFrame(double time){
         {{0,0,0},{330,140,190},{-300,-140,0},{250,137,45},{0,137,45},{-250,137,45},{250,-137,45},{0,-137,45},{-250,-137,45}},Wardogs::VehiclePart::Hull));
     static const auto turret=std::make_shared<const Wardogs::VehicleModel>(Wardogs::BuildVehicleModel("SK_TNK_02_Turret",
         {"rootTurret_J","turretPitch_Attach","muzzleFlash_01_Socket"},{{0,0,0},{97,0,64},{901,0,70}},Wardogs::VehiclePart::Gun));
+    static const auto pods=std::make_shared<const Wardogs::VehicleModel>(Wardogs::BuildVehicleModel("SKM_ROT_02_MisslePods_01a",{"Root"},{{0,0,-21}},Wardogs::VehiclePart::Gun));
     static const std::vector<Wardogs::Vector> hullRef{{250,137,45},{0,137,45},{-250,137,45},{250,-137,45},{0,-137,45},{-250,-137,45}};
     auto part=[&](std::uint64_t actor,std::uint64_t group,const std::shared_ptr<const Wardogs::VehicleModel>& model,Wardogs::Vector at,double yaw,const std::vector<Wardogs::Vector>& ref,bool occupied,std::uint32_t team){
-        Wardogs::VehicleView v;v.actor=actor;v.group=group;v.gun=model==turret;v.model=model;v.occupied=occupied;v.factionId=team;
+        Wardogs::VehicleView v;v.actor=actor;v.group=group;v.gun=model==turret||model==pods;v.model=model;v.occupied=occupied;v.factionId=team;
         if(occupied)v.occupants=Wardogs::Relation::Enemy;
         const double h=yaw*3.141592653589793/360.;v.world.rotation={0,0,std::sin(h),std::cos(h)};v.world.translation=at;
         for(const auto& r:ref){v.points.push_back(v.world.Apply(r));v.pointValid.push_back(true);}
@@ -1551,6 +1555,7 @@ static Wardogs::Frame TestFrame(double time){
     part(0xA01,0xA00,turret,{1000,350,20},30+std::sin(time)*20,{{97,0,64},{901,0,70}},true,0);
     part(0xB00,0xB00,hull,{1200,-250,-170},-60,hullRef,false,2); // empty enemy: drawn with "Show empty vehicles"
     part(0xC00,0xC00,hull,{1500,650,-170},10,hullRef,false,1);   // empty friendly: hidden by "Hide friendly vehicles"
+    part(0xB01,0xB00,pods,{1200,-250,30},-60,{{0,0,-21}},false,2);    // rocket pods on the empty enemy: an aim line
     f.players[5].seatedIn=0xA00;
     return f;
 }

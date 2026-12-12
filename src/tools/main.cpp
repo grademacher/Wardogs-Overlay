@@ -5417,7 +5417,9 @@ struct MeshProbe {std::uint64_t mesh{},asset{};std::size_t meshOffset{};int bone
 static std::optional<MeshProbe> ReadSkeleton(Wardogs::Reader& reader,std::uint64_t comp,std::uint64_t asset){
     namespace O=Wardogs::Offsets;
     Wardogs::Array info{},refPose{};
-    if(!reader.Read(asset+O::RawRefBoneInfo,info)||!Wardogs::Pointer(info.data)||info.count<2||info.count>1024||info.capacity<info.count)return std::nullopt;
+    // One bone is allowed (2026-12-12: helicopter rocket pods were "unreadable").
+    if(!reader.Read(asset+O::RawRefBoneInfo,info)||!Wardogs::Pointer(info.data)||info.count<1||info.count>1024||info.capacity<info.count){
+        Log("skeleton-unreadable: asset 0x%llX bone info data 0x%llX count %d capacity %d",static_cast<unsigned long long>(asset),static_cast<unsigned long long>(info.data),info.count,info.capacity);return std::nullopt;}
     if(!reader.Read(asset+O::RawRefBoneInfo+0x10,refPose)||!Wardogs::Pointer(refPose.data)||refPose.count!=info.count)return std::nullopt;
     struct Info {std::uint32_t name,number;std::int32_t parent;};
     std::vector<Info> infos(info.count);std::vector<Wardogs::Transform> local(info.count);
@@ -5617,6 +5619,19 @@ static int DumpVehiclesMode(int argc,char** argv){
             std::snprintf(b,sizeof(b),"%s'%s' move %.0fcm turn %.0f deg",k?", ":"",i<int(bones.size())?bones[i].c_str():"?",v.motion[i].moveCm,v.motion[i].turnDeg);moving+=b;}
         Log("vehicle-pose: '%s' model '%s' actor 0x%llX reads %d ok %d | top speed %.1f m/s | mesh-root gap %.0f cm | unusable bones %d | %s%s",name.c_str(),v.asset?names.Get(v.asset).c_str():"?",static_cast<unsigned long long>(actor),
             v.reads,v.good,v.topSpeed,v.maxGap,v.unusable,order.empty()?"no bone moved":"moving bones: ",moving.c_str());
+        // Which way the mesh faces (its +X, +Y, +Z in the world), and its
+        // first bone's +X in the mesh: guns without a muzzle (rocket pods)
+        // need a direction, compared here with the hull they sit on.
+        Wardogs::Transform w{};
+        for(const int off:{0x210,0x1D0,0x1E0})if(reader.Read(v.mesh+off,w)&&w.Valid())break;
+        if(w.Valid()){
+            const auto o=w.Apply({0,0,0}),x=w.Apply({100,0,0})-o,y=w.Apply({0,100,0})-o,z=w.Apply({0,0,100})-o;
+            Log("vehicle-axes: '%s' model '%s' actor 0x%llX | mesh +X (%.2f,%.2f,%.2f) +Y (%.2f,%.2f,%.2f) +Z (%.2f,%.2f,%.2f)",name.c_str(),v.asset?names.Get(v.asset).c_str():"?",
+                static_cast<unsigned long long>(actor),x.x/100,x.y/100,x.z/100,y.x/100,y.y/100,y.z/100,z.x/100,z.y/100,z.z/100);
+        }
+        if(v.baseline.size()==1||(sk!=skeletons.end()&&sk->second.bones<=3))
+            for(std::size_t i=0;i<v.baseline.size();++i){const auto& b=v.baseline[i];const auto f=b.Apply({100,0,0})-b.translation;
+                Log("vehicle-axes:   bone %zu '%s' at (%.0f,%.0f,%.0f) +X (%.2f,%.2f,%.2f)",i,i<bones.size()?bones[i].c_str():"?",b.translation.x,b.translation.y,b.translation.z,f.x/100,f.y/100,f.z/100);}
     };
     // Team search (2026-12-12): the local team as the overlay reads it (the
     // faction object FactionComponent+0x80, or state+0x5F0, and its tag id),
