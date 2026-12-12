@@ -5628,7 +5628,8 @@ static int DumpVehiclesMode(int argc,char** argv){
     if(teamFaction)reader.Read(teamFaction+O::FactionTag,teamTag);
     Log("vehicle-team: local faction object 0x%llX tag 0x%X (player read: object 0x%llX tag 0x%X)%s",static_cast<unsigned long long>(teamFaction),teamTag,
         static_cast<unsigned long long>(frame.local.factionData),frame.local.factionId,teamFaction||teamTag?"":" - TEAM UNREAD, the team search is off");
-    struct TeamScan {std::vector<Wardogs::TeamHit> hits;std::map<std::size_t,std::string> pointsAt;double at{-1};};
+    if(teamFaction)Log("vehicle-team: local faction object type '%s'",names.Get(reader.Ptr(teamFaction+O::UObjectClass)).c_str());
+    struct TeamScan {std::vector<Wardogs::TeamHit> hits;std::map<std::size_t,std::string> pointsAt;std::vector<std::string> deep;double at{-1};};
     std::unordered_map<std::uint64_t,TeamScan> teamScans; // latest scan per vehicle (kept after it is gone)
     std::unordered_map<std::uint64_t,std::uint64_t> teamScanType;
     auto describeHit=[](const Wardogs::TeamHit& h,const std::string& object){
@@ -5636,32 +5637,100 @@ static int DumpVehiclesMode(int argc,char** argv){
         if(h.hop<0)std::snprintf(b,sizeof(b),"+0x%03zX holds the %s",h.offset,h.tag?"tag id":"faction object");
         else std::snprintf(b,sizeof(b),"+0x%03zX -> '%s' +0x%03X holds the %s",h.offset,object.c_str(),h.hop,h.tag?"tag id":"faction object");
         return std::string(b);};
+    // Wider search (second pass 2026-12-12, the first found nothing within
+    // 0x800 bytes and one hop): 0x2000 bytes of the actor, the objects its
+    // fields point at, the elements of its arrays and sets (components), and
+    // two hops the way the player's team is kept (object +0x80 -> faction
+    // object with the tag at +0x110). Objects named like a faction or team
+    // are logged whatever they hold.
+    constexpr std::size_t ActorBytes=0x2000,ObjectBytes=0x400;
     auto teamSearch=[&](std::uint64_t actor,const Vehicle& v){
         if(!teamFaction&&!teamTag)return;
-        std::vector<std::uint8_t> slab(0x800);
+        std::vector<std::uint8_t> slab(ActorBytes);
         if(!reader.ReadRaw(actor,slab.data(),slab.size()))return;
         // The player's own objects (a driver owns the vehicle) would hit through
         // the player, not the vehicle: not followed.
         const std::unordered_set<std::uint64_t> skip{footPawn,controller,footState,teamFaction};
-        std::vector<std::uint64_t> targets;
+        auto ok=[&](std::uint64_t p){return Wardogs::Pointer(p)&&p!=actor&&!skip.count(p);};
+        std::vector<std::uint64_t> targets;std::unordered_set<std::uint64_t> targetSet;
         for(std::size_t o=0;o+8<=slab.size();o+=8){std::uint64_t p;std::memcpy(&p,slab.data()+o,8);
-            if(Wardogs::Pointer(p)&&p!=actor&&!skip.count(p)&&std::find(targets.begin(),targets.end(),p)==targets.end())targets.push_back(p);}
-        {std::vector<Wardogs::Reader::Range> ranges;for(const auto p:targets)ranges.push_back({p,0x200});memory.Prefetch(ranges);}
+            if(ok(p)&&targetSet.insert(p).second)targets.push_back(p);}
+        // Arrays and sets in the actor: {data, count, capacity}; elements are 8
+        // (TArray) or 16 bytes (TSet) apart, every pointer in them is taken.
+        struct ArrayRef {std::size_t field;std::uint64_t data;int count;};
+        std::vector<ArrayRef> arrays;
+        for(std::size_t o=0;o+16<=slab.size();o+=8){
+            std::uint64_t data;std::int32_t count,capacity;std::memcpy(&data,slab.data()+o,8);std::memcpy(&count,slab.data()+o+8,4);std::memcpy(&capacity,slab.data()+o+12,4);
+            if(Wardogs::Pointer(data)&&count>=1&&count<=256&&capacity>=count&&capacity<=4096)arrays.push_back({o,data,count});
+        }
+        {std::vector<Wardogs::Reader::Range> ranges;for(const auto& a:arrays)ranges.push_back({a.data,std::size_t(a.count)*16});memory.Prefetch(ranges);}
+        std::map<std::uint64_t,std::size_t> elementOf; // element -> the array field it came from (first seen)
+        for(const auto& a:arrays){
+            std::vector<std::uint8_t> bytes(std::size_t(a.count)*16);
+            if(!reader.ReadRaw(a.data,bytes.data(),bytes.size())){bytes.resize(std::size_t(a.count)*8);if(!reader.ReadRaw(a.data,bytes.data(),bytes.size()))continue;}
+            for(std::size_t k=0;k+8<=bytes.size();k+=8){std::uint64_t p;std::memcpy(&p,bytes.data()+k,8);
+                if(ok(p)&&!targetSet.count(p)&&elementOf.emplace(p,a.field).second)targets.push_back(p);}
+        }
+        {std::vector<Wardogs::Reader::Range> ranges;for(const auto p:targets)ranges.push_back({p,ObjectBytes});memory.Prefetch(ranges);}
         std::unordered_map<std::uint64_t,std::vector<std::uint8_t>> objects;
-        for(const auto p:targets){std::vector<std::uint8_t> bytes(0x200);if(reader.ReadRaw(p,bytes.data(),bytes.size()))objects.emplace(p,std::move(bytes));}
+        for(const auto p:targets){std::vector<std::uint8_t> bytes(ObjectBytes);if(reader.ReadRaw(p,bytes.data(),bytes.size()))objects.emplace(p,std::move(bytes));}
         TeamScan scan;scan.at=Seconds();
-        scan.hits=Wardogs::FindTeamFields(slab,objects,teamFaction,teamTag);
+        // Direct fields and one hop (array elements are reported separately).
+        {std::unordered_map<std::uint64_t,std::vector<std::uint8_t>> direct;
+         for(const auto& [p,b]:objects)if(!elementOf.count(p))direct.emplace(p,b);
+         scan.hits=Wardogs::FindTeamFields(slab,direct,teamFaction,teamTag);}
         for(const auto& h:scan.hits)if(h.hop>=0&&!scan.pointsAt.count(h.offset)){std::uint64_t p;std::memcpy(&p,slab.data()+h.offset,8);
             scan.pointsAt[h.offset]=names.Get(reader.Ptr(p+O::UObjectClass));}
+        auto typeOf=[&](const std::vector<std::uint8_t>& b){std::uint64_t t;std::memcpy(&t,b.data()+O::UObjectClass,8);return Wardogs::Pointer(t)?names.Get(t):std::string("?");};
+        auto via=[&](std::uint64_t p){char b[64];
+            if(auto e=elementOf.find(p);e!=elementOf.end())std::snprintf(b,sizeof(b),"+0x%03zX[]",e->second);
+            else{std::size_t o=0;for(;o+8<=slab.size();o+=8){std::uint64_t q;std::memcpy(&q,slab.data()+o,8);if(q==p)break;}std::snprintf(b,sizeof(b),"+0x%03zX",o);}
+            return std::string(b);};
+        // Array elements holding the team.
+        for(const auto& [p,b]:objects){
+            if(!elementOf.count(p))continue;
+            for(std::size_t k=0;k+8<=b.size();k+=4){
+                std::uint32_t w;std::memcpy(&w,b.data()+k,4);std::uint64_t q=0;if(k%8==0)std::memcpy(&q,b.data()+k,8);
+                char line[200];
+                if(teamTag&&w==teamTag){std::snprintf(line,sizeof(line),"%s -> '%s' +0x%03zX holds the tag id",via(p).c_str(),typeOf(b).c_str(),k);scan.deep.push_back(line);}
+                if(teamFaction&&q==teamFaction){std::snprintf(line,sizeof(line),"%s -> '%s' +0x%03zX holds the faction object",via(p).c_str(),typeOf(b).c_str(),k);scan.deep.push_back(line);}
+            }
+        }
+        // Two hops: every object's +0x80, and every pointer in an object named
+        // like a faction or team, checked for the tag at +0x110.
+        std::vector<std::pair<std::uint64_t,std::size_t>> second; // (object, offset inside it)
+        for(const auto& [p,b]:objects){
+            const auto type=typeOf(b);
+            const bool named=Wardogs::ContainsNoCase(type,"faction")||Wardogs::ContainsNoCase(type,"team");
+            if(named)scan.deep.push_back(via(p)+" -> '"+type+"' (named like a team)");
+            for(std::size_t k=0;k+8<=b.size();k+=8){
+                if(!named&&k!=O::FactionComponentFaction)continue;
+                std::uint64_t q;std::memcpy(&q,b.data()+k,8);
+                if(Wardogs::Pointer(q)&&q!=teamFaction)second.push_back({p,k});
+            }
+        }
+        if(teamTag){
+            std::vector<Wardogs::Reader::Range> ranges;
+            for(const auto& [p,k]:second){std::uint64_t q;std::memcpy(&q,objects[p].data()+k,8);ranges.push_back({q+O::FactionTag,4});}
+            memory.Prefetch(ranges);
+            for(const auto& [p,k]:second){std::uint64_t q;std::memcpy(&q,objects[p].data()+k,8);std::uint32_t w=0;
+                if(reader.Read(q+O::FactionTag,w)&&w==teamTag){char line[240];
+                    std::snprintf(line,sizeof(line),"%s -> '%s' +0x%03zX -> '%s' +0x%03X holds the tag id",via(p).c_str(),typeOf(objects[p]).c_str(),k,
+                        names.Get(reader.Ptr(q+O::UObjectClass)).c_str(),unsigned(O::FactionTag));scan.deep.push_back(line);}}
+        }
+        std::sort(scan.deep.begin(),scan.deep.end());scan.deep.erase(std::unique(scan.deep.begin(),scan.deep.end()),scan.deep.end());
         auto& last=teamScans[actor];teamScanType[actor]=v.type;
-        const bool changed=last.at<0||last.hits!=scan.hits;
+        const bool changed=last.at<0||last.hits!=scan.hits||last.deep!=scan.deep;
         last=std::move(scan);
         if(!changed)return;
-        Log("vehicle-team: '%s' model '%s' actor 0x%llX | %zu hits (%zu pointers followed)",names.Get(v.type).c_str(),v.asset?names.Get(v.asset).c_str():"?",
-            static_cast<unsigned long long>(actor),last.hits.size(),objects.size());
+        Log("vehicle-team: '%s' model '%s' actor 0x%llX | %zu hits, %zu deeper (%zu objects, %zu arrays followed)",names.Get(v.type).c_str(),v.asset?names.Get(v.asset).c_str():"?",
+            static_cast<unsigned long long>(actor),last.hits.size(),last.deep.size(),objects.size(),arrays.size());
         int shown=0;
         for(const auto& h:last.hits){if(++shown>24){Log("vehicle-team:   ... %zu more",last.hits.size()-24);break;}
             Log("vehicle-team:   %s",describeHit(h,h.hop>=0?last.pointsAt[h.offset]:std::string{}).c_str());}
+        shown=0;
+        for(const auto& d:last.deep){if(++shown>24){Log("vehicle-team:   ... %zu more deeper",last.deep.size()-24);break;}
+            Log("vehicle-team:   %s",d.c_str());}
     };
     // Every actor's type in one scatter (a read each would stall the loop
     // for seconds and drop F6 taps).
@@ -5882,7 +5951,15 @@ static int DumpVehiclesMode(int argc,char** argv){
             Log("vehicle-team-field:   %s on %d of %zu",describeHit(c.hit,name).c_str(),c.vehicles,list.size());}
         if(counts.empty())Log("vehicle-team-field:   none");};
      for(const auto& [cls,list]:byClass)show(cls.c_str(),list);
-     if(byClass.size()>1)show("all classes",all);}
+     if(byClass.size()>1)show("all classes",all);
+     std::map<std::string,std::map<std::string,int>> deepByClass;std::map<std::string,int> classCount;
+     for(const auto& [a,s]:teamScans){const auto& cls=names.Get(teamScanType[a]);++classCount[cls];for(const auto& d:s.deep)++deepByClass[cls][d];}
+     for(const auto& [cls,lines]:deepByClass){
+        std::vector<std::pair<int,std::string>> order;for(const auto& [d,n]:lines)order.push_back({n,d});
+        std::sort(order.begin(),order.end(),[](const auto& a,const auto& b){return a.first>b.first;});
+        int shown=0;
+        for(const auto& [n,d]:order){if(++shown>12)break;Log("vehicle-team-field: %s deeper: %s on %d of %d",cls.c_str(),d.c_str(),n,classCount[cls]);}
+     }}
     // Seat fields, per vehicle (each has its own addresses to point at).
     std::map<std::uint64_t,std::vector<const Capture*>> byVehicle;
     for(const auto& c:captures)byVehicle[c.vehicle].push_back(&c);

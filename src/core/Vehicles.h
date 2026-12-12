@@ -114,10 +114,12 @@ inline constexpr int SeatedEdges[5][2]={{0,1},{1,2},{2,3},{3,4},{4,5}};
 // on (Garrett 2026-12-12). A vehicle whose team is unknown stays drawn.
 inline bool DrawVehicleGroup(bool occupied,bool showEmpty,bool localInside,Relation relation=Relation::Unknown,bool hideFriendly=false){
     return !localInside&&(occupied||showEmpty)&&!(hideFriendly&&relation==Relation::Friendly);}
-// Where a vehicle keeps its team (Offsets::VehicleFaction, not found yet).
-// field 0: not read. hop -1: the field holds the faction object; otherwise
-// the faction object sits at hop inside the object the field points at.
-struct VehicleFactionPath {std::uint64_t field=Offsets::VehicleFaction;std::int64_t hop=Offsets::VehicleFactionHop;};
+// A hull's team: its own WDFactionComponent (survey 2026-12-12), at a field
+// that differs per class. Found once per type: the surveyed fields first, then
+// every pointer in the actor's first Offsets::VehicleScanBytes whose class is
+// named WDFactionComponent.
+inline constexpr std::uint64_t VehicleFactionHints[]={0xBD8,0xC28,0xC38}; // WDRotaryVehicle, WDWheeledVehiclePawn, B_TNK_01_C
+inline constexpr std::string_view VehicleFactionClass="WDFactionComponent";
 
 struct VehicleEntry {
     std::uint64_t actor{},type{},root{},mesh{},asset{};
@@ -157,11 +159,13 @@ struct VehicleReads {
     std::function<int(std::uint64_t component,Transform& world)> world; // offset used, -1 on failure
     std::function<bool(std::uint64_t address,Array& out)> array;
     std::function<std::uint32_t(std::uint64_t address)> u32;       // 0 on failure; optional
+    std::function<bool(std::uint64_t address,void* out,std::size_t size)> raw; // optional (team field search)
 };
 class VehicleIndexer {
 public:
     static constexpr int MissingPasses=3; // a vehicle leaves after this many list reads without it
     static constexpr int ModelTries=10;   // skeleton reads per asset before giving up
+    static constexpr int FactionTries=5;  // team field searches per type before giving up
     // Feed the current actor list. Returns true when parts were added,
     // removed or regrouped, or a model arrived.
     bool Update(std::uint64_t world,const std::vector<std::uint64_t>& actors,const VehicleReads& r){
@@ -209,8 +213,9 @@ public:
         for(const auto a:actors)if(a&&!seen_.contains(a))out.push_back(a);
         return out;
     }
-    void Reset(){index_={};seen_.clear();types_.clear();models_.clear();modelTries_.clear();}
-    void SetFactionPath(VehicleFactionPath path){faction_=path;}
+    void Reset(){index_={};seen_.clear();types_.clear();models_.clear();modelTries_.clear();factionField_.clear();classNames_.clear();}
+    // The team field found for a type: offset, 0 while unknown or not found.
+    std::uint64_t FactionField(std::uint64_t type) const {auto it=factionField_.find(type);return it==factionField_.end()?0:it->second.offset;}
     const VehicleIndex& Index() const {return index_;}
     std::vector<std::string> TakeUnmatched(){return std::exchange(unmatched_,{});}
 private:
@@ -244,12 +249,30 @@ private:
         if(const int offset=r.world(e.mesh,t);offset>=0&&t.Valid()){e.worldOffset=offset;e.position=t.translation;e.positioned=true;}
         return changed;
     }
-    void ReadFaction(VehicleEntry& e,const VehicleReads& r) const {
-        if(!faction_.field)return;
-        auto object=r.pointer(e.actor+faction_.field);
-        if(object&&faction_.hop>=0)object=r.pointer(object+std::uint64_t(faction_.hop));
-        e.factionData=object;
-        e.factionId=object&&r.u32?r.u32(object+Offsets::FactionTag):0;
+    bool IsFactionComponent(std::uint64_t object,const VehicleReads& r){
+        const auto type=r.pointer(object+Offsets::UObjectClass);
+        if(!type)return false;
+        auto it=classNames_.find(type);
+        if(it==classNames_.end()){auto name=r.name(type);if(name.empty())return false;it=classNames_.emplace(type,std::move(name)).first;}
+        return it->second==VehicleFactionClass;
+    }
+    std::uint64_t FindFactionField(std::uint64_t actor,const VehicleReads& r){
+        for(const auto hint:VehicleFactionHints)if(const auto p=r.pointer(actor+hint);p&&IsFactionComponent(p,r))return hint;
+        if(!r.raw)return 0;
+        std::vector<std::uint64_t> slots(Offsets::VehicleScanBytes/8);
+        if(!r.raw(actor,slots.data(),slots.size()*8))return 0;
+        for(std::size_t i=0;i<slots.size();++i)if(Pointer(slots[i])&&slots[i]!=actor&&IsFactionComponent(slots[i],r))return i*8;
+        return 0;
+    }
+    // Hulls only: a gun takes its hull's team.
+    void ReadFaction(VehicleEntry& e,const VehicleReads& r){
+        if(e.part!=VehiclePart::Hull||!r.u32)return;
+        auto& f=factionField_[e.type];
+        if(!f.offset&&f.tries<FactionTries){++f.tries;f.offset=FindFactionField(e.actor,r);}
+        if(!f.offset){e.factionData=0;e.factionId=0;return;}
+        const auto component=r.pointer(e.actor+f.offset);
+        e.factionData=component;
+        e.factionId=component?r.u32(component+Offsets::FactionTag):0;
     }
     std::shared_ptr<const VehicleModel> ModelFor(std::uint64_t asset,VehiclePart part,const VehicleReads& r){
         if(auto it=models_.find(asset);it!=models_.end())return it->second;
@@ -287,6 +310,8 @@ private:
     std::unordered_map<std::uint64_t,std::shared_ptr<const VehicleModel>> models_;
     std::unordered_map<std::uint64_t,int> modelTries_;
     std::vector<std::string> unmatched_;
-    VehicleFactionPath faction_;
+    struct FactionSearch {std::uint64_t offset{};int tries{};};
+    std::unordered_map<std::uint64_t,FactionSearch> factionField_; // per type
+    std::unordered_map<std::uint64_t,std::string> classNames_;    // class -> name, for the team search
 };
 }

@@ -24,7 +24,7 @@ struct FakeGame {
     std::map<std::uint64_t,std::vector<std::string>> bones;
     std::map<std::uint64_t,Vector> places;
     std::map<std::uint64_t,std::uint32_t> words;
-    int skeletonReads=0;
+    int skeletonReads=0,rawReads=0;
     VehicleReads Reads(){
         VehicleReads r;
         r.pointer=[this](std::uint64_t a){auto it=pointers.find(a);return it==pointers.end()?0ull:it->second;};
@@ -39,6 +39,10 @@ struct FakeGame {
             t=Transform{};t.translation=it->second;return int(Offsets::ProjectileWorldTransform);};
         r.array=[](std::uint64_t,Array& out){out={0x9000,4,4};return true;};
         r.u32=[this](std::uint64_t a){auto it=words.find(a);return it==words.end()?0u:it->second;};
+        r.raw=[this](std::uint64_t a,void* out,std::size_t n){
+            ++rawReads;std::memset(out,0,n);
+            for(auto it=pointers.lower_bound(a);it!=pointers.end()&&it->first+8<=a+n;++it)std::memcpy(static_cast<char*>(out)+(it->first-a),&it->second,8);
+            return true;};
         return r;
     }
     // One actor of a type, with its root, mesh and the mesh's asset.
@@ -208,16 +212,33 @@ inline void VehicleEspChecks(){
         const auto& e=indexer.Index().entries;
         Expect(e.size()==1&&e[0].mesh==0x2100&&e[0].model&&e[0].model->label=="HEL 01","index: helicopter mesh from its root when the field has no model");}
 
-    // Team read through a path (the offset is set once the survey finds it).
-    {   FakeGame g;g.names={{0x7001,"WDWheeledVehiclePawn"},{0x5001,"SK_WHL_01"}};g.bones={{0x5001,{"root_J","frontRWheelSpin_J"}}};
-        g.Actor(0x1100,0x7001,0x2100,0x2100,Offsets::VehicleHullMesh,0x5001);
-        g.pointers[0x1100+0x300]=0xC000;g.pointers[0xC000+0x80]=0xF100;g.words[0xF100+Offsets::FactionTag]=0x77;
-        VehicleIndexer off;auto reads=g.Reads();off.Update(1,{0x1100},reads);
-        Expect(!off.Index().entries[0].factionData&&!off.Index().entries[0].factionId,"index: no team read without a path");
-        VehicleIndexer on;on.SetFactionPath({0x300,0x80});on.Update(1,{0x1100},reads);
-        Expect(on.Index().entries[0].factionData==0xF100&&on.Index().entries[0].factionId==0x77,"index: team read through the component");
-        VehicleIndexer direct;direct.SetFactionPath({0x300,-1});direct.Update(1,{0x1100},reads);
-        Expect(direct.Index().entries[0].factionData==0xC000,"index: team field holding the object itself");}
+    // Team: the hull's own WDFactionComponent, found once per type (a surveyed
+    // field, else a scan of the actor by class name); the tag at +0x110.
+    {   FakeGame g;g.names={{0x7001,"B_TNK_01_C"},{0x7002,"WDWheeledVehiclePawn"},{0x7003,"WDVehicleWeapon"},{0x5001,"SK_TNK_02"},
+            {0xFC,"WDFactionComponent"},{0xFD,"WDHealthComponent"}};
+        g.bones={{0x5001,{"root_J","wheelSpinR_01_J"}}};
+        g.Actor(0x10000,0x7001,0x2100,0x2100,Offsets::VehicleHullMesh,0x5001);  // tank: surveyed field
+        g.pointers[0x10000+0xC38]=0xC0000;g.pointers[0xC0000+Offsets::UObjectClass]=0xFC;g.words[0xC0000+Offsets::FactionTag]=0x23873;
+        g.Actor(0x20000,0x7002,0x2200,0x2200,Offsets::VehicleHullMesh,0x5001);  // wheeled: found by the scan
+        g.pointers[0x20000+0xBD8]=0xD1000;g.pointers[0xD1000+Offsets::UObjectClass]=0xFD; // another component at a surveyed field
+        g.pointers[0x20000+0xA48]=0xD0000;g.pointers[0xD0000+Offsets::UObjectClass]=0xFC;g.words[0xD0000+Offsets::FactionTag]=0x99;
+        g.Actor(0x30000,0x7002,0x2300,0x2300,Offsets::VehicleHullMesh,0x5001);  // a second wheeled one: no new scan
+        g.pointers[0x30000+0xA48]=0xE0000;g.pointers[0xE0000+Offsets::UObjectClass]=0xFC;g.words[0xE0000+Offsets::FactionTag]=0x23873;
+        g.Actor(0x40000,0x7003,0x2400,0x3400,Offsets::VehicleGunMesh,0);        // gun: never searched
+        g.pointers[0x40000+0xC38]=0xC0000;
+        VehicleIndexer indexer;auto reads=g.Reads();
+        indexer.Update(1,{0x10000,0x20000,0x30000,0x40000},reads);
+        auto entry=[&](std::uint64_t a){for(const auto& e:indexer.Index().entries)if(e.actor==a)return &e;return (const VehicleEntry*)nullptr;};
+        Expect(entry(0x10000)->factionData==0xC0000&&entry(0x10000)->factionId==0x23873,"team: tank component at its surveyed field");
+        Expect(indexer.FactionField(0x7002)==0xA48&&entry(0x20000)->factionId==0x99,"team: wheeled component found by class name, other components skipped");
+        Expect(entry(0x30000)->factionId==0x23873&&g.rawReads==1,"team: the field is found once per type");
+        Expect(!entry(0x40000)->factionData&&!entry(0x40000)->factionId,"team: a gun takes its hull's team, not read");
+        // No component: given up after a few passes.
+        FakeGame bare;bare.names={{0x7002,"WDWheeledVehiclePawn"},{0x5001,"SK_WHL_01"}};bare.bones=g.bones;
+        bare.Actor(0x20000,0x7002,0x2200,0x2200,Offsets::VehicleHullMesh,0x5001);
+        VehicleIndexer none;auto bareReads=bare.Reads();
+        for(int i=0;i<20;++i)none.Update(1,{0x20000},bareReads);
+        Expect(bare.rawReads==VehicleIndexer::FactionTries&&!none.Index().entries[0].factionId,"team: no component, a bounded number of searches");}
 
     // A skeleton that cannot be read yet is retried, and given up after a while.
     {   FakeGame g;g.names={{0x7001,"WDWheeledVehiclePawn"},{0x5001,"SK_WHL_01"}};

@@ -540,13 +540,15 @@ static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
     // Vehicles (design 2026-12-11): indexed from the same actor list while
     // the vehicle ESP is on.
     Wardogs::VehicleIndexer vehicles;std::unordered_set<std::uint64_t> modelsLogged;
+    std::unordered_map<std::uint64_t,std::pair<bool,std::uint32_t>> teamsLogged; // hull -> (logged, team id)
     auto publishVehicles=[&](std::shared_ptr<const Wardogs::VehicleIndex> index){std::lock_guard lock(stateMutex);vehicleIndex=std::move(index);};
-    auto resetVehicles=[&]{vehicles.Reset();modelsLogged.clear();publishVehicles(nullptr);};
+    auto resetVehicles=[&]{vehicles.Reset();modelsLogged.clear();teamsLogged.clear();publishVehicles(nullptr);};
     Wardogs::VehicleReads vehicleReads;
     vehicleReads.pointer=[&](std::uint64_t a){return reader.Ptr(a);};
     vehicleReads.name=[&](std::uint64_t object){std::uint32_t id{};return reader.Read(object+0x18,id)&&id?reader.Name(id):std::string{};};
     vehicleReads.array=[&](std::uint64_t a,Wardogs::Array& out){return reader.Read(a,out);};
     vehicleReads.u32=[&](std::uint64_t a){std::uint32_t v{};return reader.Read(a,v)?v:0u;};
+    vehicleReads.raw=[&](std::uint64_t a,void* out,std::size_t n){return reader.ReadRaw(a,out,n);};
     vehicleReads.world=[&](std::uint64_t component,Wardogs::Transform& t){
         for(const int offset:{int(O::ProjectileWorldTransform),0x1D0,0x1E0})if(reader.Read(component+offset,t)&&t.Valid())return offset;
         return -1;};
@@ -666,7 +668,7 @@ static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
                 ranges.push_back({e.actor+O::UObjectClass,8});ranges.push_back({e.actor+O::ActorRootComponent,8});
                 ranges.push_back({e.actor+(e.part==Wardogs::VehiclePart::Hull?O::VehicleHullMesh:O::VehicleGunMesh),8});
                 if(e.root&&e.root!=e.mesh)ranges.push_back({e.root+O::SkinnedAsset,8}); // a hull's other mesh candidate
-                if(O::VehicleFaction)ranges.push_back({e.actor+O::VehicleFaction,8});
+                if(const auto f=vehicles.FactionField(e.type))ranges.push_back({e.actor+f,8});
                 if(e.mesh){ranges.push_back({e.mesh+O::SkinnedAsset,8});ranges.push_back({e.mesh+O::ComponentTransformsBuffer0,2*sizeof(Wardogs::Array)});
                     ranges.push_back({e.mesh+std::uint64_t(e.worldOffset>=0?e.worldOffset:int(O::ProjectileWorldTransform)),sizeof(Wardogs::Transform)});}
                 if(e.part==Wardogs::VehiclePart::Gun&&e.root)ranges.push_back({e.root+O::SceneAttachParent,8});
@@ -682,6 +684,17 @@ static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
                 for(const auto& e:index.entries){(e.part==Wardogs::VehiclePart::Hull?hulls:guns)++;if(!e.model)++noModel;if(e.factionData||e.factionId)++teams;}
                 Log("Vehicles: index %zu hulls, %zu guns (%zu without a model, %zu with a team read)",hulls,guns,noModel,teams);
             }
+            // Each hull's team id as read, logged when it changes (2026-12-12:
+            // a tank's id stopped matching ours mid-survey; this shows to what).
+            for(const auto& e:index.entries){
+                if(e.part!=Wardogs::VehiclePart::Hull)continue;
+                auto& last=teamsLogged[e.actor];
+                if(last.first&&last.second==e.factionId)continue;
+                last={true,e.factionId};
+                Log("Vehicles: team of '%s' 0x%llX: field +0x%llX, component 0x%llX, id 0x%X (yours 0x%X)",e.model?e.model->label.c_str():"?",static_cast<unsigned long long>(e.actor),
+                    static_cast<unsigned long long>(vehicles.FactionField(e.type)),static_cast<unsigned long long>(e.factionData),e.factionId,seed->local.factionId);
+            }
+            std::erase_if(teamsLogged,[&](const auto& t){return std::none_of(index.entries.begin(),index.entries.end(),[&](const auto& e){return e.actor==t.first;});});
             publishVehicles(index.entries.empty()?nullptr:std::make_shared<const Wardogs::VehicleIndex>(index));
         }
         if(started-lastBeat>=10){lastBeat=started;
