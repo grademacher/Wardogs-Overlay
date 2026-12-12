@@ -120,7 +120,11 @@ inline void WeaponChecks() {
     {const auto u=DescribeItem("Id.Item.M4A1");Check(u.label=="M4A1"&&!u.known&&u.kind==K::Other,"prefix must not match");}
     Check(!DescribeItem("Id.Item.MedKitX").known,"family rule must require the dot");
     Check(!DescribeItem("Id.Item.m4").known,"table match stays case-sensitive");
-    {const auto u=DescribeItem("Gameplay.Other.Thing");Check(u.label=="Gameplay.Other.Thing"&&!u.known,"foreign tag must pass through raw");}
+    // A tag outside the item namespace (stale offset after a patch) must not
+    // put its text over every enemy: empty label, so the Reader reports it as
+    // "name unresolved" and the overlay draws nothing.
+    {const auto u=DescribeItem("Gameplay.Other.Thing");Check(u.label.empty()&&!u.known,"foreign tag must not be drawn");}
+    Check(DescribeItem("Id.Item.").label.empty()&&!DescribeItem("Id.Item.").known,"bare item prefix");
     Check(DescribeItem("").label.empty()&&!DescribeItem("").known,"empty tag");
     Check(DescribeItem("Id.Item."+std::string(300,'x')).label.size()<=128,"oversize tag not truncated");
     Check(HeldItemText("Bushmaster",K::Assault,true)=="Assault","type mode gun");

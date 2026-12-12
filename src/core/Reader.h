@@ -281,7 +281,8 @@ struct Player {
     int visible=-1;
     std::string weapon;WeaponKind weaponKind=WeaponKind::Other;
     // 0 disabled, 1 inventory unavailable, 2 no held item, 3 tag read failed,
-    // 4 name unresolved, 5 unknown tag (raw label shown), 6 known item.
+    // 4 name unresolved (empty or not an item tag), 5 unknown item tag (raw
+    // label shown), 6 known item.
     int weaponStatus{};
     double playerValue=-1;
     bool downed=false,dead=false,hasBones=false;
@@ -703,9 +704,11 @@ public:
                         // Discovery cadence only; Name() caches. No class-name
                         // fallback: every held item's class is WDItem (2026-12-12).
                         const auto tag=Name(id);
-                        if(tag.empty())player.weaponStatus=4;
+                        auto item=DescribeItem(tag);
+                        // Empty label: the id decoded to nothing, to a name
+                        // outside the item namespace, or to a bare prefix.
+                        if(item.label.empty())player.weaponStatus=4;
                         else {
-                            auto item=DescribeItem(tag);
                             player.weapon=std::move(item.label);player.weaponKind=item.kind;
                             player.weaponStatus=item.known?6:5;
                         }

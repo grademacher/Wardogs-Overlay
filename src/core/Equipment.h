@@ -49,8 +49,12 @@ inline bool StartsWithNoCase(std::string_view text,std::string_view prefix) {
 inline HeldItem DescribeItem(std::string_view tag) {
     // Live namespaces: "Id.Item.*" and "ID.Item.*" (both seen 2026-12-12);
     // older builds used "Item.Weapon.*" / "Id.Item.Weapon.*" / "Id.Weapon.*".
+    bool itemTag=false;
     for(std::string_view prefix:{"id.item.weapon.","id.weapon.","item.weapon.","id.item."})
-        if(Detail::StartsWithNoCase(tag,prefix)){tag.remove_prefix(prefix.size());break;}
+        if(Detail::StartsWithNoCase(tag,prefix)){tag.remove_prefix(prefix.size());itemTag=true;break;}
+    // Not an item tag (e.g. a stale HeldItemId offset decoding an unrelated
+    // name): no label, so nothing is drawn over the player.
+    if(!itemTag)return {};
     if(tag.size()>128)tag=tag.substr(0,128);
     const auto it=std::lower_bound(Detail::items.begin(),Detail::items.end(),tag,
         [](const Detail::ItemEntry& entry,std::string_view name){return entry.tag<name;});
