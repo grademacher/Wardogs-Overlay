@@ -46,6 +46,7 @@ static const wchar_t* colorKeys[ColorCount]={L"Box",L"Skeleton",L"Distance",L"Na
 struct Settings {
     bool esp=true,box=true,skeleton=true,distance=true,team=true,downed=false,indicator=true,health=true,healthHideFull=false,grenades=true,grenadeRadar=true,visibilityTint=true,mortars=true,mines=true;
     bool names=true,weapon=false,playerValue=false,blackBackground=true,map=false,compactLabels=false;
+    bool weaponTypeLabels=false; // held-item labels: false = gun name, true = weapon type (2026-12-12)
     bool radar=true,radarDowned=false,snaplines=false;
     bool skeletonArms=true,skeletonHands=true,skeletonFeet=false,skeletonHead=true;
     bool compass=true,squadPanel=true,squadEsp=true,squadRadar=true,radarDownedLock=true;
@@ -109,7 +110,7 @@ static void SettingsFile(bool save) {
     };
     boolean(L"MMap",settings.map);boolean(L"BlackBackground",settings.blackBackground);boolean(L"Enabled",settings.esp);boolean(L"Box",settings.box);boolean(L"Skeleton",settings.skeleton);
     boolean(L"Distance",settings.distance);boolean(L"TeamCheck",settings.team);boolean(L"ShowDowned",settings.downed);
-    boolean(L"Indicator",settings.indicator);boolean(L"HealthBar",settings.health);boolean(L"HealthBarHideFull",settings.healthHideFull);boolean(L"PlayerNames",settings.names);boolean(L"CurrentWeapon",settings.weapon);boolean(L"PlayerValue",settings.playerValue);boolean(L"VisibilityTint",settings.visibilityTint);
+    boolean(L"Indicator",settings.indicator);boolean(L"HealthBar",settings.health);boolean(L"HealthBarHideFull",settings.healthHideFull);boolean(L"PlayerNames",settings.names);boolean(L"CurrentWeapon",settings.weapon);boolean(L"WeaponTypeLabels",settings.weaponTypeLabels);boolean(L"PlayerValue",settings.playerValue);boolean(L"VisibilityTint",settings.visibilityTint);
     boolean(L"Grenades",settings.grenades);boolean(L"GrenadeRadar",settings.grenadeRadar);boolean(L"Mortars",settings.mortars);boolean(L"Mines",settings.mines);
     boolean(L"Vehicles",settings.vehicles);boolean(L"VehiclesEmpty",settings.vehiclesEmpty);boolean(L"VehicleLabels",settings.vehicleLabels);boolean(L"VehicleRadar",settings.vehicleRadar);boolean(L"VehiclesHideFriendly",settings.vehiclesHideFriendly);
     boolean(L"Radar",settings.radar);boolean(L"RadarDowned",settings.radarDowned);boolean(L"CompactLabels",settings.compactLabels);boolean(L"Snaplines",settings.snaplines);
@@ -155,10 +156,15 @@ static void Discover(std::uint64_t base,std::stop_token stop) {
         const auto end=Clock::now();const auto elapsed=std::chrono::duration<double,std::milli>(end-begin).count();
         const bool valid=frame.valid;
         if(valid&&opts.weapon&&Seconds()-lastWeaponReport>=15){
-            std::array<std::size_t,9> counts{};
-            for(const auto& p:frame.players)if(p.weaponStatus>=0&&p.weaponStatus<9)++counts[p.weaponStatus];
-            Log("Weapons: resolved %zu (tag) + %zu/%zu (class fallback) | inventory unavailable %zu | no held item %zu | tag read failed %zu | name unresolved %zu | non-weapon tag %zu",
-                counts[6],counts[7],counts[8],counts[1],counts[2],counts[3],counts[4],counts[5]);
+            std::array<std::size_t,7> counts{};
+            for(const auto& p:frame.players)if(p.weaponStatus>=0&&p.weaponStatus<7)++counts[p.weaponStatus];
+            Log("Weapons: known %zu | unknown tag %zu | inventory unavailable %zu | no held item %zu | tag read failed %zu | name unresolved %zu",
+                counts[6],counts[5],counts[1],counts[2],counts[3],counts[4]);
+            // Each new item name once per session, so it can be added to the
+            // held-item table (Equipment.h).
+            static std::unordered_set<std::string> loggedUnknown;
+            for(const auto& p:frame.players)
+                if(p.weaponStatus==5&&loggedUnknown.insert(p.weapon).second)Log("Weapons: unknown held item '%s' (shown raw)",p.weapon.c_str());
             lastWeaponReport=Seconds();
         }
         // Skeleton setups that found no pose, by what each array showed
@@ -1042,7 +1048,9 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
         if(opts.distance){char label[24];std::snprintf(label,sizeof(label),"%.0f m",meters);ClearLabel(draw,{top.x,below},label,color(DistanceColor),outline,labelSize,compact);}
         const bool hasWeapon=opts.weapon&&!p.weapon.empty();
         if(opts.names&&!p.name.empty())ClearLabel(draw,{top.x,above-(hasWeapon?labelSize+3*scale:0)},p.name.c_str(),color(NameColor),outline,labelSize,compact);
-        if(hasWeapon)ClearLabel(draw,{top.x,above},p.weapon.c_str(),PackedColor(opts.colors[WeaponOther+int(p.weaponKind)]),outline,labelSize,compact);
+        // HeldItemText views either p.weapon or a string literal: both are
+        // NUL-terminated, so .data() is safe here with no per-frame copy.
+        if(hasWeapon)ClearLabel(draw,{top.x,above},HeldItemText(p.weapon,p.weaponKind,opts.weaponTypeLabels).data(),PackedColor(opts.colors[WeaponOther+int(p.weaponKind)]),outline,labelSize,compact);
         if(opts.playerValue&&std::isfinite(p.playerValue)&&p.playerValue>=0){
             char value[48];std::snprintf(value,sizeof(value),"$%.0f",p.playerValue);
             ClearLabel(draw,{top.x,below+(opts.distance?labelSize+3*scale:0)},value,color(ValueColor),outline,labelSize,compact);
@@ -1411,6 +1419,9 @@ static bool Menu(const std::string& message,double readMs,double ageMs){
     changed|=ImGui::Checkbox("Player names",&edit.names);
     changed|=ImGui::Checkbox("Compact labels (faster)",&edit.compactLabels);
     changed|=ImGui::Checkbox("Current weapon",&edit.weapon);
+    if(edit.weapon){ImGui::Indent(16);changed|=ImGui::Checkbox("Show weapon type instead of name",&edit.weaponTypeLabels);
+        if(ImGui::IsItemHovered())ImGui::SetTooltip("Guns show Assault, SMG, Sniper... instead of their name; items keep their label");
+        ImGui::Unindent(16);}
     changed|=ImGui::Checkbox("M map markers (experimental)",&edit.map);
     if(edit.map){
         changed|=ImGui::SliderInt("Map player range",&edit.mapRange,1,1000,"%d m",ImGuiSliderFlags_AlwaysClamp);
