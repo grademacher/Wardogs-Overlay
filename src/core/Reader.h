@@ -286,6 +286,9 @@ struct Player {
     int weaponStatus{};
     double playerValue=-1;
     bool downed=false,dead=false,hasBones=false;
+    // Root component's attach parent (root+0xF0) and, when that is a vehicle,
+    // the vehicle's group (VehicleIndex): seated players draw head and spine only.
+    std::uint64_t attachParent{},seatedIn{};
     // The motion reader meant to draw this player's skeleton this capture
     // (in range, on screen, alive), whether or not the pose was built.
     bool poseWanted=false;
@@ -355,6 +358,28 @@ inline Relation TeamRelation(const Player& a,const Player& b) {
     if(a.team>=0&&b.team>=0) return a.team==b.team?Relation::Friendly:Relation::Enemy;
     return Relation::Unknown;
 }
+// A vehicle part read this capture (vehicle ESP, design 2026-12-11; see
+// core/Vehicles.h). points: the model's per-frame bones in world space, in
+// VehicleModel::read order; pointValid marks the ones read well.
+struct VehicleModel;
+struct VehicleView {
+    std::uint64_t actor{},group{};
+    bool gun=false;
+    Transform world{};
+    std::shared_ptr<const VehicleModel> model;
+    std::vector<Vector> points;std::vector<bool> pointValid;
+    bool occupied=false,localInside=false;
+    std::uint64_t factionData{};std::uint32_t factionId{}; // the vehicle's own team (group's hull), 0 when unread
+    Relation occupants=Relation::Unknown;                 // from the players inside: Enemy if any is
+};
+// A vehicle's team (2026-12-12): the players inside decide when there are
+// any (a stolen vehicle belongs to whoever is in it), else its own team.
+inline Relation VehicleRelation(const Player& local,const VehicleView& v){
+    if(v.occupants!=Relation::Unknown)return v.occupants;
+    if(local.factionData&&v.factionData==local.factionData)return Relation::Friendly;
+    if(local.factionId&&v.factionId)return local.factionId==v.factionId?Relation::Friendly:Relation::Enemy;
+    return Relation::Unknown;
+}
 struct Frame {
     std::uint64_t world{};
     Camera camera{};
@@ -384,6 +409,7 @@ struct Frame {
     // thread), and mortar landing predictions made from them (motion thread).
     std::vector<ActiveProjectile> projectiles;
     std::vector<ShellImpact> shellImpacts;
+    std::vector<VehicleView> vehicles;
 };
 // What the ESP will actually draw. Readers use it to skip poses and health for
 // players that would be filtered out anyway.

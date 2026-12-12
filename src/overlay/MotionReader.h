@@ -1,6 +1,7 @@
 #pragma once
 #include "core/Reader.h"
 #include "core/Projectiles.h"
+#include "core/Vehicles.h"
 #include <functional>
 
 namespace Wardogs {
@@ -64,6 +65,11 @@ class MotionReader {
     // Owned by this reader's worker, never published in a Frame. Keep capacity
     // across captures.
     std::vector<Reader::Range> ranges_;
+    // Vehicle seats: attach parent -> owner actor (read once, the capture
+    // after the parent was first seen), and parents still to look up.
+    std::unordered_map<std::uint64_t,std::uint64_t> attachOwners_;std::vector<std::uint64_t> ownersToRead_;
+    struct VehicleRead {const VehicleEntry* entry;int buffer[2];};
+    std::vector<VehicleRead> vehicleReads_;
     std::vector<Transform> transforms_;
     std::vector<std::uint8_t> transformValid_;
     struct LifeSnapshot {
@@ -328,9 +334,60 @@ public:
     struct PageKind {enum : int {Base,Identity,Position,Health,Pose,Total,Count};};
     std::array<std::uint64_t,PageKind::Count> pages{};int pageCaptures{};
     MotionReader(std::uint64_t base,Reader::ReadFn read,Reader::PrefetchFn prefetch,std::function<double()> sampledAt={}):read_(std::move(read)),prefetch_(std::move(prefetch)),sampledAt_(std::move(sampledAt)),base_(base){}
-    Frame Capture(const Frame& seed,const DrawPolicy& policy,const ProjectileIndex* projectiles=nullptr,unsigned kinds=AllProjectileKinds) {
+    // Seats and vehicle parts from this capture's batch (queued in Capture).
+    void ReadVehicles(Frame& frame,const VehicleIndex& vehicles){
+        for(const auto parent:ownersToRead_){std::uint64_t owner{};if(Read(parent+Offsets::ComponentOwner,owner))attachOwners_[parent]=owner;}
+        ownersToRead_.clear();
+        if(attachOwners_.size()>512)attachOwners_.clear();
+        std::unordered_set<std::uint64_t> asked,occupied;
+        std::unordered_map<std::uint64_t,Relation> crews; // group -> Enemy if any player inside is, else Friendly if any is
+        auto seat=[&](Player& p){
+            p.attachParent=0;p.seatedIn=0;
+            if(!p.motion||!Read(p.motion->root+Offsets::SceneAttachParent,p.attachParent)||!Pointer(p.attachParent)){p.attachParent=0;return;}
+            bool need=false;p.seatedIn=SeatGroup(p.attachParent,vehicles,attachOwners_,need);
+            if(need&&asked.insert(p.attachParent).second)ownersToRead_.push_back(p.attachParent);
+            if(p.seatedIn)occupied.insert(p.seatedIn);
+        };
+        seat(frame.local);
+        for(auto& p:frame.players){
+            seat(p);
+            if(!p.seatedIn)continue;
+            const auto rel=TeamRelation(frame.local,p);auto& crew=crews[p.seatedIn];
+            if(rel==Relation::Enemy||(rel==Relation::Friendly&&crew==Relation::Unknown))crew=rel;
+        }
+        std::unordered_map<std::uint64_t,const VehicleEntry*> hulls; // group -> the entry that is the group
+        for(const auto& e:vehicles.entries)if(e.actor==e.group)hulls[e.group]=&e;
+        for(const auto& r:vehicleReads_){
+            const auto& e=*r.entry;
+            VehicleView v;v.actor=e.actor;v.group=e.group;v.gun=e.part==VehiclePart::Gun;v.model=e.model;
+            if(!Read(e.mesh+std::uint64_t(e.worldOffset),v.world)||!v.world.Valid())continue;
+            if((v.world.translation-e.position).Length()>5000)continue; // moved 50 m in 0.1 s: not this vehicle
+            std::int32_t current=-1;Read(e.mesh+Offsets::CurrentReadComponentTransforms,current);
+            // The buffer the game reads this frame; the other may be half written.
+            const int k=current==0||current==1?r.buffer[current]:r.buffer[0]>=0?0:r.buffer[1];
+            const auto& bones=e.model->read;
+            v.points.assign(bones.size(),{});v.pointValid.assign(bones.size(),false);
+            if(k>=0)for(std::size_t i=0;i<bones.size();++i){
+                Transform t{};
+                if(Read(e.buffers[k].data+std::uint64_t(bones[i])*sizeof(Transform),t)){Vector p{};if(VehiclePoint(v.world,t,p)){v.points[i]=p;v.pointValid[i]=true;}}
+            }
+            v.occupied=occupied.contains(e.group);
+            v.localInside=frame.local.seatedIn&&frame.local.seatedIn==e.group;
+            if(auto h=hulls.find(e.group);h!=hulls.end()){v.factionData=h->second->factionData;v.factionId=h->second->factionId;}
+            if(auto c=crews.find(e.group);c!=crews.end())v.occupants=c->second;
+            frame.vehicles.push_back(std::move(v));
+        }
+    }
+    // vehicles: the vehicle index (seats need it); vehicleRange: centimetres
+    // within which vehicle parts are read, 0 = none.
+    Frame Capture(const Frame& seed,const DrawPolicy& policy,const ProjectileIndex* projectiles=nullptr,unsigned kinds=AllProjectileKinds,
+                  const VehicleIndex* vehicles=nullptr,double vehicleRange=0) {
         if(!seed.valid||!seed.local.motion||!Pointer(seed.controller)||!Pointer(seed.cameraManager)||seed.cameraOffset<0) return {};
-        if(world_!=seed.world){lastLife_.clear();poseMarks_.clear();poseCache_.clear();badPending_.clear();lastSeen_.clear();lightCount_.clear();recentPoses_.clear();recentCount_.clear();hasLastLocal_=false;hasLastCamera_=false;world_=seed.world;}
+        if(world_!=seed.world){lastLife_.clear();poseMarks_.clear();poseCache_.clear();badPending_.clear();lastSeen_.clear();lightCount_.clear();recentPoses_.clear();recentCount_.clear();hasLastLocal_=false;hasLastCamera_=false;attachOwners_.clear();ownersToRead_.clear();world_=seed.world;}
+        if(vehicles&&vehicles->world!=seed.world)vehicles=nullptr;
+        // No index (feature off, no vehicles, or a new level): owners cached
+        // for the old one must not seat anyone later.
+        if(!vehicles){attachOwners_.clear();ownersToRead_.clear();}
         std::unordered_set<std::uint64_t> roster;
         for(const auto& p:seed.players)roster.insert(p.pawn);
         std::erase_if(lastLife_,[&](const auto& pair){return !roster.contains(pair.first);});
@@ -344,7 +401,7 @@ public:
         ++captureIndex_;
         Frame frame=seed;
         frame.unreadPlayers.clear();frame.identityRejects=frame.lifeRejects=0;frame.captureTime=0;
-        frame.projectiles.clear();frame.shellImpacts.clear();
+        frame.projectiles.clear();frame.shellImpacts.clear();frame.vehicles.clear();
 
         // ---- Queue the whole capture: one scatter batch. ----
         auto& ranges=ranges_;
@@ -481,6 +538,31 @@ public:
         // root's world position), no pointer reads (design 2026-12-10).
         if(projectiles&&projectiles->world==seed.world)
             for(const auto& e:projectiles->entries)if(e.kind!=ProjectileKind::Mine&&KindEnabled(kinds,e.kind))ranges.push_back({ProjectilePositionAddress(e),sizeof(Vector)});
+        // Vehicle seats: each read player's attach parent (same component as
+        // the position), and the owners of parents seen last capture.
+        if(vehicles){
+            ranges.push_back({seed.local.motion->root+Offsets::SceneAttachParent,8});
+            for(std::size_t i=0;i<frame.players.size();++i)
+                if(!plans_[i].skip&&frame.players[i].motion)ranges.push_back({frame.players[i].motion->root+Offsets::SceneAttachParent,8});
+            for(const auto parent:ownersToRead_)ranges.push_back({parent+Offsets::ComponentOwner,8});
+        }
+        // Vehicle parts in range: mesh world transform, the buffer index and
+        // the model's few bones in both buffers (the index picks one).
+        vehicleReads_.clear();
+        if(vehicles&&vehicleRange>0)
+            for(const auto& e:vehicles->entries){
+                if(!e.model||e.worldOffset<0||!e.positioned||(e.position-frame.local.position).Length()>vehicleRange)continue;
+                VehicleRead read{&e,{-1,-1}};
+                ranges.push_back({e.mesh+std::uint64_t(e.worldOffset),sizeof(Transform)});
+                ranges.push_back({e.mesh+Offsets::CurrentReadComponentTransforms,sizeof(std::int32_t)});
+                for(int k=0;k<2;++k){
+                    const auto& b=e.buffers[k];
+                    if(!Pointer(b.data)||b.count!=e.model->bones)continue;
+                    read.buffer[k]=k;
+                    for(const int bone:e.model->read)ranges.push_back({b.data+std::uint64_t(bone)*sizeof(Transform),sizeof(Transform)});
+                }
+                vehicleReads_.push_back(read);
+            }
         tag(PageKind::Base);
         CountPages(ranges);
         prefetch_(ranges);ranges.clear();
@@ -780,6 +862,7 @@ public:
                 if((e.kind==ProjectileKind::Mine||Read(ProjectilePositionAddress(e),position))&&ProjectileActive(position,frame.local.position,e.kind))
                     frame.projectiles.push_back({e.actor,e.kind,position});
             }
+        if(vehicles)ReadVehicles(frame,*vehicles);
         frame.status="Wardogs motion stream";return frame;
     }
 };

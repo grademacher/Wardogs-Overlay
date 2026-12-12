@@ -56,6 +56,7 @@ namespace Wardogs::Offsets {
     inline constexpr std::uint64_t ProjectileWorldTransform = 0x0210; // live-verified 2026-12-10 via --watch-projectiles --classes --track: root+0x210 Transform equals the flight path of frag, C4 and BP_120x800mm_C; only valid candidate of 0x1D0/0x1E0/0x210
     inline constexpr double ShellGravity = 980.;  // cm/s^2; live-fitted 2026-12-10 over three BP_120x800mm_C flights (90-599 m)
     inline constexpr double ShellDrag = 4e-5;     // 1/cm, quadratic drag a=-k|v|v; live-fitted 2026-12-10 (landing replay error <=7 m at 10 s out)
+    inline constexpr std::uint64_t SceneAttachParent = 0x00F0; // live 2026-12-11 (firing range, --dump-vehicles): a player root component's attach parent; the vehicle's root (its mesh) while seated in 5/5 wheeled vehicles, driver and passenger, null on foot
     inline constexpr std::uint64_t ActorOwner = 0x0160; // live 2026-12-10 (firing range, track dumps): null on a mine's placement preview (4/4), the placing player's object on every placed AT mine and claymore (8/8); repeated at +0x1A8
     inline constexpr std::uint64_t MinePreviewMarker = 0x0348; // live 2026-12-10 (firing range, track dumps): u32 1 then u32 4 (+0x34C) on a mine's placement preview (4/4), 0 and 0 on every placed AT mine and claymore (8/8)
     inline constexpr double PlayerFeetDrop = 60.; // cm from the local read position down to the ground; live 2026-12-10 (grenades at rest 57-63 cm below)
@@ -69,6 +70,14 @@ namespace Wardogs::Offsets {
     inline constexpr std::uint64_t ControllerPlayerState = 0x02C0; // SDK 516586: AController.PlayerState (CppSDK\SDK\Engine_classes.hpp:14042)
     inline constexpr std::uint64_t LocalPlayers = 0x0038; // SDK 516586: UGameInstance.LocalPlayers (CppSDK\SDK\Engine_classes.hpp:33075)
     inline constexpr std::uint64_t LocalPlayerController = 0x0030; // SDK 516586: UPlayer.PlayerController (CppSDK\SDK\Engine_classes.hpp:2237)
+    inline constexpr std::uint64_t SkinnedAssetFallback = 0x05A8; // tried when SkinnedAsset reads null (vehicle survey 2026-12-11)
+    inline constexpr std::uint64_t VehicleHullMesh = 0x0760; // live 2026-12-11 (firing range, --dump-vehicles): WDWheeledVehiclePawn and B_TNK_01_C skeletal mesh, which is also the actor's root
+    inline constexpr std::uint64_t VehicleGunMesh = 0x0370;  // live 2026-12-11: WDVehicleWeapon skeletal mesh (tank turrets, mounted guns); 0.8-4 m from the gun's root
+    // Vehicle team (live 2026-12-12, --dump-vehicles team search): a hull holds its
+    // own WDFactionComponent, at a field that differs per class (WDRotaryVehicle
+    // +0xBD8, WDWheeledVehiclePawn +0xC28, B_TNK_01_C +0xC38), so the overlay finds it per type by class name
+    // (core/Vehicles.h); the tag id sits at component+FactionTag like the player's.
+    inline constexpr std::uint64_t VehicleScanBytes = 0x2000;
     inline constexpr std::uint64_t SkinnedAsset = 0x05B0; // SDK 516586: USkinnedMeshComponent.SkinnedAsset (CppSDK\SDK\Engine_classes.hpp:2722)
 
     // Visibility check: a mesh whose LastRenderTime tracks world time is on

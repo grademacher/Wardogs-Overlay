@@ -11,6 +11,8 @@
 #include "BoneChecks.h"
 #include "RawChecks.h"
 #include "ProjectileChecks.h"
+#include "VehicleChecks.h"
+#include "VehicleEspChecks.h"
 
 using namespace Wardogs;
 static void Require(bool ok,const char* message){if(!ok)throw std::runtime_error(message);}
@@ -78,6 +80,8 @@ int main(){
         OptimizationTests::BoneTests::BoneChecks();
         OptimizationTests::RawTests::RawHistoryChecks();OptimizationTests::RawTests::ReadChannelChecks();OptimizationTests::RawTests::ScreenJumpsChecks();OptimizationTests::RawTests::SmoothingChecks();OptimizationTests::RawTests::WorldJumpsChecks();OptimizationTests::RawTests::StepFillChecks();
         OptimizationTests::ProjectileTests::NameMissRetryChecks();OptimizationTests::ProjectileTests::ProjectileIndexChecks();OptimizationTests::ProjectileTests::CaptureProjectileChecks();OptimizationTests::ProjectileTests::ShellTrackerChecks();
+        OptimizationTests::VehicleTests::VehicleSurveyChecks();
+        OptimizationTests::VehicleEspTests::VehicleEspChecks();OptimizationTests::VehicleEspTests::CaptureVehicleChecks();
         std::cout<<"PASS: all checks\n";
         return 0;
     }catch(const std::exception& e){std::cerr<<"FAIL: "<<e.what()<<"\n";return 1;}
