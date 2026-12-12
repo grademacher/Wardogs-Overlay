@@ -26,10 +26,10 @@
 
 namespace Wardogs {
 enum class VehiclePart : std::uint8_t {Hull,Gun};
-// Exact classes from the 2026-12-11 survey. Helicopters and the vehicles not
-// bought yet are added once surveyed.
+// Exact classes from the 2026-12-11 survey; WDRotaryVehicle (helicopter)
+// from the overlay log 2026-12-12, its mesh field not surveyed yet.
 inline std::optional<VehiclePart> ClassifyVehicleType(std::string_view name){
-    if(name=="WDWheeledVehiclePawn"||name.starts_with("B_TNK_"))return VehiclePart::Hull;
+    if(name=="WDWheeledVehiclePawn"||name=="WDRotaryVehicle"||name.starts_with("B_TNK_"))return VehiclePart::Hull;
     if(name=="WDVehicleWeapon")return VehiclePart::Gun;
     return std::nullopt;
 }
@@ -110,8 +110,14 @@ inline bool VehiclePoint(const Transform& world,const Transform& bone,Vector& ou
 // 0-5 run head to pelvis.
 inline constexpr int SeatedEdges[5][2]={{0,1},{1,2},{2,3},{3,4},{4,5}};
 // Empty vehicles only with the setting on; never the one the local player
-// sits in (it would cover the screen).
-inline bool DrawVehicleGroup(bool occupied,bool showEmpty,bool localInside){return !localInside&&(occupied||showEmpty);}
+// sits in (it would cover the screen); friendly ones hidden with that setting
+// on (Garrett 2026-12-12). A vehicle whose team is unknown stays drawn.
+inline bool DrawVehicleGroup(bool occupied,bool showEmpty,bool localInside,Relation relation=Relation::Unknown,bool hideFriendly=false){
+    return !localInside&&(occupied||showEmpty)&&!(hideFriendly&&relation==Relation::Friendly);}
+// Where a vehicle keeps its team (Offsets::VehicleFaction, not found yet).
+// field 0: not read. hop -1: the field holds the faction object; otherwise
+// the faction object sits at hop inside the object the field points at.
+struct VehicleFactionPath {std::uint64_t field=Offsets::VehicleFaction;std::int64_t hop=Offsets::VehicleFactionHop;};
 
 struct VehicleEntry {
     std::uint64_t actor{},type{},root{},mesh{},asset{};
@@ -119,6 +125,8 @@ struct VehicleEntry {
     VehiclePart part{};
     std::shared_ptr<const VehicleModel> model;
     std::array<Array,2> buffers{}; // bone buffers (mesh+0x620/0x630), refreshed each pass
+    std::uint64_t factionData{};   // the vehicle's faction object, 0 when unread
+    std::uint32_t factionId{};     // its tag id (Offsets::FactionTag)
     int worldOffset=-1;            // mesh world transform offset
     Vector position{};bool positioned=false;
     int missing{};                 // list passes in a row without this actor
@@ -148,6 +156,7 @@ struct VehicleReads {
     std::function<bool(std::uint64_t asset,std::vector<std::string>& bones,std::vector<Vector>& reference)> skeleton;
     std::function<int(std::uint64_t component,Transform& world)> world; // offset used, -1 on failure
     std::function<bool(std::uint64_t address,Array& out)> array;
+    std::function<std::uint32_t(std::uint64_t address)> u32;       // 0 on failure; optional
 };
 class VehicleIndexer {
 public:
@@ -201,6 +210,7 @@ public:
         return out;
     }
     void Reset(){index_={};seen_.clear();types_.clear();models_.clear();modelTries_.clear();}
+    void SetFactionPath(VehicleFactionPath path){faction_=path;}
     const VehicleIndex& Index() const {return index_;}
     std::vector<std::string> TakeUnmatched(){return std::exchange(unmatched_,{});}
 private:
@@ -208,21 +218,38 @@ private:
     bool Refresh(VehicleEntry& e,const VehicleReads& r){
         bool changed=false;
         if(const auto root=r.pointer(e.actor+Offsets::ActorRootComponent))e.root=root;
-        auto mesh=r.pointer(e.actor+(e.part==VehiclePart::Hull?Offsets::VehicleHullMesh:Offsets::VehicleGunMesh));
-        if(!mesh&&e.part==VehiclePart::Hull)mesh=e.root; // the hull's mesh is its root
+        ReadFaction(e,r);
+        // The part's mesh field; a hull's mesh may also be its root (it is on
+        // wheeled vehicles and tanks; a class not surveyed, like the helicopter,
+        // may keep something else in the field). The first with a model wins.
+        const auto field=r.pointer(e.actor+(e.part==VehiclePart::Hull?Offsets::VehicleHullMesh:Offsets::VehicleGunMesh));
+        const std::uint64_t candidates[2]={field,e.part==VehiclePart::Hull&&e.root!=field?e.root:0};
+        std::uint64_t mesh=0,asset=0;std::shared_ptr<const VehicleModel> model;
+        for(const auto c:candidates){
+            if(!c)continue;
+            auto a=r.pointer(c+Offsets::SkinnedAsset);
+            if(!a)a=r.pointer(c+Offsets::SkinnedAssetFallback);
+            auto m=a?(a==e.asset&&e.model&&c==e.mesh?e.model:ModelFor(a,e.part,r)):nullptr;
+            if(!mesh||m){mesh=c;asset=a;model=std::move(m);}
+            if(model)break;
+        }
         if(mesh&&mesh!=e.mesh){e.mesh=mesh;e.worldOffset=-1;}
         if(!e.mesh)return false;
-        auto asset=r.pointer(e.mesh+Offsets::SkinnedAsset);
-        if(!asset)asset=r.pointer(e.mesh+Offsets::SkinnedAssetFallback);
-        if(asset&&(asset!=e.asset||!e.model)){
+        if(asset&&(asset!=e.asset||model!=e.model)){
             e.asset=asset;
-            auto model=ModelFor(asset,e.part,r);
             changed=model!=e.model;e.model=std::move(model);
         }
         for(int k=0;k<2;++k){Array a{};if(r.array(e.mesh+(k?Offsets::ComponentTransformsBuffer1:Offsets::ComponentTransformsBuffer0),a))e.buffers[k]=a;}
         Transform t{};
         if(const int offset=r.world(e.mesh,t);offset>=0&&t.Valid()){e.worldOffset=offset;e.position=t.translation;e.positioned=true;}
         return changed;
+    }
+    void ReadFaction(VehicleEntry& e,const VehicleReads& r) const {
+        if(!faction_.field)return;
+        auto object=r.pointer(e.actor+faction_.field);
+        if(object&&faction_.hop>=0)object=r.pointer(object+std::uint64_t(faction_.hop));
+        e.factionData=object;
+        e.factionId=object&&r.u32?r.u32(object+Offsets::FactionTag):0;
     }
     std::shared_ptr<const VehicleModel> ModelFor(std::uint64_t asset,VehiclePart part,const VehicleReads& r){
         if(auto it=models_.find(asset);it!=models_.end())return it->second;
@@ -260,5 +287,6 @@ private:
     std::unordered_map<std::uint64_t,std::shared_ptr<const VehicleModel>> models_;
     std::unordered_map<std::uint64_t,int> modelTries_;
     std::vector<std::string> unmatched_;
+    VehicleFactionPath faction_;
 };
 }

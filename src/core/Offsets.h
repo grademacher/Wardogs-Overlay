@@ -73,6 +73,12 @@ namespace Wardogs::Offsets {
     inline constexpr std::uint64_t SkinnedAssetFallback = 0x05A8; // tried when SkinnedAsset reads null (vehicle survey 2026-12-11)
     inline constexpr std::uint64_t VehicleHullMesh = 0x0760; // live 2026-12-11 (firing range, --dump-vehicles): WDWheeledVehiclePawn and B_TNK_01_C skeletal mesh, which is also the actor's root
     inline constexpr std::uint64_t VehicleGunMesh = 0x0370;  // live 2026-12-11: WDVehicleWeapon skeletal mesh (tank turrets, mounted guns); 0.8-4 m from the gun's root
+    // Vehicle team (2026-12-12): NOT FOUND YET. Set from the --dump-vehicles team
+    // search (vehicle-team-field): the actor field, and -1 when it holds the faction
+    // object itself, else the offset of the faction object inside what it points at.
+    // 0 keeps the read off; vehicles then take their team from the players inside.
+    inline constexpr std::uint64_t VehicleFaction = 0;
+    inline constexpr std::int64_t VehicleFactionHop = -1;
     inline constexpr std::uint64_t SkinnedAsset = 0x05B0; // SDK 516586: USkinnedMeshComponent.SkinnedAsset (CppSDK\SDK\Engine_classes.hpp:2722)
 
     // Visibility check: a mesh whose LastRenderTime tracks world time is on

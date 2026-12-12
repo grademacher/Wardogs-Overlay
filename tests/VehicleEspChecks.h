@@ -2,7 +2,9 @@
 // Vehicle ESP (design 2026-12-11): which types are vehicles, each model's
 // frame (wheels, hull box, gun line), seat groups and the vehicle index.
 #include "../src/core/Vehicles.h"
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <map>
 #include <stdexcept>
@@ -21,6 +23,7 @@ struct FakeGame {
     std::map<std::uint64_t,std::string> names;
     std::map<std::uint64_t,std::vector<std::string>> bones;
     std::map<std::uint64_t,Vector> places;
+    std::map<std::uint64_t,std::uint32_t> words;
     int skeletonReads=0;
     VehicleReads Reads(){
         VehicleReads r;
@@ -35,6 +38,7 @@ struct FakeGame {
             auto it=places.find(component);if(it==places.end())return -1;
             t=Transform{};t.translation=it->second;return int(Offsets::ProjectileWorldTransform);};
         r.array=[](std::uint64_t,Array& out){out={0x9000,4,4};return true;};
+        r.u32=[this](std::uint64_t a){auto it=words.find(a);return it==words.end()?0u:it->second;};
         return r;
     }
     // One actor of a type, with its root, mesh and the mesh's asset.
@@ -52,6 +56,8 @@ inline void VehicleEspChecks(){
     Expect(ClassifyVehicleType("WDWheeledVehiclePawn")==VehiclePart::Hull,"type: wheeled vehicle is a hull");
     Expect(ClassifyVehicleType("B_TNK_01_C")==VehiclePart::Hull,"type: tank is a hull");
     Expect(ClassifyVehicleType("WDVehicleWeapon")==VehiclePart::Gun,"type: vehicle weapon is a gun");
+    Expect(ClassifyVehicleType("WDRotaryVehicle")==VehiclePart::Hull,"type: helicopter is a hull");
+    Expect(!VehicleLooksUnmarked("WDRotaryVehicle"),"unmarked: helicopter is marked now");
     Expect(!ClassifyVehicleType("WDVehicleWeaponExtension"),"type: weapon extension is not a part");
     Expect(!ClassifyVehicleType("GC_Vehicle_Horn_C"),"type: horn effect is not a part");
     Expect(!ClassifyVehicleType("MDestroyedVehicle"),"type: wreck is not a part");
@@ -116,6 +122,38 @@ inline void VehicleEspChecks(){
     Expect(DrawVehicleGroup(false,true,false),"draw: empty vehicle with the setting on");
     Expect(DrawVehicleGroup(true,false,false),"draw: occupied vehicle");
     Expect(!DrawVehicleGroup(true,true,true),"draw: never the local player's own vehicle");
+    Expect(!DrawVehicleGroup(true,true,false,Relation::Friendly,true),"draw: friendly vehicle hidden with the setting on");
+    Expect(DrawVehicleGroup(true,true,false,Relation::Friendly,false),"draw: friendly vehicle with the setting off");
+    Expect(DrawVehicleGroup(true,false,false,Relation::Enemy,true),"draw: enemy vehicle with the setting on");
+    Expect(DrawVehicleGroup(true,false,false,Relation::Unknown,true),"draw: unknown team stays drawn");
+    Expect(!DrawVehicleGroup(false,false,false,Relation::Enemy,true),"draw: empty enemy still needs the empty setting");
+
+    // Team: the crew decides; else the vehicle's faction object, then its tag.
+    {   Player local;local.factionData=0xF1;local.factionId=7;
+        VehicleView v;
+        Expect(VehicleRelation(local,v)==Relation::Unknown,"team: nothing read is unknown");
+        v.factionData=0xF1;Expect(VehicleRelation(local,v)==Relation::Friendly,"team: same faction object is friendly");
+        v.factionData=0xF2;v.factionId=7;Expect(VehicleRelation(local,v)==Relation::Friendly,"team: same tag is friendly");
+        v.factionId=9;Expect(VehicleRelation(local,v)==Relation::Enemy,"team: other tag is enemy");
+        v.factionId=0;Expect(VehicleRelation(local,v)==Relation::Unknown,"team: another object without a tag is unknown");
+        v.factionId=7;v.occupants=Relation::Enemy;Expect(VehicleRelation(local,v)==Relation::Enemy,"team: enemy crew wins over the vehicle's team (stolen)");}
+
+    // Team search (survey): direct fields and one hop, pointers and tags.
+    {   std::vector<std::uint8_t> vehicle(0x40,0);
+        auto put64=[](std::vector<std::uint8_t>& b,std::size_t o,std::uint64_t v){std::memcpy(b.data()+o,&v,8);};
+        auto put32=[](std::vector<std::uint8_t>& b,std::size_t o,std::uint32_t v){std::memcpy(b.data()+o,&v,4);};
+        put64(vehicle,0x08,0xF100);        // the faction object itself
+        put64(vehicle,0x10,0xC000);        // a component holding it at +0x80
+        put32(vehicle,0x1C,0x77);          // the tag
+        std::unordered_map<std::uint64_t,std::vector<std::uint8_t>> objects;
+        objects[0xC000].assign(0x100,0);put64(objects[0xC000],0x80,0xF100);put32(objects[0xC000],0x94,0x77);
+        const auto hits=FindTeamFields(vehicle,objects,0xF100,0x77);
+        auto has=[&](std::size_t o,int hop,bool tag){return std::find(hits.begin(),hits.end(),TeamHit{o,hop,tag})!=hits.end();};
+        Expect(hits.size()==4,"team search: four hits");
+        Expect(has(0x08,-1,false)&&has(0x1C,-1,true),"team search: direct object and tag");
+        Expect(has(0x10,0x80,false)&&has(0x10,0x94,true),"team search: one hop, object and tag");
+        const auto counts=CountTeamFields({hits,{TeamHit{0x10,0x80,false},TeamHit{0x10,0x80,false}},{}});
+        Expect(!counts.empty()&&counts[0].hit==TeamHit{0x10,0x80,false}&&counts[0].vehicles==2,"team search: fields counted once per vehicle, most first");}
 
     // Index: a tank hull and its turret, grouped through the turret's attach parent.
     {   FakeGame g;const std::uint64_t hullType=0x7001,gunType=0x7002,otherType=0x7003;
@@ -160,6 +198,27 @@ inline void VehicleEspChecks(){
         g.pointers[0x1200+Offsets::UObjectClass]=gunType;
         Expect(indexer.Update(2,actors,reads)&&indexer.Index().world==2&&indexer.Index().entries.size()==2,"index: world change rebuilds");}
 
+    // Helicopter: the hull mesh field holds something without a model, the
+    // root is the mesh (class not surveyed): the root wins.
+    {   FakeGame g;g.names={{0x7001,"WDRotaryVehicle"},{0x5001,"SK_HEL_01"}};g.bones={{0x5001,{"root_J","rotor_J"}}};
+        g.Actor(0x1100,0x7001,0x2100,0x2100,Offsets::VehicleHullMesh,0x5001);
+        g.pointers[0x1100+Offsets::VehicleHullMesh]=0x2900; // not a skeletal mesh
+        VehicleIndexer indexer;auto reads=g.Reads();
+        indexer.Update(1,{0x1100},reads);
+        const auto& e=indexer.Index().entries;
+        Expect(e.size()==1&&e[0].mesh==0x2100&&e[0].model&&e[0].model->label=="HEL 01","index: helicopter mesh from its root when the field has no model");}
+
+    // Team read through a path (the offset is set once the survey finds it).
+    {   FakeGame g;g.names={{0x7001,"WDWheeledVehiclePawn"},{0x5001,"SK_WHL_01"}};g.bones={{0x5001,{"root_J","frontRWheelSpin_J"}}};
+        g.Actor(0x1100,0x7001,0x2100,0x2100,Offsets::VehicleHullMesh,0x5001);
+        g.pointers[0x1100+0x300]=0xC000;g.pointers[0xC000+0x80]=0xF100;g.words[0xF100+Offsets::FactionTag]=0x77;
+        VehicleIndexer off;auto reads=g.Reads();off.Update(1,{0x1100},reads);
+        Expect(!off.Index().entries[0].factionData&&!off.Index().entries[0].factionId,"index: no team read without a path");
+        VehicleIndexer on;on.SetFactionPath({0x300,0x80});on.Update(1,{0x1100},reads);
+        Expect(on.Index().entries[0].factionData==0xF100&&on.Index().entries[0].factionId==0x77,"index: team read through the component");
+        VehicleIndexer direct;direct.SetFactionPath({0x300,-1});direct.Update(1,{0x1100},reads);
+        Expect(direct.Index().entries[0].factionData==0xC000,"index: team field holding the object itself");}
+
     // A skeleton that cannot be read yet is retried, and given up after a while.
     {   FakeGame g;g.names={{0x7001,"WDWheeledVehiclePawn"},{0x5001,"SK_WHL_01"}};
         g.Actor(0x1100,0x7001,0x2100,0x2100,Offsets::VehicleHullMesh,0x5001);
@@ -196,6 +255,9 @@ inline void CaptureVehicleChecks(){
     Transform other;other.translation={7,7,7};rig.memory.Put(0x82000000+sizeof(Transform),other); // the buffer the game is writing
     // Player 0 sits on the hull mesh (driver); player 1 on a component the
     // hull owns (gunner-style, owner read next capture); player 2 on foot.
+    // Teams: local 1, player 0 (the driver) 2: an enemy crew.
+    rig.seed.local.factionId=1;rig.seed.players[0].factionId=2;rig.seed.players[1].factionId=1;
+    index.entries[0].factionId=1; // the vehicle's own team says friendly; the crew wins
     const auto& ps=rig.seed.players;
     rig.memory.Put(ps[0].motion->root+Offsets::SceneAttachParent,hull.mesh);
     rig.memory.Put(ps[1].motion->root+Offsets::SceneAttachParent,std::uint64_t(0x84000000));
@@ -215,6 +277,8 @@ inline void CaptureVehicleChecks(){
     Expect(find(first,ps[2].pawn)&&find(first,ps[2].pawn)->seatedIn==0,"CaptureVehicles: on-foot player not seated");
     Expect(first.local.seatedIn==0,"CaptureVehicles: local on foot");
     Expect(first.vehicles.size()==1&&first.vehicles[0].occupied&&!first.vehicles[0].localInside,"CaptureVehicles: occupied vehicle read");
+    Expect(first.vehicles[0].factionId==1&&first.vehicles[0].occupants==Relation::Enemy&&VehicleRelation(first.local,first.vehicles[0])==Relation::Enemy,
+        "CaptureVehicles: an enemy driver makes the vehicle an enemy");
     Expect(first.vehicles[0].pointValid.size()==1&&first.vehicles[0].pointValid[0]
         &&Near(first.vehicles[0].points[0],world.Apply(wheel.translation)),"CaptureVehicles: wheel from the buffer the index names");
     const auto second=capture(&index,100000);

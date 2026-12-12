@@ -340,6 +340,7 @@ public:
         ownersToRead_.clear();
         if(attachOwners_.size()>512)attachOwners_.clear();
         std::unordered_set<std::uint64_t> asked,occupied;
+        std::unordered_map<std::uint64_t,Relation> crews; // group -> Enemy if any player inside is, else Friendly if any is
         auto seat=[&](Player& p){
             p.attachParent=0;p.seatedIn=0;
             if(!p.motion||!Read(p.motion->root+Offsets::SceneAttachParent,p.attachParent)||!Pointer(p.attachParent)){p.attachParent=0;return;}
@@ -348,7 +349,14 @@ public:
             if(p.seatedIn)occupied.insert(p.seatedIn);
         };
         seat(frame.local);
-        for(auto& p:frame.players)seat(p);
+        for(auto& p:frame.players){
+            seat(p);
+            if(!p.seatedIn)continue;
+            const auto rel=TeamRelation(frame.local,p);auto& crew=crews[p.seatedIn];
+            if(rel==Relation::Enemy||(rel==Relation::Friendly&&crew==Relation::Unknown))crew=rel;
+        }
+        std::unordered_map<std::uint64_t,const VehicleEntry*> hulls; // group -> the entry that is the group
+        for(const auto& e:vehicles.entries)if(e.actor==e.group)hulls[e.group]=&e;
         for(const auto& r:vehicleReads_){
             const auto& e=*r.entry;
             VehicleView v;v.actor=e.actor;v.group=e.group;v.gun=e.part==VehiclePart::Gun;v.model=e.model;
@@ -365,6 +373,8 @@ public:
             }
             v.occupied=occupied.contains(e.group);
             v.localInside=frame.local.seatedIn&&frame.local.seatedIn==e.group;
+            if(auto h=hulls.find(e.group);h!=hulls.end()){v.factionData=h->second->factionData;v.factionId=h->second->factionId;}
+            if(auto c=crews.find(e.group);c!=crews.end())v.occupants=c->second;
             frame.vehicles.push_back(std::move(v));
         }
     }

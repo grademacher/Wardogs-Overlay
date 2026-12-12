@@ -369,7 +369,17 @@ struct VehicleView {
     std::shared_ptr<const VehicleModel> model;
     std::vector<Vector> points;std::vector<bool> pointValid;
     bool occupied=false,localInside=false;
+    std::uint64_t factionData{};std::uint32_t factionId{}; // the vehicle's own team (group's hull), 0 when unread
+    Relation occupants=Relation::Unknown;                 // from the players inside: Enemy if any is
 };
+// A vehicle's team (2026-12-12): the players inside decide when there are
+// any (a stolen vehicle belongs to whoever is in it), else its own team.
+inline Relation VehicleRelation(const Player& local,const VehicleView& v){
+    if(v.occupants!=Relation::Unknown)return v.occupants;
+    if(local.factionData&&v.factionData==local.factionData)return Relation::Friendly;
+    if(local.factionId&&v.factionId)return local.factionId==v.factionId?Relation::Friendly:Relation::Enemy;
+    return Relation::Unknown;
+}
 struct Frame {
     std::uint64_t world{};
     Camera camera{};

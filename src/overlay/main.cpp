@@ -58,7 +58,7 @@ struct Settings {
     int grenadePointer=5; // meters; off-screen pointer to grenades this close, 0 = off (Garrett 2026-12-10)
     // Vehicle ESP (Garrett 2026-12-11): off until tested in a match; empty
     // vehicles and labels off by default.
-    bool vehicles=false,vehiclesEmpty=false,vehicleLabels=false,vehicleRadar=false;
+    bool vehicles=false,vehiclesEmpty=false,vehicleLabels=false,vehicleRadar=false,vehiclesHideFriendly=true;
     int vehicleRange=300; // meters
     int espToggleKey=0x75; // VK_F6; polled on the TARGET PC via the win32kbase key-state array
     std::array<ImVec4,ColorCount> colors{{
@@ -111,7 +111,7 @@ static void SettingsFile(bool save) {
     boolean(L"Distance",settings.distance);boolean(L"TeamCheck",settings.team);boolean(L"ShowDowned",settings.downed);
     boolean(L"Indicator",settings.indicator);boolean(L"HealthBar",settings.health);boolean(L"HealthBarHideFull",settings.healthHideFull);boolean(L"PlayerNames",settings.names);boolean(L"CurrentWeapon",settings.weapon);boolean(L"PlayerValue",settings.playerValue);boolean(L"VisibilityTint",settings.visibilityTint);
     boolean(L"Grenades",settings.grenades);boolean(L"GrenadeRadar",settings.grenadeRadar);boolean(L"Mortars",settings.mortars);boolean(L"Mines",settings.mines);
-    boolean(L"Vehicles",settings.vehicles);boolean(L"VehiclesEmpty",settings.vehiclesEmpty);boolean(L"VehicleLabels",settings.vehicleLabels);boolean(L"VehicleRadar",settings.vehicleRadar);
+    boolean(L"Vehicles",settings.vehicles);boolean(L"VehiclesEmpty",settings.vehiclesEmpty);boolean(L"VehicleLabels",settings.vehicleLabels);boolean(L"VehicleRadar",settings.vehicleRadar);boolean(L"VehiclesHideFriendly",settings.vehiclesHideFriendly);
     boolean(L"Radar",settings.radar);boolean(L"RadarDowned",settings.radarDowned);boolean(L"CompactLabels",settings.compactLabels);boolean(L"Snaplines",settings.snaplines);
     boolean(L"SkeletonArms",settings.skeletonArms);boolean(L"SkeletonHands",settings.skeletonHands);boolean(L"SkeletonFeet",settings.skeletonFeet);boolean(L"SkeletonHead",settings.skeletonHead);
     boolean(L"Compass",settings.compass);boolean(L"SquadPanel",settings.squadPanel);boolean(L"SquadEsp",settings.squadEsp);boolean(L"SquadRadar",settings.squadRadar);boolean(L"RadarDownedLock",settings.radarDownedLock);boolean(L"Smoothing",settings.smoothing);boolean(L"StepFill",settings.stepFill);
@@ -546,6 +546,7 @@ static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
     vehicleReads.pointer=[&](std::uint64_t a){return reader.Ptr(a);};
     vehicleReads.name=[&](std::uint64_t object){std::uint32_t id{};return reader.Read(object+0x18,id)&&id?reader.Name(id):std::string{};};
     vehicleReads.array=[&](std::uint64_t a,Wardogs::Array& out){return reader.Read(a,out);};
+    vehicleReads.u32=[&](std::uint64_t a){std::uint32_t v{};return reader.Read(a,v)?v:0u;};
     vehicleReads.world=[&](std::uint64_t component,Wardogs::Transform& t){
         for(const int offset:{int(O::ProjectileWorldTransform),0x1D0,0x1E0})if(reader.Read(component+offset,t)&&t.Valid())return offset;
         return -1;};
@@ -664,6 +665,8 @@ static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
             for(const auto& e:vehicles.Index().entries){
                 ranges.push_back({e.actor+O::UObjectClass,8});ranges.push_back({e.actor+O::ActorRootComponent,8});
                 ranges.push_back({e.actor+(e.part==Wardogs::VehiclePart::Hull?O::VehicleHullMesh:O::VehicleGunMesh),8});
+                if(e.root&&e.root!=e.mesh)ranges.push_back({e.root+O::SkinnedAsset,8}); // a hull's other mesh candidate
+                if(O::VehicleFaction)ranges.push_back({e.actor+O::VehicleFaction,8});
                 if(e.mesh){ranges.push_back({e.mesh+O::SkinnedAsset,8});ranges.push_back({e.mesh+O::ComponentTransformsBuffer0,2*sizeof(Wardogs::Array)});
                     ranges.push_back({e.mesh+std::uint64_t(e.worldOffset>=0?e.worldOffset:int(O::ProjectileWorldTransform)),sizeof(Wardogs::Transform)});}
                 if(e.part==Wardogs::VehiclePart::Gun&&e.root)ranges.push_back({e.root+O::SceneAttachParent,8});
@@ -675,9 +678,9 @@ static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
             for(const auto& e:index.entries)if(e.model&&modelsLogged.insert(e.asset).second)
                 Log("Vehicles: %s model '%s' - %d bones, %zu wheels%s",e.part==Wardogs::VehiclePart::Hull?"hull":"gun",e.model->label.c_str(),e.model->bones,e.model->wheels.size(),e.model->pivot>=0?", gun line":"");
             if(vehiclesChanged){
-                std::size_t hulls=0,guns=0,noModel=0;
-                for(const auto& e:index.entries){(e.part==Wardogs::VehiclePart::Hull?hulls:guns)++;if(!e.model)++noModel;}
-                Log("Vehicles: index %zu hulls, %zu guns (%zu without a model)",hulls,guns,noModel);
+                std::size_t hulls=0,guns=0,noModel=0,teams=0;
+                for(const auto& e:index.entries){(e.part==Wardogs::VehiclePart::Hull?hulls:guns)++;if(!e.model)++noModel;if(e.factionData||e.factionId)++teams;}
+                Log("Vehicles: index %zu hulls, %zu guns (%zu without a model, %zu with a team read)",hulls,guns,noModel,teams);
             }
             publishVehicles(index.entries.empty()?nullptr:std::make_shared<const Wardogs::VehicleIndex>(index));
         }
@@ -1047,7 +1050,7 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
             double x{},y{};if(!projection.Project(at,x,y))return;
             draw->AddCircleFilled({float(x),float(y)},r+scale,outline,12);draw->AddCircleFilled({float(x),float(y)},r,fill,12);};
         for(const auto& v:frame.vehicles){
-            if(!v.model||!Wardogs::DrawVehicleGroup(v.occupied,opts.vehiclesEmpty,v.localInside))continue;
+            if(!v.model||!Wardogs::DrawVehicleGroup(v.occupied,opts.vehiclesEmpty,v.localInside,Wardogs::VehicleRelation(frame.local,v),opts.vehiclesHideFriendly))continue;
             const double meters=(v.world.translation-frame.local.position).Length()/100.;
             if(!std::isfinite(meters)||meters>opts.vehicleRange)continue;
             const auto& m=*v.model;
@@ -1269,7 +1272,7 @@ static void DrawRadar(const Wardogs::Frame* frame,const Settings& opts,float wid
             draw->AddCircleFilled(point,3.5f+float(opts.radarBlipBorder),player.downed?PackedColor(opts.colors[DownedColor]):squad?PackedColor(opts.colors[SquadColor]):IM_COL32(255,95,105,255),16);
         }
         if(opts.esp&&opts.vehicles&&opts.vehicleRadar)for(const auto& v:frame->vehicles){
-            if(v.gun||!v.model||!Wardogs::DrawVehicleGroup(v.occupied,opts.vehiclesEmpty,v.localInside))continue;
+            if(v.gun||!v.model||!Wardogs::DrawVehicleGroup(v.occupied,opts.vehiclesEmpty,v.localInside,Wardogs::VehicleRelation(frame->local,v),opts.vehiclesHideFriendly))continue;
             if((v.world.translation-frame->local.position).Length()/100.>opts.vehicleRange)continue;
             double x{},y{};if(!projection.Project(v.world.translation,x,y))continue;
             const ImVec2 point{center.x+float(x)*plotRadius,center.y+float(y)*plotRadius};
@@ -1412,6 +1415,8 @@ static bool Menu(const std::string& message,double readMs,double ageMs){
     changed|=ImGui::Checkbox("Vehicles (experimental)",&edit.vehicles);
     if(ImGui::IsItemHovered())ImGui::SetTooltip("Hull box, wheels and gun barrel of vehicles with someone in them.\nPlayers inside a vehicle show head and spine only.");
     if(edit.vehicles){ImGui::Indent(16);
+        changed|=ImGui::Checkbox("Hide friendly vehicles",&edit.vehiclesHideFriendly);
+        if(ImGui::IsItemHovered())ImGui::SetTooltip("Your team's vehicles: from the players inside, or the vehicle's own team.\nA vehicle whose team can't be read stays drawn.");
         changed|=ImGui::Checkbox("Show empty vehicles",&edit.vehiclesEmpty);
         changed|=ImGui::Checkbox("Vehicle labels",&edit.vehicleLabels);
         changed|=ImGui::Checkbox("Vehicles on radar",&edit.vehicleRadar);
@@ -1515,21 +1520,24 @@ static Wardogs::Frame TestFrame(double time){
     f.projectiles.push_back({0x902,Wardogs::ProjectileKind::Mine,{1200,250,-60}});
     f.projectiles.push_back({0x903,Wardogs::ProjectileKind::Grenade,{-300,120,-60}}); // behind and right: off-screen pointer
     // A tank with a gunner (vehicle frame and a seated player's head and spine)
-    // and an empty one, drawn only with "Show empty vehicles".
+    // an empty enemy one (drawn: the test turns on "Show empty vehicles") and
+    // an empty friendly one (hidden by "Hide friendly vehicles").
     static const auto hull=std::make_shared<const Wardogs::VehicleModel>(Wardogs::BuildVehicleModel("SK_TNK_02",
         {"root_J","body_J","body2_J","wheelSpinR_01_J","wheelSpinR_02_J","wheelSpinR_03_J","wheelSpinL_01_J","wheelSpinL_02_J","wheelSpinL_03_J"},
         {{0,0,0},{330,140,190},{-300,-140,0},{250,137,45},{0,137,45},{-250,137,45},{250,-137,45},{0,-137,45},{-250,-137,45}},Wardogs::VehiclePart::Hull));
     static const auto turret=std::make_shared<const Wardogs::VehicleModel>(Wardogs::BuildVehicleModel("SK_TNK_02_Turret",
         {"rootTurret_J","turretPitch_Attach","muzzleFlash_01_Socket"},{{0,0,0},{97,0,64},{901,0,70}},Wardogs::VehiclePart::Gun));
     static const std::vector<Wardogs::Vector> hullRef{{250,137,45},{0,137,45},{-250,137,45},{250,-137,45},{0,-137,45},{-250,-137,45}};
-    auto part=[&](std::uint64_t actor,std::uint64_t group,const std::shared_ptr<const Wardogs::VehicleModel>& model,Wardogs::Vector at,double yaw,const std::vector<Wardogs::Vector>& ref,bool occupied){
-        Wardogs::VehicleView v;v.actor=actor;v.group=group;v.gun=model==turret;v.model=model;v.occupied=occupied;
+    auto part=[&](std::uint64_t actor,std::uint64_t group,const std::shared_ptr<const Wardogs::VehicleModel>& model,Wardogs::Vector at,double yaw,const std::vector<Wardogs::Vector>& ref,bool occupied,std::uint32_t team){
+        Wardogs::VehicleView v;v.actor=actor;v.group=group;v.gun=model==turret;v.model=model;v.occupied=occupied;v.factionId=team;
+        if(occupied)v.occupants=Wardogs::Relation::Enemy;
         const double h=yaw*3.141592653589793/360.;v.world.rotation={0,0,std::sin(h),std::cos(h)};v.world.translation=at;
         for(const auto& r:ref){v.points.push_back(v.world.Apply(r));v.pointValid.push_back(true);}
         f.vehicles.push_back(std::move(v));};
-    part(0xA00,0xA00,hull,{1000,350,-170},30,hullRef,true);
-    part(0xA01,0xA00,turret,{1000,350,20},30+std::sin(time)*20,{{97,0,64},{901,0,70}},true);
-    part(0xB00,0xB00,hull,{1200,-250,-170},-60,hullRef,false);
+    part(0xA00,0xA00,hull,{1000,350,-170},30,hullRef,true,0);
+    part(0xA01,0xA00,turret,{1000,350,20},30+std::sin(time)*20,{{97,0,64},{901,0,70}},true,0);
+    part(0xB00,0xB00,hull,{1200,-250,-170},-60,hullRef,false,2); // empty enemy: drawn with "Show empty vehicles"
+    part(0xC00,0xC00,hull,{1500,650,-170},10,hullRef,false,1);   // empty friendly: hidden by "Hide friendly vehicles"
     f.players[5].seatedIn=0xA00;
     return f;
 }
@@ -1714,7 +1722,7 @@ int main(int argc,char** argv){
         ImGui_ImplDX11_NewFrame();ImGui_ImplWin32_NewFrame();ImGui::NewFrame();
         std::string message;{std::lock_guard lock(stateMutex);message=status;}
         auto renderSettings=GetSettings();
-        if(test){renderSettings.vehicles=renderSettings.vehicleLabels=renderSettings.vehicleRadar=true;} // the test frame's vehicles
+        if(test){renderSettings.vehicles=renderSettings.vehicleLabels=renderSettings.vehicleRadar=renderSettings.vehiclesEmpty=renderSettings.vehiclesHideFriendly=true;} // the test frame's vehicles
         Wardogs::Published published;
         {
             // The self-test takes this same path, fed by a synthetic reader.

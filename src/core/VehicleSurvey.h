@@ -8,7 +8,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <map>
+#include <tuple>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 #include "core/Reader.h"
 
@@ -85,6 +88,44 @@ inline std::vector<SeatField> SeatFields(const std::vector<SeatSample>& samples,
         else if(steady&&in!=outValue)out.push_back({o,false,in,outValue});
     }
     std::stable_sort(out.begin(),out.end(),[](const SeatField& a,const SeatField& b){return a.pointsAtTarget>b.pointsAtTarget;});
+    return out;
+}
+// Vehicle team search (2026-12-12): where a vehicle keeps its team. The
+// player's team is a faction object (FactionData) with a tag id; a vehicle
+// field holding that object, or pointing at an object that holds it or the
+// tag, is a hit. hop -1: the field itself holds it; otherwise the byte offset
+// inside the object the field points at. Pointers are 8-aligned, tags 4.
+struct TeamHit {std::size_t offset{};int hop=-1;bool tag=false;
+    friend bool operator<(const TeamHit& a,const TeamHit& b){return std::tie(a.offset,a.hop,a.tag)<std::tie(b.offset,b.hop,b.tag);}
+    friend bool operator==(const TeamHit& a,const TeamHit& b){return a.offset==b.offset&&a.hop==b.hop&&a.tag==b.tag;}};
+inline std::vector<TeamHit> FindTeamFields(const std::vector<std::uint8_t>& vehicle,const std::unordered_map<std::uint64_t,std::vector<std::uint8_t>>& objects,
+                                           std::uint64_t faction,std::uint32_t tag){
+    std::vector<TeamHit> out;
+    auto scan=[&](const std::vector<std::uint8_t>& bytes,auto&& hit){
+        for(std::size_t o=0;o+4<=bytes.size();o+=4){
+            if(tag){std::uint32_t v;std::memcpy(&v,bytes.data()+o,4);if(v==tag)hit(o,true);}
+            if(faction&&o%8==0&&o+8<=bytes.size()){std::uint64_t v;std::memcpy(&v,bytes.data()+o,8);if(v==faction)hit(o,false);}
+        }};
+    scan(vehicle,[&](std::size_t o,bool isTag){out.push_back({o,-1,isTag});});
+    for(std::size_t o=0;o+8<=vehicle.size();o+=8){
+        std::uint64_t p;std::memcpy(&p,vehicle.data()+o,8);
+        if(!p||p==faction)continue;
+        const auto it=objects.find(p);
+        if(it==objects.end())continue;
+        scan(it->second,[&](std::size_t k,bool isTag){out.push_back({o,int(k),isTag});});
+    }
+    return out;
+}
+// Fields that hit on most vehicles: the team field is at the same place on
+// every vehicle of a kind (firing range: every bought vehicle is ours).
+struct TeamFieldCount {TeamHit hit;int vehicles{};};
+inline std::vector<TeamFieldCount> CountTeamFields(const std::vector<std::vector<TeamHit>>& perVehicle){
+    std::map<TeamHit,int> counts;
+    for(const auto& hits:perVehicle){std::vector<TeamHit> unique=hits;std::sort(unique.begin(),unique.end());unique.erase(std::unique(unique.begin(),unique.end()),unique.end());
+        for(const auto& h:unique)++counts[h];}
+    std::vector<TeamFieldCount> out;
+    for(const auto& [h,n]:counts)out.push_back({h,n});
+    std::stable_sort(out.begin(),out.end(),[](const auto& a,const auto& b){return a.vehicles>b.vehicles;});
     return out;
 }
 }
