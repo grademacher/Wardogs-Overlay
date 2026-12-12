@@ -25,6 +25,7 @@ struct FakeGame {
     std::map<std::uint64_t,Vector> places;
     std::map<std::uint64_t,std::uint32_t> words;
     int skeletonReads=0,rawReads=0;
+    std::vector<std::vector<std::uint64_t>> prefetches; // address lists the indexer asked to batch
     VehicleReads Reads(){
         VehicleReads r;
         r.pointer=[this](std::uint64_t a){auto it=pointers.find(a);return it==pointers.end()?0ull:it->second;};
@@ -43,6 +44,7 @@ struct FakeGame {
             ++rawReads;std::memset(out,0,n);
             for(auto it=pointers.lower_bound(a);it!=pointers.end()&&it->first+8<=a+n;++it)std::memcpy(static_cast<char*>(out)+(it->first-a),&it->second,8);
             return true;};
+        r.prefetch=[this](const std::vector<std::uint64_t>& addresses,std::size_t){prefetches.push_back(addresses);};
         return r;
     }
     // One actor of a type, with its root, mesh and the mesh's asset.
@@ -248,12 +250,30 @@ inline void VehicleEspChecks(){
         Expect(indexer.FactionField(0x7002)==0xA48&&entry(0x20000)->factionId==0x99,"team: wheeled component found by class name, other components skipped");
         Expect(entry(0x30000)->factionId==0x23873&&g.rawReads==1,"team: the field is found once per type");
         Expect(!entry(0x40000)->factionData&&!entry(0x40000)->factionId,"team: a gun takes its hull's team, not read");
+        Expect(std::any_of(g.prefetches.begin(),g.prefetches.end(),[](const auto& p){
+            return std::find(p.begin(),p.end(),0xD0000+Offsets::UObjectClass)!=p.end()&&std::find(p.begin(),p.end(),0xD1000+Offsets::UObjectClass)!=p.end();}),
+            "team: the scan's class reads go out in one batch");
+        // A later actor of the type whose field holds something else: no team
+        // from it (the field is checked once per actor), the others keep theirs.
+        g.Actor(0x50000,0x7002,0x2500,0x2500,Offsets::VehicleHullMesh,0x5001);
+        g.pointers[0x50000+0xA48]=0xD1000;g.words[0xD1000+Offsets::FactionTag]=0x23873;
+        indexer.Update(1,{0x10000,0x20000,0x30000,0x40000,0x50000},reads);
+        Expect(entry(0x50000)&&!entry(0x50000)->factionData&&!entry(0x50000)->factionId,"team: a field holding another class gives no team");
+        Expect(entry(0x30000)->factionId==0x23873,"team: the other actors keep theirs");
         // No component: given up after a few passes.
         FakeGame bare;bare.names={{0x7002,"WDWheeledVehiclePawn"},{0x5001,"SK_WHL_01"}};bare.bones=g.bones;
         bare.Actor(0x20000,0x7002,0x2200,0x2200,Offsets::VehicleHullMesh,0x5001);
         VehicleIndexer none;auto bareReads=bare.Reads();
         for(int i=0;i<20;++i)none.Update(1,{0x20000},bareReads);
         Expect(bare.rawReads==VehicleIndexer::FactionTries&&!none.Index().entries[0].factionId,"team: no component, a bounded number of searches");}
+
+    // An actor missing from one list read and back on the next is still one
+    // entry (review 2026-12-12: it was indexed a second time).
+    {   FakeGame g;g.names={{0x7002,"WDWheeledVehiclePawn"},{0x5001,"SK_WHL_01"}};g.bones={{0x5001,{"root_J","wheelSpinR_01_J"}}};
+        g.Actor(0x20000,0x7002,0x2200,0x2200,Offsets::VehicleHullMesh,0x5001);
+        VehicleIndexer indexer;auto reads=g.Reads();
+        indexer.Update(1,{0x20000},reads);indexer.Update(1,{},reads);indexer.Update(1,{0x20000},reads);indexer.Update(1,{0x20000},reads);
+        Expect(indexer.Index().entries.size()==1,"index: an actor back after a short list is not indexed twice");}
 
     // A skeleton that cannot be read yet is retried, and given up after a while.
     {   FakeGame g;g.names={{0x7001,"WDWheeledVehiclePawn"},{0x5001,"SK_WHL_01"}};

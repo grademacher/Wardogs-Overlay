@@ -152,6 +152,7 @@ struct VehicleEntry {
     std::array<Array,2> buffers{}; // bone buffers (mesh+0x620/0x630), refreshed each pass
     std::uint64_t factionData{};   // the vehicle's faction object, 0 when unread
     std::uint32_t factionId{};     // its tag id (Offsets::FactionTag)
+    std::uint64_t factionChecked{}; // the component whose class was checked (once per component)
     int worldOffset=-1;            // mesh world transform offset
     Vector position{};bool positioned=false;
     int missing{};                 // list passes in a row without this actor
@@ -183,6 +184,7 @@ struct VehicleReads {
     std::function<bool(std::uint64_t address,Array& out)> array;
     std::function<std::uint32_t(std::uint64_t address)> u32;       // 0 on failure; optional
     std::function<bool(std::uint64_t address,void* out,std::size_t size)> raw; // optional (team field search)
+    std::function<void(const std::vector<std::uint64_t>& addresses,std::size_t size)> prefetch; // optional: batch these reads
 };
 class VehicleIndexer {
 public:
@@ -206,7 +208,10 @@ public:
             changed|=Refresh(*it,r);
             ++it;
         }
-        std::erase_if(seen_,[&](std::uint64_t a){return !present.contains(a);});
+        // Gone from the list: looked at again when back, unless still indexed
+        // (an entry kept through a short list read must not be added twice).
+        std::unordered_set<std::uint64_t> indexed;for(const auto& e:index_.entries)indexed.insert(e.actor);
+        std::erase_if(seen_,[&](std::uint64_t a){return !present.contains(a)&&!indexed.contains(a);});
         std::unordered_set<std::uint64_t> failedNames;
         for(const auto actor:actors){
             if(!actor||seen_.contains(actor))continue;
@@ -284,7 +289,15 @@ private:
         if(!r.raw)return 0;
         std::vector<std::uint64_t> slots(Offsets::VehicleScanBytes/8);
         if(!r.raw(actor,slots.data(),slots.size()*8))return 0;
-        for(std::size_t i=0;i<slots.size();++i)if(Pointer(slots[i])&&slots[i]!=actor&&IsFactionComponent(slots[i],r))return i*8;
+        auto candidate=[&](std::uint64_t p){return Pointer(p)&&p!=actor;};
+        if(r.prefetch){ // the slots' classes, then the new classes' name ids, each in one batch
+            std::vector<std::uint64_t> at;for(const auto p:slots)if(candidate(p))at.push_back(p+Offsets::UObjectClass);
+            r.prefetch(at,8);
+            std::vector<std::uint64_t> ids;std::unordered_set<std::uint64_t> classes;
+            for(const auto p:slots)if(candidate(p))if(const auto c=r.pointer(p+Offsets::UObjectClass);c&&!classNames_.contains(c)&&classes.insert(c).second)ids.push_back(c+0x18);
+            if(!ids.empty())r.prefetch(ids,4);
+        }
+        for(std::size_t i=0;i<slots.size();++i)if(candidate(slots[i])&&IsFactionComponent(slots[i],r))return i*8;
         return 0;
     }
     // Hulls only: a gun takes its hull's team.
@@ -294,6 +307,12 @@ private:
         if(!f.offset&&f.tries<FactionTries){++f.tries;f.offset=FindFactionField(e.actor,r);}
         if(!f.offset){e.factionData=0;e.factionId=0;return;}
         const auto component=r.pointer(e.actor+f.offset);
+        // The field was found on one actor of the type: check its class on
+        // each component it gives (once), so no other object's tag is read.
+        if(component&&component!=e.factionChecked){
+            if(!IsFactionComponent(component,r)){e.factionData=0;e.factionId=0;return;}
+            e.factionChecked=component;
+        }
         e.factionData=component;
         e.factionId=component?r.u32(component+Offsets::FactionTag):0;
     }

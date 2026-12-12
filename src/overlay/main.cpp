@@ -549,6 +549,10 @@ static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
     vehicleReads.array=[&](std::uint64_t a,Wardogs::Array& out){return reader.Read(a,out);};
     vehicleReads.u32=[&](std::uint64_t a){std::uint32_t v{};return reader.Read(a,v)?v:0u;};
     vehicleReads.raw=[&](std::uint64_t a,void* out,std::size_t n){return reader.ReadRaw(a,out,n);};
+    vehicleReads.prefetch=[&](const std::vector<std::uint64_t>& addresses,std::size_t n){
+        std::vector<Wardogs::Reader::Range> ranges;ranges.reserve(addresses.size());
+        for(const auto at:addresses)ranges.push_back({at,n});
+        if(!ranges.empty())memory.Prefetch(ranges);};
     vehicleReads.world=[&](std::uint64_t component,Wardogs::Transform& t){
         for(const int offset:{int(O::ProjectileWorldTransform),0x1D0,0x1E0})if(reader.Read(component+offset,t)&&t.Valid())return offset;
         return -1;};
@@ -669,6 +673,7 @@ static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
                 ranges.push_back({e.actor+(e.part==Wardogs::VehiclePart::Hull?O::VehicleHullMesh:O::VehicleGunMesh),8});
                 if(e.root&&e.root!=e.mesh)ranges.push_back({e.root+O::SkinnedAsset,8}); // a hull's other mesh candidate
                 if(const auto f=vehicles.FactionField(e.type))ranges.push_back({e.actor+f,8});
+                if(e.factionData)ranges.push_back({e.factionData+O::FactionTag,4});
                 if(e.mesh){ranges.push_back({e.mesh+O::SkinnedAsset,8});ranges.push_back({e.mesh+O::ComponentTransformsBuffer0,2*sizeof(Wardogs::Array)});
                     ranges.push_back({e.mesh+std::uint64_t(e.worldOffset>=0?e.worldOffset:int(O::ProjectileWorldTransform)),sizeof(Wardogs::Transform)});}
                 if(e.part==Wardogs::VehiclePart::Gun&&e.root)ranges.push_back({e.root+O::SceneAttachParent,8});
