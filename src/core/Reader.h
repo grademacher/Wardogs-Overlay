@@ -294,6 +294,7 @@ struct Player {
     // unread), the vehicle gun this player operates, and riding in the APC.
     int hands=-1;
     std::shared_ptr<const VehicleModel> operating;
+    std::uint64_t operatingGroup{}; // the operated gun's group (its vehicle, or the placed weapon)
     bool inApc=false;
     // The motion reader meant to draw this player's skeleton this capture
     // (in range, on screen, alive), whether or not the pose was built.
@@ -374,6 +375,7 @@ struct VehicleView {
     std::shared_ptr<const VehicleModel> model;
     std::vector<Vector> points;std::vector<bool> pointValid;
     bool occupied=false,localInside=false;
+    bool manned=false; // a gun someone operates this capture: its line draws only then (Garrett 2026-12-13)
     std::shared_ptr<const std::string> label;              // the group's label (index thread), null until named
     std::uint64_t factionData{};std::uint32_t factionId{}; // the vehicle's own team (group's hull), 0 when unread
     Relation occupants=Relation::Unknown;                 // from the players inside: Enemy if any is

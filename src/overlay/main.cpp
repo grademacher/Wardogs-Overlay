@@ -224,6 +224,19 @@ static void MapWorker(std::uint64_t base,std::stop_token stop){
 // (the game itself when it maps win32kbase, otherwise that session's csrss).
 // Set when the worker flips settings.esp; the render loop persists the ini.
 static std::atomic<bool> espTogglePersist{false};
+// Groups whose vehicle or placed-weapon label the overlay draws this frame
+// (the same filters as the vehicle drawing): their operators need no label
+// of their own (Garrett 2026-12-13).
+static std::unordered_set<std::uint64_t> LabelledGroups(const Wardogs::Frame& frame,const Settings& opts){
+    std::unordered_set<std::uint64_t> out;
+    if(!opts.vehicles||!opts.vehicleLabels)return out;
+    for(const auto& v:frame.vehicles){
+        if(v.actor!=v.group||!v.model||!Wardogs::DrawVehicleGroup(v.occupied,opts.vehiclesEmpty,v.localInside,Wardogs::VehicleRelation(frame.local,v),opts.vehiclesHideFriendly))continue;
+        const double meters=(v.world.translation-frame.local.position).Length()/100.;
+        if(std::isfinite(meters)&&meters<=opts.vehicleRange)out.insert(v.group);
+    }
+    return out;
+}
 // Weapon labels drawn on seated players, counted for the self-test.
 static int seatedWeaponLabels=0;
 // Set by either ESP toggle (F6 or the target-PC key); the render loop then
@@ -974,6 +987,7 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
     // shoulder line up along the spine (live feedback 2026-11-17). Slots:
     // 0-5 core, 6-9 left leg, 10-13 left arm, 14-17 right leg, 18-21 right arm.
     constexpr int edges[][2]={{0,1},{1,2},{2,3},{3,4},{4,5},{5,6},{6,7},{7,8},{8,9},{1,11},{11,12},{12,13},{5,14},{14,15},{15,16},{16,17},{1,19},{19,20},{20,21}};
+    const auto labelled=LabelledGroups(frame,opts);
     for(const auto& p:frame.players){
         if(p.dead||(!opts.downed&&p.downed))continue;
         // Squad members render even when team check hides friendlies, and
@@ -993,7 +1007,7 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
         // vehicle color; nothing while driving or riding the APC; else the
         // held item. Drawn for seated players too (live 2026-12-13: the
         // seated branch below used to skip every label).
-        const auto seatLabel=Wardogs::ChooseSeatLabel(p.operating!=nullptr,p.seatedIn!=0,p.hands,p.inApc);
+        const auto seatLabel=Wardogs::ChooseSeatLabel(p.operating!=nullptr,p.seatedIn!=0,p.hands,p.inApc,labelled.contains(p.operatingGroup));
         const bool hasWeapon=opts.weapon&&(seatLabel==Wardogs::SeatLabel::Gun||(seatLabel==Wardogs::SeatLabel::Held&&!p.weapon.empty()));
         auto weaponLabel=[&](ImVec2 at){
             // HeldItemText views either p.weapon or a string literal: both are
@@ -1152,8 +1166,10 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
             const auto& m=*v.model;
             if(v.gun){
                 const std::size_t at=m.wheels.size();
-                if(m.pivot>=0&&m.muzzle>=0&&v.pointValid.size()>=at+2&&v.pointValid[at]&&v.pointValid[at+1]){
-                    auto start=v.points[at],end=v.points[at+1];
+                // The line only while someone operates the gun (Garrett 2026-12-13).
+                if(!v.manned){}
+                else if(m.pivot>=0&&m.muzzle>=0&&v.pointValid.size()>=at+2&&v.pointValid[at]&&v.pointValid[at+1]){
+                    auto [start,end]=Wardogs::GunLineEnds(m,v.points[at],v.points[at+1],Wardogs::MinGunLine);
                     // One gun piece across both sides (Little Bird miniguns): its line on the hull's centerline.
                     if(const auto hull=hulls.find(v.group);m.centerLine&&hull!=hulls.end()){start=Wardogs::CenterOnHull(*hull->second,start);end=Wardogs::CenterOnHull(*hull->second,end);}
                     if(v.actor!=v.group)end=Wardogs::ExtendGunLine(start,end,Wardogs::MinGunLine); // on a vehicle: past its body
@@ -1325,7 +1341,7 @@ static void LogNearbyRadar(const Wardogs::Frame* frame,const Wardogs::RawHistory
             p.motion&&p.motion->poseOffset>=0?"yes":"no",p.motion?unsigned(std::max(p.motion->poseOffset,0)):0u,p.motion&&p.motion->hasReference?1:0,
             static_cast<unsigned long long>(p.pawn));
         if(p.seatedIn||p.operating){
-            const auto rule=Wardogs::ChooseSeatLabel(p.operating!=nullptr,p.seatedIn!=0,p.hands,p.inApc);
+            const auto rule=Wardogs::ChooseSeatLabel(p.operating!=nullptr,p.seatedIn!=0,p.hands,p.inApc,LabelledGroups(*frame,opts).contains(p.operatingGroup));
             Log("    seat %llx | hands %d | in APC %d | operating '%s' | held '%s' | label %s",static_cast<unsigned long long>(p.seatedIn),p.hands,p.inApc?1:0,
                 p.operating?p.operating->gunLabel.c_str():"",p.weapon.c_str(),rule==Wardogs::SeatLabel::Gun?"gun":rule==Wardogs::SeatLabel::None?"none":"held");
         }
@@ -1656,6 +1672,7 @@ static Wardogs::Frame TestFrame(double time){
         if(occupied)v.occupants=Wardogs::Relation::Enemy;
         const double h=yaw*3.141592653589793/360.;v.world.rotation={0,0,std::sin(h),std::cos(h)};v.world.translation=at;
         for(const auto& r:ref){v.points.push_back(v.world.Apply(r));v.pointValid.push_back(true);}
+        v.manned=v.gun&&occupied;
         f.vehicles.push_back(std::move(v));};
     part(0xA00,0xA00,hull,{1000,350,-170},30,hullRef,true,0);
     part(0xA01,0xA00,turret,{1000,350,20},30+std::sin(time)*20,{{97,0,64},{901,0,70}},true,0);
@@ -1664,7 +1681,7 @@ static Wardogs::Frame TestFrame(double time){
     part(0xB01,0xB00,pods,{1200,-250,30},-60,{{0,0,-21}},false,2);    // rocket pods on the empty enemy: an aim line
     // The gunner operates the turret; a passenger beside them keeps their rifle.
     f.players[5].seatedIn=0xA00;f.players[5].hands=0;
-    {static const auto howitzer=[]{auto m=*turret;m.gunLabel="Howitzer";return std::make_shared<const Wardogs::VehicleModel>(std::move(m));}();f.players[5].operating=howitzer;}
+    {static const auto howitzer=[]{auto m=*turret;m.gunLabel="Howitzer";return std::make_shared<const Wardogs::VehicleModel>(std::move(m));}();f.players[5].operating=howitzer;f.players[5].operatingGroup=0xA00;}
     f.players[6].seatedIn=0xA00;f.players[6].hands=1;f.players[6].weapon="AK-74";
     return f;
 }

@@ -75,7 +75,7 @@ class MotionReader {
     // player skipped this capture still occupies that vehicle.
     std::unordered_map<std::uint64_t,std::uint64_t> lastSeat_;
     // Per-capture scratch for ReadVehicles, kept to reuse their storage.
-    std::unordered_map<std::uint64_t,const VehicleEntry*> seatHulls_;std::unordered_set<std::uint64_t> localGroups_;
+    std::unordered_map<std::uint64_t,const VehicleEntry*> seatHulls_;std::unordered_set<std::uint64_t> localGroups_,mannedBy_;
     struct VehicleRead {const VehicleEntry* entry;int buffer[2];};
     std::vector<VehicleRead> vehicleReads_;
     std::vector<Transform> transforms_;
@@ -365,7 +365,7 @@ public:
         };
         std::unordered_map<std::uint64_t,Relation> crews; // group -> Enemy if any player inside is, else Friendly if any is
         auto seat=[&](Player& p){
-            p.attachParent=0;p.seatedIn=0;p.hands=-1;p.inApc=false;p.operating=nullptr;
+            p.attachParent=0;p.seatedIn=0;p.hands=-1;p.inApc=false;p.operating=nullptr;p.operatingGroup=0;
             if(!p.motion||!Read(p.motion->root+Offsets::SceneAttachParent,p.attachParent)||!Pointer(p.attachParent)){p.attachParent=0;return;}
             bool need=false;p.seatedIn=SeatGroup(p.attachParent,vehicles,attachOwners_,need);
             if(need&&asked.insert(p.attachParent).second)ownersToRead_.push_back(p.attachParent);
@@ -375,7 +375,7 @@ public:
             // Queued only for players seated last capture: no read outside the batch.
             if(std::uint32_t hands{};handsQueued_.contains(p.pawn)&&Read(p.pawn+Offsets::PawnHandsOnControls,hands))p.hands=int(std::min<std::uint32_t>(hands,0x7FFFFFFF));
         };
-        auto operating=[&](Player& p){if(operates(p))if(const auto it=vehicles.operators.find(p.pawn);it!=vehicles.operators.end())p.operating=it->second;};
+        auto operating=[&](Player& p){if(operates(p))if(const auto it=vehicles.operators.find(p.pawn);it!=vehicles.operators.end()){p.operating=it->second;p.operatingGroup=vehicles.gunGroupOf.at(p.pawn);}};
         seat(frame.local);operating(frame.local);
         for(auto& p:frame.players){
             seat(p);operating(p);
@@ -406,6 +406,10 @@ public:
             const auto rel=TeamRelation(frame.local,p);auto& crew=crews[group];
             if(rel==Relation::Enemy||(rel==Relation::Friendly&&crew==Relation::Unknown))crew=rel;
         }
+        // Operators confirmed this capture (seated in the gun's vehicle or by the placed weapon).
+        auto& mannedBy=mannedBy_;mannedBy.clear();
+        if(frame.local.operating)mannedBy.insert(frame.local.pawn);
+        for(const auto& p:frame.players)if(p.operating)mannedBy.insert(p.pawn);
         for(const auto& r:vehicleReads_){
             const auto& e=*r.entry;
             VehicleView v;v.actor=e.actor;v.group=e.group;v.gun=e.part==VehiclePart::Gun;v.model=e.model;
@@ -421,6 +425,7 @@ public:
                 if(Read(e.buffers[k].data+std::uint64_t(bones[i])*sizeof(Transform),t)){Vector p{};if(VehiclePoint(v.world,t,p)){v.points[i]=p;v.pointValid[i]=true;}}
             }
             v.occupied=occupied.contains(e.group);
+            v.manned=v.gun&&e.operatorPawn&&mannedBy.contains(e.operatorPawn);
             v.localInside=localGroups.contains(e.group);
             if(auto h=hulls.find(e.group);h!=hulls.end()){v.factionData=h->second->factionData;v.factionId=h->second->factionId;v.label=h->second->label;}
             if(auto c=crews.find(e.group);c!=crews.end())v.occupants=c->second;

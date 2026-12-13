@@ -153,6 +153,7 @@ struct VehicleModel {
     int bones{};
     std::vector<int> wheels;       // wheel spin joints (hulls)
     int pivot=-1,muzzle=-1;        // gun line (guns)
+    bool throughLine=false;        // the line starts at the muzzle joint and runs on along pivot->muzzle (a barrel or tube joint, not its end)
     double aim=0;                  // >0: no muzzle; the line runs this far (cm) along the mesh's +X from the pivot (rocket pods)
     std::vector<int> read;         // bones read per frame: wheels, then pivot and muzzle
     Vector lo{},hi{};              // reference-pose bounds (component space): the hull box
@@ -178,6 +179,13 @@ inline VehicleModel BuildVehicleModel(std::string_view asset,const std::vector<s
         m.pivot=first("pitch");
         if(m.pivot<0)m.pivot=first("rotation");
         if(m.pivot<0&&!names.empty())m.pivot=0;
+        // No muzzle joint, but one on the barrel (C-RAM's turretBarrel_J) or
+        // the tube's bipod clamp (mortar, Stingray; survey 2026-12-13): the
+        // line runs on along the barrel from that joint.
+        if(m.muzzle<0&&m.pivot>=0){
+            int on=first("barrel");if(on<0)on=first("bipod");
+            if(on>=0&&on!=m.pivot){m.muzzle=on;m.throughLine=true;}
+        }
         // No muzzle joint: the bone farthest from the pivot ends the line.
         if(m.muzzle<0&&m.pivot>=0&&reference.size()==names.size()){
             double farthest=0;
@@ -236,12 +244,21 @@ inline Vector ExtendGunLine(Vector start,Vector end,double minLength){
     const Vector d=end-start;const double n=d.Length();
     return n>0&&n<minLength?start+d*(minLength/n):end;
 }
+// A gun line's two ends from its pivot and muzzle points: as read, or for a
+// through line from the muzzle joint on along the barrel, length cm.
+inline std::pair<Vector,Vector> GunLineEnds(const VehicleModel& m,Vector pivot,Vector muzzle,double length){
+    if(!m.throughLine)return {pivot,muzzle};
+    const Vector d=muzzle-pivot;const double n=d.Length();
+    return {muzzle,n>0?muzzle+d*(length/n):muzzle};
+}
 // Which weapon label a player shows (design 2026-12-12): the gun they
 // operate; none while driving (hands on the controls, seated) or riding the
 // APC; else their held item. Unread or unknown hands keep the held item.
 enum class SeatLabel : std::uint8_t {Held,Gun,None};
-inline SeatLabel ChooseSeatLabel(bool operatesGun,bool seated,int hands,bool inApc){
-    if(operatesGun)return SeatLabel::Gun;
+// gunNamedOnScreen: the operator's vehicle or placed-weapon label is drawn
+// and names the gun already, so the operator shows nothing (Garrett 2026-12-13).
+inline SeatLabel ChooseSeatLabel(bool operatesGun,bool seated,int hands,bool inApc,bool gunNamedOnScreen=false){
+    if(operatesGun)return gunNamedOnScreen?SeatLabel::None:SeatLabel::Gun;
     if(seated&&(hands==0||inApc))return SeatLabel::None;
     return SeatLabel::Held;
 }

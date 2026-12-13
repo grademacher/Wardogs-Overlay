@@ -475,6 +475,11 @@ inline void CaptureSeatLabelChecks(){
     Expect(ChooseSeatLabel(false,true,7,false)==SeatLabel::Held,"rule: an unknown hands value keeps the held item");
     Expect(ChooseSeatLabel(false,true,1,true)==SeatLabel::None,"rule: APC riders show nothing");
     Expect(ChooseSeatLabel(false,false,0,false)==SeatLabel::Held,"rule: on foot keeps the held item");
+    // Garrett 2026-12-13: an operator whose gun the vehicle (or placed weapon)
+    // label already names on screen gets no label of their own.
+    Expect(ChooseSeatLabel(true,true,0,false,true)==SeatLabel::None,"rule: a gun named on screen by its vehicle label shows nothing");
+    Expect(ChooseSeatLabel(true,false,-1,false,true)==SeatLabel::None,"rule: a placed weapon named on screen shows nothing for its operator");
+    Expect(ChooseSeatLabel(false,true,1,false,true)==SeatLabel::Held,"rule: a passenger keeps the held item whatever the vehicle label");
     // Seat counts for the 15 s log: unread hands are their own bucket.
     {   auto make=[](bool operating,std::uint64_t seat,int hands,bool apc){Player p;p.seatedIn=seat;p.hands=hands;p.inApc=apc;
             if(operating)p.operating=std::make_shared<const VehicleModel>();return p;};
@@ -489,6 +494,22 @@ inline void CaptureSeatLabelChecks(){
     Expect(Near(ExtendGunLine({0,0,0},{50,0,0},MinGunLine),{MinGunLine,0,0}),"gun line: a short line is extended along its direction");
     Expect(Near(ExtendGunLine({0,0,0},{0,900,0},MinGunLine),{0,900,0}),"gun line: a long line is kept");
     Expect(Near(ExtendGunLine({5,5,5},{5,5,5},MinGunLine),{5,5,5}),"gun line: a zero-length line stays");
+    // Placed weapons without a muzzle joint (survey 2026-12-13): the line runs
+    // along the barrel, from the barrel joint (C-RAM) or the tube's bipod
+    // clamp (mortar; the Stingray shares its skeleton), not to the farthest
+    // joint (the C-RAM's base, the mortar's sight).
+    {   const auto cram=BuildVehicleModel("SK_Phalanx_CIWS",{"root_J","turretYaw_J","turretPitch_J","turretBarrel_J"},{{0,0,0},{0,0,151},{5,0,298},{27,0,295}},VehiclePart::Gun);
+        Expect(cram.pivot==2&&cram.muzzle==3&&cram.throughLine,"gun line: C-RAM from its pitch joint through the barrel joint");
+        const std::vector<std::string> mortarBones{"root_J","mortarYawDummy_J","_120mm_J","ring_1_J","ring_2_J","ring_3_J","mortar_J","eyePiece_J","bubbleF_J","eyePieceTurn_J","bubbleL_J","bipod_J","lowerBipod_J","chainMid_J","mortarPitchDummy_J"};
+        const std::vector<Vector> mortarRef{{0,0,0},{0,0,24},{39,0,-31},{39,0,-55},{39,0,-52},{39,0,-49},{0,0,24},{66,-23,134},{61,-26,138},{67,-26,142},{66,-32,138},{66,0,134},{79,0,118},{96,0,25},{0,0,24}};
+        const auto mortar=BuildVehicleModel("SK_Deployable_Mortar",mortarBones,mortarRef,VehiclePart::Gun);
+        Expect(mortar.pivot==14&&mortar.muzzle==11&&mortar.throughLine,"gun line: mortar from its base through the bipod clamp, not the sight");
+        const auto browning=BuildVehicleModel("SK_Browning_Mounted",{"root_J","vehicleWeapon_Pitch_J","Barrel","muzzleFlash"},{{0,0,0},{0,-9,50},{0,33,50},{0,95,50}},VehiclePart::Gun);
+        Expect(browning.muzzle==3&&!browning.throughLine,"gun line: a gun with a muzzle joint keeps pivot to muzzle");
+        const auto [a,b]=GunLineEnds(mortar,{0,0,24},{66,0,134},MinGunLine);
+        Expect(Near(a,{66,0,134})&&std::abs((b-a).Length()-MinGunLine)<1e-6&&(b-a).z>0&&(b-a).x>0,"gun line: a through line starts at the clamp and runs on along the tube");
+        const auto [c,d]=GunLineEnds(browning,{0,0,0},{50,0,0},MinGunLine);
+        Expect(Near(c,{0,0,0})&&Near(d,{50,0,0}),"gun line: pivot to muzzle lines are drawn as read");}
     // A placed weapon's label anchor: its pivot when read, else the mesh origin.
     {   VehicleView v;v.world.translation={10,20,30};
         v.model=std::make_shared<const VehicleModel>(BuildVehicleModel("SK_STN_05",{"a","muzzle"},{{0,0,0},{50,0,0}},VehiclePart::Gun));
@@ -522,6 +543,7 @@ inline void CaptureSeatLabelChecks(){
     // the local player mans the mortar. Teams: local 1, player 2 is an enemy.
     index.operators={{ps[1].pawn,index.entries[1].model},{rig.seed.local.pawn,index.entries[2].model},{ps[2].pawn,index.entries[3].model}};
     index.gunGroupOf={{ps[1].pawn,humvee},{rig.seed.local.pawn,mortar},{ps[2].pawn,cram}};
+    index.entries[1].operatorPawn=ps[1].pawn;index.entries[2].operatorPawn=rig.seed.local.pawn;index.entries[3].operatorPawn=ps[2].pawn; // as Refresh reads them
     rig.seed.local.factionId=1;rig.seed.players[0].factionId=1;rig.seed.players[1].factionId=1;rig.seed.players[2].factionId=2;
     rig.memory.Put(ps[0].motion->root+Offsets::SceneAttachParent,index.entries[0].mesh);
     rig.memory.Put(ps[1].motion->root+Offsets::SceneAttachParent,index.entries[0].mesh);
@@ -541,6 +563,12 @@ inline void CaptureSeatLabelChecks(){
     Expect(find(first,ps[0].pawn)->seatedIn==humvee&&find(first,ps[0].pawn)->hands==-1,"SeatLabels: hands not read on the first seated capture");
     Expect(!rig.Queued(ps[0].pawn+Offsets::PawnHandsOnControls),"SeatLabels: hands not queued before the player was seen seated");
     Expect(find(first,ps[1].pawn)->operating&&find(first,ps[1].pawn)->operating->gunLabel=="M249","SeatLabels: gunner operates the M249");
+    // Gun lines draw only while manned (Garrett 2026-12-13); the operator's
+    // gun group lets the draw tell whether its vehicle label names the gun.
+    Expect(find(first,ps[1].pawn)->operatingGroup==humvee&&find(first,ps[2].pawn)->operatingGroup==cram&&first.local.operatingGroup==mortar,"SeatLabels: operators carry their gun's group");
+    Expect(find(first,ps[0].pawn)->operatingGroup==0,"SeatLabels: the driver has no gun group");
+    Expect(view(first,m249)&&view(first,m249)->manned&&view(first,cram)->manned&&view(first,mortar)->manned,"SeatLabels: operated guns are manned");
+    Expect(view(first,humvee)&&!view(first,humvee)->manned,"SeatLabels: a hull is never manned"); 
     Expect(!find(first,ps[0].pawn)->operating,"SeatLabels: the driver operates nothing");
     Expect(find(first,ps[2].pawn)->operating&&find(first,ps[2].pawn)->seatedIn==0,"SeatLabels: placed-weapon operator, not seated on an indexed part");
     Expect(first.local.operating&&first.local.operating->gunLabel=="L81 Mortar","SeatLabels: local operates the mortar");
@@ -556,6 +584,7 @@ inline void CaptureSeatLabelChecks(){
     {   rig.memory.Put(ps[1].motion->root+Offsets::SceneAttachParent,std::uint64_t(0));
         const auto f=capture(&index,100000);
         Expect(!find(f,ps[1].pawn)->operating,"SeatLabels: an owner off the vehicle is not its gunner");
+        Expect(view(f,m249)&&!view(f,m249)->manned,"SeatLabels: a gun whose owner left is not manned");
         rig.memory.Put(ps[1].motion->root+Offsets::SceneAttachParent,index.entries[0].mesh);}
     // Live 2026-12-13: a C-RAM operator is seated on the gun's own mesh (the
     // log's "C-RAM [0]"), however far its origin is from them.
