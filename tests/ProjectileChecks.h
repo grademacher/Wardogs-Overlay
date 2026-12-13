@@ -98,6 +98,8 @@ inline void ProjectileIndexChecks(){
         for(const char* n:{"B_FragGrenade_C","B_Molotov_C","B_ThrowableC4_C"})
             Expect(ClassifyProjectileType(n)&&ClassifyProjectileType(n)->kind==ProjectileKind::Grenade,"ClassifiesKnownTypes: throwable not a grenade");
         Expect(ClassifyProjectileType("BP_120x800mm_C")&&ClassifyProjectileType("BP_120x800mm_C")->kind==ProjectileKind::MortarShell,"ClassifiesKnownTypes: shell not a mortar shell");
+        // SPH-2 howitzer shell (live 2026-12-13: a kill it did not warn of).
+        Expect(ClassifyProjectileType("BP_122mm_C")&&ClassifyProjectileType("BP_122mm_C")->kind==ProjectileKind::MortarShell,"ClassifiesKnownTypes: the SPH-2's 122 mm shell not a mortar shell");
         for(const char* n:{"B_SmokeGrenade_White_C","B_SmokeGrenade_Red_C","B_Molotov_TriggerVolume_C","B_Molotov_FireField_C","BP_SmokeGrenadeVFX_C",
                            "B_WorldSmokeGrenade_Blue_C","GC_Grenade_Explode_C","GC_C4_Explode_C","B_WDCore_MoverPlayerCharacter_C","BP_Character_C"})
             Expect(!ClassifyProjectileType(n),"ClassifiesKnownTypes: unmarked type matched");

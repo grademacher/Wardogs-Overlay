@@ -557,6 +557,13 @@ inline void CaptureSeatLabelChecks(){
         const auto f=capture(&index,100000);
         Expect(!find(f,ps[1].pawn)->operating,"SeatLabels: an owner off the vehicle is not its gunner");
         rig.memory.Put(ps[1].motion->root+Offsets::SceneAttachParent,index.entries[0].mesh);}
+    // Live 2026-12-13: a C-RAM operator is seated on the gun's own mesh (the
+    // log's "C-RAM [0]"), however far its origin is from them.
+    {   VehicleIndex seatedOn=index;place(seatedOn.entries[3],{ps[2].position.x+5000,ps[2].position.y,ps[2].position.z});
+        rig.memory.Put(ps[2].motion->root+Offsets::SceneAttachParent,seatedOn.entries[3].mesh);
+        capture(&seatedOn,100000);const auto f=capture(&seatedOn,100000);
+        Expect(find(f,ps[2].pawn)->seatedIn==cram&&find(f,ps[2].pawn)->operating,"SeatLabels: an operator seated on a placed weapon operates it");
+        rig.memory.Put(ps[2].motion->root+Offsets::SceneAttachParent,std::uint64_t(0));}
     {   VehicleIndex far=index;place(far.entries[3],{ps[2].position.x+5000,ps[2].position.y,ps[2].position.z});
         const auto f=capture(&far,100000);
         Expect(!find(f,ps[2].pawn)->operating,"SeatLabels: an owner away from a placed weapon is not its operator");

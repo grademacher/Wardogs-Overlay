@@ -359,7 +359,8 @@ public:
             if(!p.pawn||g==vehicles.gunGroupOf.end())return false;
             const auto h=hulls.find(g->second);
             if(h==hulls.end())return false;
-            if(h->second->part==VehiclePart::Hull)return p.seatedIn==g->second;
+            if(p.seatedIn==g->second)return true; // seated in the gun's vehicle, or on the placed weapon itself (C-RAM)
+            if(h->second->part==VehiclePart::Hull)return false;
             return h->second->positioned&&(p.position-h->second->position).Length()<=PlacedWeaponReach;
         };
         std::unordered_map<std::uint64_t,Relation> crews; // group -> Enemy if any player inside is, else Friendly if any is

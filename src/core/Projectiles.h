@@ -23,11 +23,12 @@ struct ProjectileType {std::string_view pattern;ProjectileKind kind;};
 // smoke or signal grenades). Matched as substrings of the type name; the
 // related B_Molotov_TriggerVolume_C / B_Molotov_FireField_C do not contain
 // "B_Molotov_C".
-inline constexpr std::array<ProjectileType,6> ProjectileTypes{{
+inline constexpr std::array<ProjectileType,7> ProjectileTypes{{
     {"B_FragGrenade_C",ProjectileKind::Grenade},
     {"B_Molotov_C",ProjectileKind::Grenade},
     {"B_ThrowableC4_C",ProjectileKind::Grenade},
     {"BP_120x800mm_C",ProjectileKind::MortarShell},
+    {"BP_122mm_C",ProjectileKind::MortarShell},  // SPH-2 howitzer (live 2026-12-13); flight fit shared with the mortar shell
     {"B_AT_Mine_C",ProjectileKind::Mine},   // capture 2026-12-10: static, world position at root+0x210
     {"B_Claymore_C",ProjectileKind::Mine},  // capture 2026-12-10: static, world position at root+0x210
 }};
