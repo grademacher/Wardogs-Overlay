@@ -71,6 +71,9 @@ class MotionReader {
     // Seat labels: pawns seated in the previous capture (their hands field is
     // queued in this one) and the pawns queued this capture.
     std::unordered_set<std::uint64_t> seatedLast_,handsQueued_;
+    // Each player's seat at their last read (live 2026-12-13): a radar-only
+    // player skipped this capture still occupies that vehicle.
+    std::unordered_map<std::uint64_t,std::uint64_t> lastSeat_;
     // Per-capture scratch for ReadVehicles, kept to reuse their storage.
     std::unordered_map<std::uint64_t,const VehicleEntry*> seatHulls_;std::unordered_set<std::uint64_t> localGroups_;
     struct VehicleRead {const VehicleEntry* entry;int buffer[2];};
@@ -380,7 +383,16 @@ public:
             if(rel==Relation::Enemy||(rel==Relation::Friendly&&crew==Relation::Unknown))crew=rel;
         }
         seatedLast_.clear();
-        for(const auto& p:frame.players)if(p.seatedIn)seatedLast_.insert(p.pawn);
+        for(const auto& p:frame.players){
+            if(p.seatedIn){seatedLast_.insert(p.pawn);lastSeat_[p.pawn]=p.seatedIn;}else lastSeat_.erase(p.pawn);
+        }
+        for(const auto& p:frame.unreadPlayers){
+            const auto it=lastSeat_.find(p.pawn);
+            if(it==lastSeat_.end()||!hulls.contains(it->second))continue;
+            occupied.insert(it->second);
+            const auto rel=TeamRelation(frame.local,p);auto& crew=crews[it->second];
+            if(rel==Relation::Enemy||(rel==Relation::Friendly&&crew==Relation::Unknown))crew=rel;
+        }
         // Operated guns (placed weapons have no indexed seat): the gun's group
         // is occupied, its crew is the operator, and the local player's is theirs.
         auto& localGroups=localGroups_;localGroups.clear();
@@ -419,11 +431,11 @@ public:
     Frame Capture(const Frame& seed,const DrawPolicy& policy,const ProjectileIndex* projectiles=nullptr,unsigned kinds=AllProjectileKinds,
                   const VehicleIndex* vehicles=nullptr,double vehicleRange=0) {
         if(!seed.valid||!seed.local.motion||!Pointer(seed.controller)||!Pointer(seed.cameraManager)||seed.cameraOffset<0) return {};
-        if(world_!=seed.world){lastLife_.clear();poseMarks_.clear();poseCache_.clear();badPending_.clear();lastSeen_.clear();lightCount_.clear();recentPoses_.clear();recentCount_.clear();hasLastLocal_=false;hasLastCamera_=false;attachOwners_.clear();ownersToRead_.clear();seatedLast_.clear();world_=seed.world;}
+        if(world_!=seed.world){lastLife_.clear();poseMarks_.clear();poseCache_.clear();badPending_.clear();lastSeen_.clear();lightCount_.clear();recentPoses_.clear();recentCount_.clear();hasLastLocal_=false;hasLastCamera_=false;attachOwners_.clear();ownersToRead_.clear();seatedLast_.clear();lastSeat_.clear();world_=seed.world;}
         if(vehicles&&vehicles->world!=seed.world)vehicles=nullptr;
         // No index (feature off, no vehicles, or a new level): owners cached
         // for the old one must not seat anyone later.
-        if(!vehicles){attachOwners_.clear();ownersToRead_.clear();seatedLast_.clear();}
+        if(!vehicles){attachOwners_.clear();ownersToRead_.clear();seatedLast_.clear();lastSeat_.clear();}
         std::unordered_set<std::uint64_t> roster;
         for(const auto& p:seed.players)roster.insert(p.pawn);
         std::erase_if(lastLife_,[&](const auto& pair){return !roster.contains(pair.first);});
@@ -434,6 +446,7 @@ public:
         std::erase_if(lightCount_,[&](const auto& pair){return !roster.contains(pair.first);});
         std::erase_if(recentPoses_,[&](const auto& pair){return !roster.contains(pair.first);});
         std::erase_if(recentCount_,[&](const auto& pair){return !roster.contains(pair.first);});
+        std::erase_if(lastSeat_,[&](const auto& pair){return !roster.contains(pair.first);});
         ++captureIndex_;
         Frame frame=seed;
         frame.unreadPlayers.clear();frame.identityRejects=frame.lifeRejects=0;frame.captureTime=0;

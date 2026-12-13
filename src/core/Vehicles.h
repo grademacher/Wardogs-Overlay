@@ -12,6 +12,7 @@
 #include <array>
 #include <cctype>
 #include <climits>
+#include <map>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -248,6 +249,18 @@ inline SeatCounts CountSeats(const std::vector<Player>& players){
         if(p.inApc)++c.apc;else if(p.hands==0)++c.driving;else if(p.hands<0)++c.unread;else ++c.riding;
     }
     return c;
+}
+// Each vehicle's occupants for the 15 s log (live check of the hands field):
+// "gun" for an operator, else the hands value, "?" while unread.
+inline std::map<std::uint64_t,std::string> SeatsByVehicle(const std::vector<Player>& players){
+    std::map<std::uint64_t,std::string> out;
+    for(const auto& p:players){
+        if(!p.seatedIn)continue;
+        auto& text=out[p.seatedIn];
+        if(!text.empty())text+=' ';
+        text+=p.operating?"gun":p.hands<0?"?":std::to_string(p.hands);
+    }
+    return out;
 }
 // Where a placed weapon's name is drawn: its pivot when this capture read
 // it, else its mesh origin, so the name shows even without a gun line.

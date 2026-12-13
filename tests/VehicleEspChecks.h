@@ -480,7 +480,10 @@ inline void CaptureSeatLabelChecks(){
             if(operating)p.operating=std::make_shared<const VehicleModel>();return p;};
         const std::vector<Player> players{make(true,1,0,false),make(false,1,0,false),make(false,1,1,false),make(false,1,-1,false),make(false,2,1,true),make(false,0,1,false)};
         const auto c=CountSeats(players);
-        Expect(c.operating==1&&c.driving==1&&c.riding==1&&c.unread==1&&c.apc==1,"seat counts: unread hands are not riders");}
+        Expect(c.operating==1&&c.driving==1&&c.riding==1&&c.unread==1&&c.apc==1,"seat counts: unread hands are not riders");
+        // Per vehicle, for the live check of the hands field (2026-12-13).
+        const auto byVehicle=SeatsByVehicle(players);
+        Expect(byVehicle.size()==2&&byVehicle.at(1)=="gun 0 1 ?"&&byVehicle.at(2)=="1","seats by vehicle: gun, hands, unread");}
     // A placed weapon's label anchor: its pivot when read, else the mesh origin.
     {   VehicleView v;v.world.translation={10,20,30};
         v.model=std::make_shared<const VehicleModel>(BuildVehicleModel("SK_STN_05",{"a","muzzle"},{{0,0,0},{50,0,0}},VehiclePart::Gun));
@@ -555,6 +558,36 @@ inline void CaptureSeatLabelChecks(){
         const auto v=view(f,cram);
         Expect(!v||!v->occupied,"SeatLabels: a placed weapon whose owner walked away is not occupied");
         place(index.entries[3],{ps[2].position.x+100,ps[2].position.y,ps[2].position.z});}
+    // Live 2026-12-13: a vehicle whose only occupant is radar-only (a downed
+    // enemy nothing draws) flickered: that player is read on every 3rd capture
+    // only, and the vehicle counted as empty in between. The last seat read
+    // keeps the vehicle occupied, with that player's team.
+    {   OptimizationTests::MotionRig tiered(3,base);tiered.reader.radarOnlyTiering=true;
+        DrawPolicy radarOnly=OptimizationTests::CompatibilityPolicy(false);radarOnly.healthBars=false;
+        VehicleIndex hullOnly;hullOnly.world=tiered.seed.world;
+        {   VehicleEntry e=index.entries[0];e.position=tiered.seed.local.position;
+            Transform world;world.translation=e.position;tiered.memory.Put(e.mesh+Offsets::ProjectileWorldTransform,world);
+            tiered.memory.Put(e.mesh+Offsets::CurrentReadComponentTransforms,std::int32_t(0));
+            hullOnly.groupOf[e.actor]=e.group;hullOnly.groupOf[e.mesh]=e.group;hullOnly.entries={e};}
+        const auto& tp=tiered.seed.players;
+        tiered.seed.local.factionId=1;tiered.seed.players[0].factionId=2;
+        tiered.memory.Put(tp[0].motion->root+Offsets::SceneAttachParent,hullOnly.entries[0].mesh);
+        for(std::size_t i=1;i<tp.size();++i)tiered.memory.Put(tp[i].motion->root+Offsets::SceneAttachParent,std::uint64_t(0));
+        tiered.memory.Put(tiered.seed.local.motion->root+Offsets::SceneAttachParent,std::uint64_t(0));
+        bool skipped=false,allOccupied=true,allEnemy=true;
+        for(int c=0;c<6;++c){
+            const auto f=tiered.reader.Capture(tiered.seed,radarOnly,nullptr,AllProjectileKinds,&hullOnly,100000);
+            for(const auto& p:f.unreadPlayers)if(p.pawn==tp[0].pawn)skipped=true;
+            const auto v=view(f,humvee);
+            allOccupied&=v&&v->occupied;allEnemy&=v&&v->occupants==Relation::Enemy;
+        }
+        Expect(skipped,"SeatLabels: the radar-only occupant is skipped on some captures (test setup)");
+        Expect(allOccupied,"SeatLabels: a vehicle stays occupied while its only occupant is radar-only");
+        Expect(allEnemy,"SeatLabels: a radar-only occupant keeps the vehicle's crew team");
+        tiered.memory.Put(tp[0].motion->root+Offsets::SceneAttachParent,std::uint64_t(0));
+        bool emptied=false;
+        for(int c=0;c<3;++c){const auto f=tiered.reader.Capture(tiered.seed,radarOnly,nullptr,AllProjectileKinds,&hullOnly,100000);const auto v=view(f,humvee);emptied|=v&&!v->occupied;}
+        Expect(emptied,"SeatLabels: the vehicle empties once the radar-only occupant is read out of it");}
     {   VehicleIndex apc=index;apc.apcGroups.insert(humvee);
         const auto f=capture(&apc,100000);
         Expect(find(f,ps[0].pawn)->inApc,"SeatLabels: riders of the APC group");}

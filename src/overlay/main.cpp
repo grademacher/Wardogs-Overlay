@@ -413,6 +413,15 @@ static void Worker() {
                         lastSeatReport=Seconds();
                         const auto c=Wardogs::CountSeats(frame.players);
                         Log("Seats: operating %zu | driving %zu | riding %zu | in APC %zu | hands unread %zu",c.operating,c.driving,c.riding,c.apc,c.unread);
+                        // Each vehicle's drawn occupants: a passenger reading 0 shows
+                        // as a second 0 in one vehicle (live 2026-12-13).
+                        std::string line;
+                        for(const auto& [group,seats]:Wardogs::SeatsByVehicle(frame.players)){
+                            if(line.size()>900){line+=" | ...";break;}
+                            if(!line.empty())line+=" | ";
+                            line+=labelOf(group)+" ["+seats+"]";
+                        }
+                        if(!line.empty())Log("Seats by vehicle: %s",line.c_str());
                     }
                 }
                 if(frame.valid){
