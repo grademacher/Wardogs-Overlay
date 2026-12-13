@@ -74,6 +74,7 @@ class MotionReader {
     // Each player's seat at their last read (live 2026-12-13): a radar-only
     // player skipped this capture still occupies that vehicle.
     std::unordered_map<std::uint64_t,std::uint64_t> lastSeat_;
+    double blipRange_=0; // this capture's part range (cm): hulls beyond it are radar blips
     // Per-capture scratch for ReadVehicles, kept to reuse their storage.
     std::unordered_map<std::uint64_t,const VehicleEntry*> seatHulls_;std::unordered_set<std::uint64_t> localGroups_,mannedBy_;
     struct VehicleRead {const VehicleEntry* entry;int buffer[2];};
@@ -432,6 +433,17 @@ public:
             if(auto c=crews.find(e.group);c!=crews.end())v.occupants=c->second;
             frame.vehicles.push_back(std::move(v));
         }
+        // Hulls beyond the part range (all of them at range 0, ESP off): radar
+        // blips from the index's 10 Hz position (design 2026-12-13). The same
+        // distance test as the part reads, so a hull is a view or a blip.
+        for(const auto& e:vehicles.entries){
+            if(e.part!=VehiclePart::Hull||e.actor!=e.group||!e.positioned)continue;
+            if(blipRange_>0&&(e.position-frame.local.position).Length()<=blipRange_)continue;
+            VehicleBlip b;b.group=e.group;b.position=e.position;b.occupied=occupied.contains(e.group);b.localInside=localGroups.contains(e.group);
+            b.factionData=e.factionData;b.factionId=e.factionId;
+            if(auto c=crews.find(e.group);c!=crews.end())b.occupants=c->second;
+            frame.vehicleBlips.push_back(b);
+        }
     }
     // vehicles: the vehicle index (seats need it); vehicleRange: centimetres
     // within which vehicle parts are read, 0 = none.
@@ -610,7 +622,7 @@ public:
         }
         // Vehicle parts in range: mesh world transform, the buffer index and
         // the model's few bones in both buffers (the index picks one).
-        vehicleReads_.clear();
+        vehicleReads_.clear();blipRange_=vehicleRange;
         if(vehicles&&vehicleRange>0)
             for(const auto& e:vehicles->entries){
                 if(!e.model||e.worldOffset<0||!e.positioned||(e.position-frame.local.position).Length()>vehicleRange)continue;

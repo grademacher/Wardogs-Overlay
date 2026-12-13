@@ -463,6 +463,76 @@ inline void CaptureVehicleChecks(){
     Expect(!rig.Queued(ps[0].motion->root+Offsets::SceneAttachParent)&&find(off,ps[0].pawn)->seatedIn==0&&off.vehicles.empty(),"CaptureVehicles: feature off reads no seats");
     std::cout<<"PASS: capture reads seats and vehicle bones in its single batch\n";
 }
+// Radar at full range (design 2026-12-13): hulls beyond the part range are
+// radar blips from the index's 10 Hz position, with the capture's occupancy,
+// crew and team, and no reads of their own.
+inline void CaptureRadarBlipChecks(){
+    constexpr std::uint64_t base=0x10000000;
+    auto hullAt=[](Vector at){
+        VehicleEntry hull;hull.actor=0x81000000;hull.root=hull.mesh=0x81100000;hull.group=hull.actor;hull.part=VehiclePart::Hull;
+        hull.model=std::make_shared<const VehicleModel>(BuildVehicleModel("SK_WHL_01",{"root_J","frontRWheelSpin_J"},{{0,0,0},{100,50,30}},VehiclePart::Hull));
+        hull.buffers={Array{0x82000000,2,2},Array{0x83000000,2,2}};hull.worldOffset=int(Offsets::ProjectileWorldTransform);
+        hull.position=at;hull.positioned=true;hull.factionId=1;return hull;};
+    OptimizationTests::MotionRig rig(3,base);
+    const Vector local=rig.seed.local.position;
+    VehicleIndex index;index.world=rig.seed.world;
+    const auto hull=hullAt({local.x+1000,local.y,local.z});
+    index.entries={hull};index.groupOf={{hull.actor,hull.actor},{hull.mesh,hull.actor}};
+    Transform world;world.translation=hull.position;rig.memory.Put(hull.mesh+Offsets::ProjectileWorldTransform,world);
+    rig.memory.Put(hull.mesh+Offsets::CurrentReadComponentTransforms,std::int32_t(1));
+    rig.seed.local.factionId=1;rig.seed.players[0].factionId=2;rig.seed.players[1].factionId=1;
+    const auto& ps=rig.seed.players;
+    rig.memory.Put(ps[0].motion->root+Offsets::SceneAttachParent,hull.mesh); // an enemy driver
+    for(std::size_t i=1;i<ps.size();++i)rig.memory.Put(ps[i].motion->root+Offsets::SceneAttachParent,std::uint64_t(0));
+    rig.memory.Put(rig.seed.local.motion->root+Offsets::SceneAttachParent,std::uint64_t(0));
+    auto capture=[&](const VehicleIndex* vi,double range){
+        rig.memory.batches.clear();
+        auto f=rig.reader.Capture(rig.seed,OptimizationTests::CompatibilityPolicy(true),nullptr,AllProjectileKinds,vi,range);
+        Expect(rig.memory.batches.size()==1&&rig.memory.strayReads==0,"CaptureBlips: read outside the one batch");
+        Expect(f.valid,"CaptureBlips: frame invalid");
+        return f;};
+    const auto far=capture(&index,100); // the hull is 10 m away: far
+    Expect(far.vehicles.empty()&&far.vehicleBlips.size()==1,"CaptureBlips: a far hull gives one blip and no part read");
+    {   const auto& b=far.vehicleBlips[0];
+        Expect(b.group==hull.actor&&Near(b.position,hull.position)&&b.occupied&&b.occupants==Relation::Enemy&&!b.localInside&&b.factionId==1,
+            "CaptureBlips: blip carries the index position, occupancy, crew and team");}
+    Expect(!rig.Queued(hull.mesh+Offsets::ProjectileWorldTransform),"CaptureBlips: no read for a far hull");
+    const auto nearF=capture(&index,100000);
+    Expect(nearF.vehicles.size()==1&&nearF.vehicleBlips.empty(),"CaptureBlips: a near hull is a view, not a blip");
+    const auto off=capture(&index,0); // ESP off
+    Expect(off.vehicles.empty()&&off.vehicleBlips.size()==1&&off.vehicleBlips[0].occupied,"CaptureBlips: range 0 blips every hull");
+    {   VehicleIndex g=index;auto gun=index.entries[0];gun.actor=0x81500000;gun.part=VehiclePart::Gun;g.entries.push_back(gun);
+        auto lost=hullAt({local.x+2000,local.y,local.z});lost.actor=lost.group=0x81600000;lost.root=lost.mesh=0x81700000;lost.positioned=false;g.entries.push_back(lost);
+        const auto f=capture(&g,100);
+        Expect(f.vehicleBlips.size()==1&&f.vehicleBlips[0].group==hull.actor,"CaptureBlips: guns and unpositioned hulls no blip");}
+    rig.memory.Put(rig.seed.local.motion->root+Offsets::SceneAttachParent,hull.mesh);
+    {   const auto f=capture(&index,100);
+        Expect(f.vehicleBlips.size()==1&&f.vehicleBlips[0].localInside,"CaptureBlips: own vehicle marked localInside");}
+    rig.memory.Put(rig.seed.local.motion->root+Offsets::SceneAttachParent,std::uint64_t(0));
+    Expect(VehicleRelation(far.local,Relation::Unknown,0,2)==Relation::Enemy&&VehicleRelation(far.local,Relation::Unknown,0,1)==Relation::Friendly
+        &&VehicleRelation(far.local,Relation::Enemy,0,1)==Relation::Enemy,"CaptureBlips: team relation from a blip's crew and tag");
+    // A far vehicle whose only occupant is radar-only (read every 3rd capture)
+    // stays occupied, with that player's team, on every capture.
+    {   OptimizationTests::MotionRig tiered(3,base);tiered.reader.radarOnlyTiering=true;
+        DrawPolicy radarOnly=OptimizationTests::CompatibilityPolicy(false);radarOnly.healthBars=false;
+        VehicleIndex hullOnly;hullOnly.world=tiered.seed.world;
+        {   auto e=hullAt({tiered.seed.local.position.x+1000,tiered.seed.local.position.y,tiered.seed.local.position.z});
+            hullOnly.groupOf[e.actor]=e.group;hullOnly.groupOf[e.mesh]=e.group;hullOnly.entries={e};}
+        const auto& tp=tiered.seed.players;
+        tiered.seed.local.factionId=1;tiered.seed.players[0].factionId=2;
+        tiered.memory.Put(tp[0].motion->root+Offsets::SceneAttachParent,hullOnly.entries[0].mesh);
+        for(std::size_t i=1;i<tp.size();++i)tiered.memory.Put(tp[i].motion->root+Offsets::SceneAttachParent,std::uint64_t(0));
+        tiered.memory.Put(tiered.seed.local.motion->root+Offsets::SceneAttachParent,std::uint64_t(0));
+        bool skipped=false,allOccupied=true,allEnemy=true;
+        for(int c=0;c<6;++c){
+            const auto f=tiered.reader.Capture(tiered.seed,radarOnly,nullptr,AllProjectileKinds,&hullOnly,100);
+            for(const auto& p:f.unreadPlayers)if(p.pawn==tp[0].pawn)skipped=true;
+            const bool one=f.vehicleBlips.size()==1;
+            allOccupied&=one&&f.vehicleBlips[0].occupied;allEnemy&=one&&f.vehicleBlips[0].occupants==Relation::Enemy;
+        }
+        Expect(skipped&&allOccupied&&allEnemy,"CaptureBlips: radar-only crew keeps a far vehicle occupied");}
+    std::cout<<"PASS: capture emits radar blips for far hulls from the index, no reads\n";
+}
 // Seat labels (design 2026-12-12): operated guns, the hands field (read only
 // for players seated last capture, in the batch), placed weapons, the APC.
 inline void CaptureSeatLabelChecks(){

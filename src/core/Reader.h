@@ -383,12 +383,21 @@ struct VehicleView {
 };
 // A vehicle's team (2026-12-12): the players inside decide when there are
 // any (a stolen vehicle belongs to whoever is in it), else its own team.
-inline Relation VehicleRelation(const Player& local,const VehicleView& v){
-    if(v.occupants!=Relation::Unknown)return v.occupants;
-    if(local.factionData&&v.factionData==local.factionData)return Relation::Friendly;
-    if(local.factionId&&v.factionId)return local.factionId==v.factionId?Relation::Friendly:Relation::Enemy;
+inline Relation VehicleRelation(const Player& local,Relation occupants,std::uint64_t factionData,std::uint32_t factionId){
+    if(occupants!=Relation::Unknown)return occupants;
+    if(local.factionData&&factionData==local.factionData)return Relation::Friendly;
+    if(local.factionId&&factionId)return local.factionId==factionId?Relation::Friendly:Relation::Enemy;
     return Relation::Unknown;
 }
+inline Relation VehicleRelation(const Player& local,const VehicleView& v){return VehicleRelation(local,v.occupants,v.factionData,v.factionId);}
+// A hull beyond the part range on the radar (design 2026-12-13): its
+// position from the vehicle index (10 Hz), nothing read for it per frame.
+struct VehicleBlip {
+    std::uint64_t group{};Vector position{};
+    bool occupied=false,localInside=false;
+    std::uint64_t factionData{};std::uint32_t factionId{};
+    Relation occupants=Relation::Unknown;
+};
 struct Frame {
     std::uint64_t world{};
     Camera camera{};
@@ -419,6 +428,7 @@ struct Frame {
     std::vector<ActiveProjectile> projectiles;
     std::vector<ShellImpact> shellImpacts;
     std::vector<VehicleView> vehicles;
+    std::vector<VehicleBlip> vehicleBlips; // hulls beyond the part range (radar), from the index
 };
 // What the ESP will actually draw. Readers use it to skip poses and health for
 // players that would be filtered out anyway.
