@@ -129,6 +129,7 @@ inline void ProjectileIndexChecks(){
         Expect(changed&&typeCalls==1&&nameCalls==1&&ix.Index().entries.size()==1,"IndexerAddsNewActorsOnly: new grenade not indexed with one lookup");
         const auto& e=ix.Index().entries[0];
         Expect(e.actor==0x9000&&e.root==0x9900&&e.kind==ProjectileKind::Grenade,"IndexerAddsNewActorsOnly: entry fields wrong");
+        Expect(e.typeName&&std::string_view(e.typeName)=="B_FragGrenade_C","IndexerAddsNewActorsOnly: entry does not carry its table type (logged, to tell shells apart)");
         Expect(ProjectilePositionAddress(e)==0x9900+Offsets::ProjectileWorldTransform+offsetof(Transform,translation),"IndexerAddsNewActorsOnly: position address wrong");
         Expect(ix.Update(1,actors,typeOf,rootOf,nameOf)&&ix.Index().entries.empty(),"IndexerDropsRemovedActors: detonated grenade kept");
     }

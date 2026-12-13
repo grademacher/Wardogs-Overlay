@@ -458,7 +458,7 @@ static void Worker() {
                     for(const auto& p:frame.projectiles){
                         auto [it,isNew]=seenProjectiles.try_emplace(p.actor);
                         if(isNew){it->second.kind=p.kind;it->second.first=at;
-                            Log("Projectile %llx: %s first seen %.0f m away",(unsigned long long)p.actor,p.kind==Wardogs::ProjectileKind::MortarShell?"shell":p.kind==Wardogs::ProjectileKind::Mine?"mine":"grenade",meters(p.position));}
+                            Log("Projectile %llx: %s first seen %.0f m away (%s)",(unsigned long long)p.actor,p.kind==Wardogs::ProjectileKind::MortarShell?"shell":p.kind==Wardogs::ProjectileKind::Mine?"mine":"grenade",meters(p.position),p.typeName?p.typeName:"?");}
                         it->second.last=p.position;
                     }
                     for(const auto& i:frame.shellImpacts){

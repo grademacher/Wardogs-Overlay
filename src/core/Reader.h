@@ -66,7 +66,7 @@ struct Camera { Vector location{},rotation{}; float fov{}; };
 // Mine: placed AT mines and claymores; static once placed.
 enum class ProjectileKind : std::uint8_t {Grenade,MortarShell,Mine};
 // A projectile read this capture inside the plausibility distance.
-struct ActiveProjectile {std::uint64_t actor{};ProjectileKind kind{};Vector position{};};
+struct ActiveProjectile {std::uint64_t actor{};ProjectileKind kind{};Vector position{};const char* typeName{};};
 // Predicted landing of a mortar shell; secondsLeft > 0.
 struct ShellImpact {std::uint64_t actor{};Vector point{};double secondsLeft{};};
 // Construct once for a rendered frame; all points and segments share exactly

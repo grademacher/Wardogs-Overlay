@@ -46,7 +46,9 @@ inline bool LooksLikeProjectile(std::string_view name){
 // position: mines only, read on the index thread (they don't move once
 // placed); 0,0,0 until the first read. placed: mines only, not the placement
 // preview shown while a player holds a mine (see ClassifyMine).
-struct ProjectileEntry {std::uint64_t actor{},root{};ProjectileKind kind{};Vector position{};bool placed{},owned{},placedOnce{};std::uint64_t type{},newRoot{};};
+struct ProjectileEntry {std::uint64_t actor{},root{};ProjectileKind kind{};Vector position{};bool placed{},owned{},placedOnce{};std::uint64_t type{},newRoot{};
+    const char* typeName{}; // the table row's pattern (static), logged to tell shells apart
+};
 struct ProjectileIndex {std::uint64_t world{};std::vector<ProjectileEntry> entries;};
 // Address of the root's world-space position (Transform translation).
 inline std::uint64_t ProjectilePositionAddress(const ProjectileEntry& e){return e.root+Offsets::ProjectileWorldTransform+offsetof(Transform,translation);}
@@ -139,7 +141,7 @@ public:
             if(type&&type!=it->type){seen_.erase(it->actor);it=index_.entries.erase(it);changed=true;continue;}
             const auto root=type?rootOf(it->actor):0;
             if(root&&root!=it->root){
-                if(root==it->newRoot){*it={it->actor,root,it->kind};it->type=type;changed=true;}
+                if(root==it->newRoot){const auto typeName=it->typeName;*it={it->actor,root,it->kind};it->type=type;it->typeName=typeName;changed=true;}
                 else it->newRoot=root;
             }else if(root)it->newRoot=0;
             ++it;
@@ -162,7 +164,7 @@ public:
             if(known->second){
                 const auto root=rootOf(actor);
                 if(!root)continue; // retried next call
-                ProjectileEntry entry{actor,root,known->second->kind};entry.type=type;
+                ProjectileEntry entry{actor,root,known->second->kind};entry.type=type;entry.typeName=known->second->pattern.data();
                 index_.entries.push_back(entry);changed=true;
             }
             seen_.emplace(actor,true);

@@ -922,7 +922,7 @@ public:
                 Vector position=e.position; // mines: read on the index thread
                 if(e.kind==ProjectileKind::Mine&&!e.placed)continue; // placement preview
                 if((e.kind==ProjectileKind::Mine||Read(ProjectilePositionAddress(e),position))&&ProjectileActive(position,frame.local.position,e.kind))
-                    frame.projectiles.push_back({e.actor,e.kind,position});
+                    frame.projectiles.push_back({e.actor,e.kind,position,e.typeName});
             }
         if(vehicles)ReadVehicles(frame,*vehicles);
         frame.status="Wardogs motion stream";return frame;
