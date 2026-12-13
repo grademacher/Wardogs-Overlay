@@ -239,6 +239,7 @@ static std::unordered_set<std::uint64_t> LabelledGroups(const Wardogs::Frame& fr
 }
 // Weapon labels drawn on seated players, counted for the self-test.
 static int seatedWeaponLabels=0;
+static int radarFarBlips=0; // self-test: frames the radar drew the test frame's far blip (group 0xD00)
 // Set by either ESP toggle (F6 or the target-PC key); the render loop then
 // logs every player near you on the radar (see LogNearbyRadar).
 static std::atomic<bool> radarDumpRequested{false};
@@ -407,7 +408,7 @@ static void Worker() {
                 const bool rosterOverdue=seed&&seed->valid&&age>=Wardogs::DiscoveryBudgetMs(cost)/1000.;
                 const auto readStart=Clock::now();
                 if(seed&&seed->valid)frame=reader.Capture(*seed,MakePolicy(opts),opts.esp&&(opts.grenades||opts.mortars||opts.mines)?projectiles.get():nullptr,
-                    Wardogs::ProjectileKindMask(opts.grenades,opts.mortars,opts.mines),opts.esp&&(opts.vehicles||opts.weapon)?vehicles.get():nullptr,opts.esp&&opts.vehicles?opts.vehicleRange*100.:0.);
+                    Wardogs::ProjectileKindMask(opts.grenades,opts.mortars,opts.mines),Wardogs::WantVehicleIndex(opts.esp,opts.vehicles,opts.weapon,opts.vehicleRadar)?vehicles.get():nullptr,Wardogs::VehiclePartRange(opts.esp,opts.vehicles,opts.vehicleRange));
                 const double readMs=std::chrono::duration<double,std::milli>(Clock::now()-readStart).count();
                 // Mortar landing predictions, timed on the scatter sample time
                 // and aimed at the ground under the player (design 2026-12-10).
@@ -639,11 +640,12 @@ static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
         return true;};
     while(running&&!stop.stop_requested()){
         const auto opts=GetSettings();
-        const bool wantProjectiles=opts.grenades||opts.mortars||opts.mines;
+        const bool wantProjectiles=opts.esp&&(opts.grenades||opts.mortars||opts.mines);
         // Vehicles: drawn with the vehicle ESP; seats and gun operators also
-        // feed the weapon labels (design 2026-12-12).
-        const bool wantVehicles=opts.vehicles||opts.weapon;
-        if(!opts.esp||(!wantProjectiles&&!wantVehicles)){
+        // feed the weapon labels (design 2026-12-12); radar vehicles need the
+        // index with the ESP off too (design 2026-12-13).
+        const bool wantVehicles=Wardogs::WantVehicleIndex(opts.esp,opts.vehicles,opts.weapon,opts.vehicleRadar);
+        if(!wantProjectiles&&!wantVehicles){
             level=0;indexer.Reset();minesLogged.clear();statusText.clear();publish(nullptr);resetVehicles();
             std::this_thread::sleep_for(std::chrono::milliseconds(200));continue;
         }
@@ -1407,10 +1409,11 @@ static void DrawRadar(const Wardogs::Frame* frame,const Settings& opts,float wid
             // just grows the dot (live feedback 2026-11-17).
             draw->AddCircleFilled(point,3.5f+float(opts.radarBlipBorder),player.downed?PackedColor(opts.colors[DownedColor]):squad?PackedColor(opts.colors[SquadColor]):IM_COL32(255,95,105,255),16);
         }
-        if(opts.esp&&opts.vehicles&&opts.vehicleRadar)for(const auto& v:frame->vehicles){
-            if(v.gun||!v.model||!Wardogs::DrawVehicleGroup(v.occupied,opts.vehiclesEmpty,v.localInside,Wardogs::VehicleRelation(frame->local,v),opts.vehiclesHideFriendly))continue;
-            if((v.world.translation-frame->local.position).Length()/100.>opts.vehicleRange)continue;
-            double x{},y{};if(!projection.Project(v.world.translation,x,y))continue;
+        // Vehicle squares out to the radar's range (design 2026-12-13): near
+        // hull views, then far hulls from the 10 Hz index; with the ESP off too.
+        if(opts.vehicles&&opts.vehicleRadar)for(const auto& b:Wardogs::Radar::VehicleBlipPositions(*frame,{opts.vehiclesEmpty,opts.vehiclesHideFriendly,opts.esp?double(opts.vehicleRange):0.})){
+            double x{},y{};if(!projection.Project(b.position,x,y))continue;
+            if(b.group==0xD00)++radarFarBlips; // the self-test frame's far blip
             const ImVec2 point{center.x+float(x)*plotRadius,center.y+float(y)*plotRadius};
             const float r=4.f+float(opts.radarBlipBorder);
             draw->AddRectFilled({point.x-r,point.y-r},{point.x+r,point.y+r},PackedColor(opts.colors[VehicleColor]));
@@ -1559,6 +1562,7 @@ static bool Menu(const std::string& message,double readMs,double ageMs){
         changed|=ImGui::Checkbox("Show empty vehicles",&edit.vehiclesEmpty);
         changed|=ImGui::Checkbox("Vehicle labels",&edit.vehicleLabels);
         changed|=ImGui::Checkbox("Vehicles on radar",&edit.vehicleRadar);
+        if(ImGui::IsItemHovered())ImGui::SetTooltip("Vehicle squares on the radar out to its full range.\nBeyond Vehicle range they update 10 times a second. Shown with the ESP off too.");
         changed|=ImGui::SliderInt("Vehicle range",&edit.vehicleRange,10,1000,"%d m",ImGuiSliderFlags_AlwaysClamp);
         ImGui::Unindent(16);}
     {std::string why;{std::lock_guard lock(stateMutex);why=projectileStatus;}
@@ -1678,6 +1682,8 @@ static Wardogs::Frame TestFrame(double time){
     part(0xA00,0xA00,hull,{1000,350,-170},30,hullRef,true,0);
     part(0xA01,0xA00,turret,{1000,350,20},30+std::sin(time)*20,{{97,0,64},{901,0,70}},true,0);
     part(0xB00,0xB00,hull,{1200,-250,-170},-60,hullRef,false,2); // empty enemy: drawn with "Show empty vehicles"
+    // A hull beyond Vehicle range: a radar blip from the index (design 2026-12-13).
+    {Wardogs::VehicleBlip b;b.group=0xD00;b.position={15000,6000,-170};b.occupied=true;b.factionId=2;b.occupants=Wardogs::Relation::Enemy;f.vehicleBlips.push_back(b);}
     part(0xC00,0xC00,hull,{1500,650,-170},10,hullRef,false,1);   // empty friendly: hidden by "Hide friendly vehicles"
     part(0xB01,0xB00,pods,{1200,-250,30},-60,{{0,0,-21}},false,2);    // rocket pods on the empty enemy: an aim line
     // The gunner operates the turret; a passenger beside them keeps their rifle.
@@ -1867,7 +1873,7 @@ int main(int argc,char** argv){
         ImGui_ImplDX11_NewFrame();ImGui_ImplWin32_NewFrame();ImGui::NewFrame();
         std::string message;{std::lock_guard lock(stateMutex);message=status;}
         auto renderSettings=GetSettings();
-        if(test){renderSettings.vehicles=renderSettings.vehicleLabels=renderSettings.vehicleRadar=renderSettings.vehiclesEmpty=renderSettings.vehiclesHideFriendly=true;renderSettings.weapon=true;} // the test frame's vehicles
+        if(test){renderSettings.radar=true;renderSettings.vehicles=renderSettings.vehicleLabels=renderSettings.vehicleRadar=renderSettings.vehiclesEmpty=renderSettings.vehiclesHideFriendly=true;renderSettings.weapon=true;} // the test frame's vehicles
         Wardogs::Published published;
         {
             // The self-test takes this same path, fed by a synthetic reader.
@@ -1927,6 +1933,7 @@ int main(int argc,char** argv){
         // Seated players keep their weapon label (live 2026-12-13): the test
         // frame's gunner and passenger draw theirs.
         if(test&&frames==59){const bool seated=seatedWeaponLabels>0;Log("%s: seated weapon labels drawn (%d)",seated?"PASS":"FAIL",seatedWeaponLabels);captureOk=captureOk&&seated;}
+        if(test&&frames==59){const bool farDrawn=radarFarBlips>0;Log("%s: radar far vehicle blips drawn (%d)",farDrawn?"PASS":"FAIL",radarFarBlips);captureOk=captureOk&&farDrawn;}
         if(test&&frames==59)captureOk=CapturePng(std::filesystem::temp_directory_path()/L"WardogsLite-self-test.png",blackBackground)&&captureOk;
         stageStart=Clock::now();
         if(GraphicsError(swap->Present(1,0),"Present")){captureOk=false;running=false;}
