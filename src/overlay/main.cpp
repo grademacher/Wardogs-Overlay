@@ -17,6 +17,7 @@
 #include <numeric>
 #include <algorithm>
 #include <unordered_map>
+#include <set>
 #include <unordered_set>
 #include <functional>
 #include <cstring>
@@ -365,6 +366,7 @@ static void Worker() {
             // against its last prediction = the impact error).
             struct Seen {Wardogs::ProjectileKind kind{};double first{},lastPrediction{-1};Wardogs::Vector last{},predicted{};bool hasPrediction{};double secondsLeft{};};
             std::unordered_map<std::uint64_t,Seen> seenProjectiles;
+            std::uint64_t seatWorld=0;double seatLevelAt=Seconds(),lastSeatReport=Seconds();std::set<std::pair<std::uint64_t,int>> seatHandsLogged;
             while(running){
                 const auto trigger=readChannel.WaitTrigger(.1);
                 if(!trigger){if(!housekeeping())break;continue;}
@@ -387,7 +389,7 @@ static void Worker() {
                 const bool rosterOverdue=seed&&seed->valid&&age>=Wardogs::DiscoveryBudgetMs(cost)/1000.;
                 const auto readStart=Clock::now();
                 if(seed&&seed->valid)frame=reader.Capture(*seed,MakePolicy(opts),opts.esp&&(opts.grenades||opts.mortars||opts.mines)?projectiles.get():nullptr,
-                    Wardogs::ProjectileKindMask(opts.grenades,opts.mortars,opts.mines),opts.esp&&opts.vehicles?vehicles.get():nullptr,opts.esp&&opts.vehicles?opts.vehicleRange*100.:0.);
+                    Wardogs::ProjectileKindMask(opts.grenades,opts.mortars,opts.mines),opts.esp&&(opts.vehicles||opts.weapon)?vehicles.get():nullptr,opts.esp&&opts.vehicles?opts.vehicleRange*100.:0.);
                 const double readMs=std::chrono::duration<double,std::milli>(Clock::now()-readStart).count();
                 // Mortar landing predictions, timed on the scatter sample time
                 // and aimed at the ground under the player (design 2026-12-10).
@@ -395,6 +397,30 @@ static void Worker() {
                 if(frame.valid&&opts.esp&&opts.mortars)
                     frame.shellImpacts=shells.Update(frame.projectiles,frame.captureTime>0?frame.captureTime:Seconds(),frame.local.position.z-Wardogs::Offsets::PlayerFeetDrop);
                 else shells.Clear();
+                // Seat labels (design 2026-12-12): what the rule decided, every
+                // 15 s, and each new (vehicle, hands) pair for the first 10
+                // minutes of a level (live check of the hands field).
+                if(frame.valid&&opts.esp&&opts.weapon){
+                    if(frame.world!=seatWorld){seatWorld=frame.world;seatLevelAt=Seconds();seatHandsLogged.clear();}
+                    std::shared_ptr<const Wardogs::VehicleIndex> index=vehicles;
+                    auto labelOf=[&](std::uint64_t group){
+                        if(index)for(const auto& e:index->entries)if(e.actor==group&&e.label)return *e.label;
+                        return std::string("?");};
+                    if(Seconds()-seatLevelAt<600)for(const auto& p:frame.players)
+                        if(p.seatedIn&&p.hands>=0&&seatHandsLogged.insert({p.seatedIn,p.hands}).second)
+                            Log("Seats: hands %d in '%s'",p.hands,labelOf(p.seatedIn).c_str());
+                    if(Seconds()-lastSeatReport>=15){
+                        lastSeatReport=Seconds();
+                        std::size_t operating=0,driving=0,riding=0,apc=0,unread=0;
+                        for(const auto& p:frame.players){
+                            if(p.operating){++operating;continue;}
+                            if(!p.seatedIn)continue;
+                            if(p.inApc)++apc;else if(p.hands==0)++driving;else ++riding;
+                            if(p.hands<0)++unread;
+                        }
+                        Log("Seats: operating %zu | driving %zu | riding %zu | in APC %zu | hands unread %zu",operating,driving,riding,apc,unread);
+                    }
+                }
                 if(frame.valid){
                     const auto at=frame.captureTime>0?frame.captureTime:Seconds();
                     auto meters=[&](Wardogs::Vector p){return (p-frame.local.position).Length()/100.;};
@@ -583,7 +609,10 @@ static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
     while(running&&!stop.stop_requested()){
         const auto opts=GetSettings();
         const bool wantProjectiles=opts.grenades||opts.mortars||opts.mines;
-        if(!opts.esp||(!wantProjectiles&&!opts.vehicles)){
+        // Vehicles: drawn with the vehicle ESP; seats and gun operators also
+        // feed the weapon labels (design 2026-12-12).
+        const bool wantVehicles=opts.vehicles||opts.weapon;
+        if(!opts.esp||(!wantProjectiles&&!wantVehicles)){
             level=0;indexer.Reset();minesLogged.clear();statusText.clear();publish(nullptr);resetVehicles();
             std::this_thread::sleep_for(std::chrono::milliseconds(200));continue;
         }
@@ -672,7 +701,7 @@ static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
             std::erase_if(minesLogged,[&](const auto& m){return std::none_of(index.entries.begin(),index.entries.end(),[&](const auto& e){return e.actor==m.first;});});
         }
         } // wantProjectiles
-        if(!opts.vehicles){if(!vehicles.Index().entries.empty()||vehicles.Index().world)resetVehicles();}
+        if(!wantVehicles){if(!vehicles.Index().entries.empty()||vehicles.Index().world)resetVehicles();}
         else {   // Vehicles: new actors' types and the indexed parts' fields in one batch.
             std::vector<Wardogs::Reader::Range> ranges;
             for(const auto a:vehicles.Unseen(actors))ranges.push_back({a+O::UObjectClass,8});
@@ -685,13 +714,16 @@ static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
                 if(e.mesh){ranges.push_back({e.mesh+O::SkinnedAsset,8});ranges.push_back({e.mesh+O::ComponentTransformsBuffer0,2*sizeof(Wardogs::Array)});
                     ranges.push_back({e.mesh+std::uint64_t(e.worldOffset>=0?e.worldOffset:int(O::ProjectileWorldTransform)),sizeof(Wardogs::Transform)});}
                 if(e.part==Wardogs::VehiclePart::Gun&&e.root)ranges.push_back({e.root+O::SceneAttachParent,8});
+                if(e.part==Wardogs::VehiclePart::Gun)ranges.push_back({e.actor+O::ActorOwner,8}); // its operator
             }
             if(!ranges.empty())memory.Prefetch(ranges);
             const bool vehiclesChanged=vehicles.Update(world,actors,vehicleReads);
             for(const auto& name:vehicles.TakeUnmatched())Log("Vehicles: type '%s' looks like a vehicle but is not marked (survey it with --dump-vehicles)",name.c_str());
             const auto& index=vehicles.Index();
-            for(const auto& e:index.entries)if(e.model&&modelsLogged.insert(e.asset).second)
+            for(const auto& e:index.entries)if(e.model&&modelsLogged.insert(e.asset).second){
                 Log("Vehicles: %s model '%s' - %d bones, %zu wheels%s",e.part==Wardogs::VehiclePart::Hull?"hull":"gun",e.model->label.c_str(),e.model->bones,e.model->wheels.size(),e.model->aim>0?", aim line":e.model->pivot>=0?", gun line":"");
+                if(!Wardogs::VehicleNamed(e.model->asset))Log("Vehicles: no name for model '%s' (shown as '%s')",e.model->asset.c_str(),e.model->label.c_str());
+            }
             if(vehiclesChanged){
                 std::size_t hulls=0,guns=0,noModel=0,teams=0;
                 for(const auto& e:index.entries){(e.part==Wardogs::VehiclePart::Hull?hulls:guns)++;if(!e.model)++noModel;if(e.factionData||e.factionId)++teams;}
@@ -1048,11 +1080,16 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
             }
         }
         if(opts.distance){char label[24];std::snprintf(label,sizeof(label),"%.0f m",meters);ClearLabel(draw,{top.x,below},label,color(DistanceColor),outline,labelSize,compact);}
-        const bool hasWeapon=opts.weapon&&!p.weapon.empty();
+        // Seat labels (design 2026-12-12): the gun a player operates, in the
+        // vehicle color; nothing while driving or riding the APC; else the
+        // held item.
+        const auto seatLabel=Wardogs::ChooseSeatLabel(p.operating!=nullptr,p.seatedIn!=0,p.hands,p.inApc);
+        const bool hasWeapon=opts.weapon&&(seatLabel==Wardogs::SeatLabel::Gun||(seatLabel==Wardogs::SeatLabel::Held&&!p.weapon.empty()));
         if(opts.names&&!p.name.empty())ClearLabel(draw,{top.x,above-(hasWeapon?labelSize+3*scale:0)},p.name.c_str(),color(NameColor),outline,labelSize,compact);
         // HeldItemText views either p.weapon or a string literal: both are
         // NUL-terminated, so .data() is safe here with no per-frame copy.
-        if(hasWeapon)ClearLabel(draw,{top.x,above},HeldItemText(p.weapon,p.weaponKind,opts.weaponTypeLabels).data(),PackedColor(opts.colors[WeaponOther+int(p.weaponKind)]),outline,labelSize,compact);
+        if(hasWeapon&&seatLabel==Wardogs::SeatLabel::Gun)ClearLabel(draw,{top.x,above},p.operating->gunLabel.c_str(),PackedColor(opts.colors[VehicleColor]),outline,labelSize,compact);
+        else if(hasWeapon)ClearLabel(draw,{top.x,above},HeldItemText(p.weapon,p.weaponKind,opts.weaponTypeLabels).data(),PackedColor(opts.colors[WeaponOther+int(p.weaponKind)]),outline,labelSize,compact);
         if(opts.playerValue&&std::isfinite(p.playerValue)&&p.playerValue>=0){
             char value[48];std::snprintf(value,sizeof(value),"$%.0f",p.playerValue);
             ClearLabel(draw,{top.x,below+(opts.distance?labelSize+3*scale:0)},value,color(ValueColor),outline,labelSize,compact);
@@ -1087,7 +1124,18 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
             if(v.gun){
                 const std::size_t at=m.wheels.size();
                 if(m.pivot>=0&&m.muzzle>=0&&v.pointValid.size()>=at+2&&v.pointValid[at]&&v.pointValid[at+1]){
-                    line(v.points[at],v.points[at+1],2.5f*scale);dot(v.points[at+1],2.5f*scale);}
+                    auto start=v.points[at],end=v.points[at+1];
+                    // One gun piece across both sides (Little Bird miniguns): its line on the hull's centerline.
+                    if(const auto hull=hulls.find(v.group);m.centerLine&&hull!=hulls.end()){start=Wardogs::CenterOnHull(*hull->second,start);end=Wardogs::CenterOnHull(*hull->second,end);}
+                    line(start,end,2.5f*scale);dot(end,2.5f*scale);
+                    // A gun with no hull (placed weapons) carries its own label.
+                    if(opts.vehicleLabels&&v.actor==v.group){
+                        double x{},y{};
+                        if(projection.Project(start,x,y)){
+                            char label[96];std::snprintf(label,sizeof(label),"%s  %d m",v.label?v.label->c_str():m.gunLabel.c_str(),int(std::lround(meters)));
+                            ClearLabel(draw,{float(x),float(y)-labelSize-6.f*scale},label,fill,outline,labelSize,compact);
+                        }
+                    }}
                 else if(m.aim>0&&v.pointValid.size()>=at+1&&v.pointValid[at]){ // rocket pods: along the mesh's facing, on the hull's centerline
                     const auto hull=hulls.find(v.group);
                     const auto start=hull!=hulls.end()?Wardogs::CenterOnHull(*hull->second,v.points[at]):v.points[at];
@@ -1101,7 +1149,7 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
             if(opts.vehicleLabels){
                 double x{},y{};
                 if(projection.Project(v.world.Apply({(m.lo.x+m.hi.x)*.5,(m.lo.y+m.hi.y)*.5,m.hi.z}),x,y)){
-                    char label[96];std::snprintf(label,sizeof(label),"%s  %d m",m.label.c_str(),int(std::lround(meters)));
+                    char label[96];std::snprintf(label,sizeof(label),"%s  %d m",v.label?v.label->c_str():m.label.c_str(),int(std::lround(meters)));
                     ClearLabel(draw,{float(x),float(y)-labelSize-6.f*scale},label,fill,outline,labelSize,compact);
                 }
             }
