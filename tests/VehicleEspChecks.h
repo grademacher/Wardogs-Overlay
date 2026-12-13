@@ -254,6 +254,40 @@ inline void VehicleEspChecks(){
         g.pointers[0x1200+Offsets::UObjectClass]=gunType;
         Expect(indexer.Update(2,actors,reads)&&indexer.Index().world==2&&indexer.Index().entries.size()==2,"index: world change rebuilds");}
 
+    // Operators and group labels (design 2026-12-12): a Humvee with an M249,
+    // a placed mortar (a gun with no hull) and the APC.
+    {   FakeGame g;const std::uint64_t hullType=0x7001,gunType=0x7002,apcType=0x7004;
+        g.names={{hullType,"WDWheeledVehiclePawn"},{gunType,"WDVehicleWeapon"},{apcType,"B_SPW_C"},
+            {0x5001,"SK_Humvee"},{0x5002,"SK_M249_Mounted"},{0x5003,"SK_Deployable_Mortar"},{0x5004,"SK_SPW_Base"}};
+        g.bones={{0x5001,{"root_J"}},{0x5002,{"a","muzzle"}},{0x5003,{"a","muzzle"}},{0x5004,{"root_J"}}};
+        g.Actor(0x1100,hullType,0x2100,0x2100,Offsets::VehicleHullMesh,0x5001);
+        g.Actor(0x1200,gunType,0x2200,0x3200,Offsets::VehicleGunMesh,0x5002);
+        g.pointers[0x2200+Offsets::SceneAttachParent]=0x2100;
+        g.Actor(0x1300,gunType,0x2300,0x3300,Offsets::VehicleGunMesh,0x5003);
+        g.Actor(0x1400,apcType,0x2400,0x2400,Offsets::VehicleHullMesh,0x5004);
+        VehicleIndexer indexer;auto reads=g.Reads();
+        const std::vector<std::uint64_t> actors{0x1100,0x1200,0x1300,0x1400};
+        indexer.Update(1,actors,reads);
+        auto entry=[&](std::uint64_t a){for(const auto& e:indexer.Index().entries)if(e.actor==a)return &e;return (const VehicleEntry*)nullptr;};
+        Expect(entry(0x1100)&&entry(0x1100)->label&&*entry(0x1100)->label=="Humvee (M249)","labels: armed Humvee");
+        Expect(entry(0x1300)&&entry(0x1300)->label&&*entry(0x1300)->label=="L81 Mortar","labels: a placed mortar names itself");
+        Expect(entry(0x1200)&&!entry(0x1200)->label,"labels: a gun on a hull has no group label");
+        Expect(entry(0x1400)&&entry(0x1400)->label&&*entry(0x1400)->label=="APC","labels: APC");
+        Expect(indexer.Index().apcGroups.contains(0x1400)&&!indexer.Index().apcGroups.contains(0x1100),"index: the APC group");
+        Expect(indexer.Index().operators.empty(),"operators: none yet");
+        g.pointers[0x1200+Offsets::ActorOwner]=0x5000;
+        Expect(indexer.Update(1,actors,reads),"operators: a new gunner changes the index");
+        Expect(entry(0x1200)->operatorPawn==0x5000,"operators: read on the gun");
+        Expect(indexer.Index().operators.size()==1&&indexer.Index().operators.at(0x5000)->gunLabel=="M249"
+            &&indexer.Index().gunGroupOf.at(0x5000)==0x1100,"operators: gunner on the Humvee's M249");
+        g.pointers[0x1300+Offsets::ActorOwner]=0x5000; // one pawn, two guns: the mortar ranks first
+        indexer.Update(1,actors,reads);
+        Expect(indexer.Index().operators.at(0x5000)->gunLabel=="L81 Mortar"&&indexer.Index().gunGroupOf.at(0x5000)==0x1300,"operators: the higher-priority gun wins");
+        g.pointers.erase(0x1200+Offsets::ActorOwner);g.pointers.erase(0x1300+Offsets::ActorOwner);
+        Expect(indexer.Update(1,actors,reads),"operators: leaving the gun changes the index");
+        Expect(indexer.Index().operators.empty()&&indexer.Index().gunGroupOf.empty(),"operators: cleared when the gunner leaves");
+        Expect(!indexer.Update(1,actors,reads),"operators: no change reported when nothing changed");}
+
     // Helicopter: the hull mesh field holds something without a model, the
     // root is the mesh (class not surveyed): the root wins.
     {   FakeGame g;g.names={{0x7001,"WDRotaryVehicle"},{0x5001,"SK_HEL_01"}};g.bones={{0x5001,{"root_J","rotor_J"}}};

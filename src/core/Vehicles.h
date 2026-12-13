@@ -241,6 +241,8 @@ struct VehicleEntry {
     std::uint64_t factionData{};   // the vehicle's faction object, 0 when unread
     std::uint32_t factionId{};     // its tag id (Offsets::FactionTag)
     std::uint64_t factionChecked{}; // the component whose class was checked (once per component)
+    std::uint64_t operatorPawn{};  // guns: the operating player's pawn (ActorOwner), 0 when none (2026-12-12)
+    std::shared_ptr<const std::string> label; // the group's label, on the entry that is its group; null until named
     int worldOffset=-1;            // mesh world transform offset
     Vector position{};bool positioned=false;
     int missing{};                 // list passes in a row without this actor
@@ -250,6 +252,11 @@ struct VehicleIndex {
     std::vector<VehicleEntry> entries;
     // Every part's actor, root and mesh -> its group.
     std::unordered_map<std::uint64_t,std::uint64_t> groupOf;
+    // Gun operators (rebuilt every pass): pawn -> the operated gun's model and
+    // its group; one gun per pawn, the first in the gun table's order.
+    std::unordered_map<std::uint64_t,std::shared_ptr<const VehicleModel>> operators;
+    std::unordered_map<std::uint64_t,std::uint64_t> gunGroupOf;
+    std::unordered_set<std::uint64_t> apcGroups; // groups whose hull is the APC
 };
 // The group a seated player belongs to: the attach parent is a vehicle
 // component, or a component owned by a vehicle part (gunner seats attach to
@@ -311,6 +318,7 @@ public:
                 const auto name=r.name(type);
                 if(name.empty()){failedNames.insert(type);continue;}
                 if(VehicleLooksUnmarked(name))unmatched_.push_back(name);
+                if(IsApcType(name))apcTypes_.insert(type);
                 known=types_.emplace(type,ClassifyVehicleType(name)).first;
             }
             if(known->second){
@@ -322,6 +330,7 @@ public:
             seen_.insert(actor);
         }
         changed|=Regroup(r);
+        changed|=Operators();
         return changed;
     }
     std::vector<std::uint64_t> Unseen(const std::vector<std::uint64_t>& actors) const {
@@ -329,7 +338,7 @@ public:
         for(const auto a:actors)if(a&&!seen_.contains(a))out.push_back(a);
         return out;
     }
-    void Reset(){index_={};seen_.clear();types_.clear();models_.clear();modelTries_.clear();factionField_.clear();classNames_.clear();}
+    void Reset(){index_={};seen_.clear();types_.clear();apcTypes_.clear();models_.clear();modelTries_.clear();factionField_.clear();classNames_.clear();}
     // The team field found for a type: offset, 0 while unknown or not found.
     std::uint64_t FactionField(std::uint64_t type) const {auto it=factionField_.find(type);return it==factionField_.end()?0:it->second.offset;}
     const VehicleIndex& Index() const {return index_;}
@@ -339,6 +348,9 @@ private:
     bool Refresh(VehicleEntry& e,const VehicleReads& r){
         bool changed=false;
         if(const auto root=r.pointer(e.actor+Offsets::ActorRootComponent))e.root=root;
+        // A gun's operator: its owner is the operating player's pawn (seat
+        // probes 2026-12-12), 0 when nobody operates it or the read fails.
+        if(e.part==VehiclePart::Gun)e.operatorPawn=r.pointer(e.actor+Offsets::ActorOwner);
         ReadFaction(e,r);
         // The part's mesh field; a hull's mesh may also be its root (it is on
         // wheeled vehicles and tanks; a class not surveyed, like the helicopter,
@@ -432,11 +444,49 @@ private:
             changed|=e.group!=group;e.group=group;
         }
         for(const auto& e:index_.entries)if(e.part==VehiclePart::Gun)add(e);
+        changed|=Label();
+        return changed;
+    }
+    // Each group's label, on the entry that is the group: a hull's from its
+    // body and its group's guns, a gun with no hull's (a placed weapon) from
+    // the gun. Labels are names, read on this thread only.
+    bool Label(){
+        bool changed=false;
+        std::unordered_map<std::uint64_t,std::vector<std::string_view>> guns;
+        for(const auto& e:index_.entries)if(e.part==VehiclePart::Gun&&e.model&&e.group!=e.actor)guns[e.group].push_back(e.model->asset);
+        index_.apcGroups.clear();
+        for(auto& e:index_.entries){
+            if(e.part==VehiclePart::Hull&&apcTypes_.contains(e.type))index_.apcGroups.insert(e.actor);
+            std::string text;
+            if(e.group==e.actor&&e.model){
+                if(e.part==VehiclePart::Hull){auto it=guns.find(e.actor);text=HullLabel(e.model->asset,it==guns.end()?std::vector<std::string_view>{}:it->second);}
+                else text=e.model->gunLabel;
+            }
+            if(text.empty()){changed|=e.label!=nullptr;e.label=nullptr;continue;}
+            if(!e.label||*e.label!=text){e.label=std::make_shared<const std::string>(std::move(text));changed=true;}
+        }
+        return changed;
+    }
+    // Pawn -> the gun it operates, rebuilt from scratch: a player who leaves a
+    // gun leaves the map on the next pass.
+    bool Operators(){
+        std::unordered_map<std::uint64_t,std::shared_ptr<const VehicleModel>> operators;
+        std::unordered_map<std::uint64_t,std::uint64_t> groups;std::unordered_map<std::uint64_t,int> order;
+        for(const auto& e:index_.entries){
+            if(e.part!=VehiclePart::Gun||!e.operatorPawn||!e.model)continue;
+            const int rank=GunOrder(e.model->asset);
+            auto it=order.find(e.operatorPawn);
+            if(it!=order.end()&&it->second<=rank)continue;
+            order[e.operatorPawn]=rank;operators[e.operatorPawn]=e.model;groups[e.operatorPawn]=e.group;
+        }
+        const bool changed=operators!=index_.operators||groups!=index_.gunGroupOf;
+        index_.operators=std::move(operators);index_.gunGroupOf=std::move(groups);
         return changed;
     }
     VehicleIndex index_;
     std::unordered_set<std::uint64_t> seen_;
     std::unordered_map<std::uint64_t,std::optional<VehiclePart>> types_;
+    std::unordered_set<std::uint64_t> apcTypes_; // types named as the APC
     std::unordered_map<std::uint64_t,std::shared_ptr<const VehicleModel>> models_;
     std::unordered_map<std::uint64_t,int> modelTries_;
     std::vector<std::string> unmatched_;
