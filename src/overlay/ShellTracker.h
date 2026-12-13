@@ -54,7 +54,12 @@ public:
                 const double gap=std::max(0.,time-track.lastSeen),jump=(p.position-track.samples.back().position).Length();
                 if(jump>ReuseSlack+MaxShellSpeed*gap||(track.done&&jump>DoneMove))track=Track{};
             }
-            if(track.samples.empty())track.first=time;
+            if(track.samples.empty()){
+                track.first=time;
+                // The type's own flight model (a static table match on the
+                // type the index stored, no name read).
+                if(const auto* type=p.typeName?ClassifyProjectileType(p.typeName):nullptr){track.gravity=type->gravity;track.drag=type->drag;}
+            }
             track.lastSeen=time;
             // A repeated read of the same game frame carries no new information
             // and would read as a stop: keep only the first time a position is seen.
@@ -101,6 +106,7 @@ private:
     struct Track {
         std::vector<Sample> samples;std::vector<Estimate> recent;
         double first{},lastSeen{},lastEase{},landing{};Vector point{};bool shown{},done{};
+        double gravity=Offsets::ShellGravity,drag=Offsets::ShellDrag; // the shell type's flight model
     };
     std::unordered_map<std::uint64_t,Track> tracks_;
 
@@ -154,14 +160,15 @@ private:
         double tau=0;
         while(tau<MaxFlight){
             const double speed=v.Length();
-            const Vector a{-Offsets::ShellDrag*speed*v.x,-Offsets::ShellDrag*speed*v.y,-Offsets::ShellGravity-Offsets::ShellDrag*speed*v.z};
+            const double k=track.drag;
+            const Vector a{-k*speed*v.x,-k*speed*v.y,-track.gravity-k*speed*v.z};
             const Vector n{p.x+v.x*Step+.5*a.x*Step*Step,p.y+v.y*Step+.5*a.y*Step*Step,p.z+v.z*Step+.5*a.z*Step*Step};
             const double vz=v.z+a.z*Step;
             if(vz<0&&n.z<=groundZ){
-                const double k=p.z==n.z?0.:(p.z-groundZ)/(p.z-n.z);
-                const double left=tau+Step*k-(time-t0);
+                const double f=p.z==n.z?0.:(p.z-groundZ)/(p.z-n.z);
+                const double left=tau+Step*f-(time-t0);
                 if(!(left>0)||!std::isfinite(left))return false; // already at or below the ground
-                impact.point={p.x+(n.x-p.x)*k,p.y+(n.y-p.y)*k,groundZ};
+                impact.point={p.x+(n.x-p.x)*f,p.y+(n.y-p.y)*f,groundZ};
                 impact.secondsLeft=left;
                 return true;
             }

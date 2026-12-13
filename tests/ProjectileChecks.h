@@ -19,20 +19,20 @@ inline void Expect(bool ok,const char* message){if(!ok)throw std::runtime_error(
 // Offsets::ShellDrag), integrated finely; one sample per 10 ms, launch at the
 // origin, ground at z=0.
 struct Flight {std::vector<Vector> at;Vector landing{};double landingTime{};};
-inline Flight MakeFlight(Vector v={15000,1000,30000},Vector start={}){ // ~400 m range, ~18 s, like the 405 m capture shot
+inline Flight MakeFlight(Vector v={15000,1000,30000},Vector start={},double gravity=Offsets::ShellGravity,double drag=Offsets::ShellDrag){ // ~400 m range, ~18 s, like the 405 m capture shot
     Flight f;Vector p=start;double t=0;const double dt=.0005;double nextSample=0;
     while(true){
         if(t>=nextSample-1e-9){f.at.push_back(p);nextSample+=.01;}
         const double speed=v.Length();
-        const Vector a{-Offsets::ShellDrag*speed*v.x,-Offsets::ShellDrag*speed*v.y,-Offsets::ShellGravity-Offsets::ShellDrag*speed*v.z};
+        const Vector a{-drag*speed*v.x,-drag*speed*v.y,-gravity-drag*speed*v.z};
         const Vector n{p.x+v.x*dt,p.y+v.y*dt,p.z+v.z*dt};
         if(v.z<0&&n.z<=0){const double k=p.z/(p.z-n.z);f.landing={p.x+(n.x-p.x)*k,p.y+(n.y-p.y)*k,0};f.landingTime=t+dt*k;return f;}
         p=n;v={v.x+a.x*dt,v.y+a.y*dt,v.z+a.z*dt};t+=dt;
     }
 }
 inline const Flight& Reference(){static const Flight f=MakeFlight();return f;}
-inline ActiveProjectile Shell(Vector p,ProjectileKind kind=ProjectileKind::MortarShell){
-    return {0x5000,kind,p};}
+inline ActiveProjectile Shell(Vector p,ProjectileKind kind=ProjectileKind::MortarShell,const char* typeName=nullptr){
+    return {0x5000,kind,p,typeName};}
 inline std::size_t SampleAt(double t){return std::size_t(std::lround(t*100));}
 
 // Capture reads indexed projectiles in its one scatter batch and keeps the
@@ -98,8 +98,12 @@ inline void ProjectileIndexChecks(){
         for(const char* n:{"B_FragGrenade_C","B_Molotov_C","B_ThrowableC4_C"})
             Expect(ClassifyProjectileType(n)&&ClassifyProjectileType(n)->kind==ProjectileKind::Grenade,"ClassifiesKnownTypes: throwable not a grenade");
         Expect(ClassifyProjectileType("BP_120x800mm_C")&&ClassifyProjectileType("BP_120x800mm_C")->kind==ProjectileKind::MortarShell,"ClassifiesKnownTypes: shell not a mortar shell");
-        // SPH-2 howitzer shell (live 2026-12-13: a kill it did not warn of).
-        Expect(ClassifyProjectileType("BP_122mm_C")&&ClassifyProjectileType("BP_122mm_C")->kind==ProjectileKind::MortarShell,"ClassifiesKnownTypes: the SPH-2's 122 mm shell not a mortar shell");
+        // A 122 mm shell (live 2026-12-13, its gun unknown).
+        Expect(ClassifyProjectileType("BP_122mm_C")&&ClassifyProjectileType("BP_122mm_C")->kind==ProjectileKind::MortarShell,"ClassifiesKnownTypes: the 122 mm shell not a mortar shell");
+        // SPH-2 howitzer shell (range capture 2026-12-13), on its own flight constants.
+        {   const auto* h=ClassifyProjectileType("BP_155mm_Expensive_C");const auto* m=ClassifyProjectileType("BP_120x800mm_C");
+            Expect(h&&h->kind==ProjectileKind::MortarShell&&h->gravity==964&&h->drag==5e-6,"ClassifiesKnownTypes: the SPH-2's 155 mm shell not marked with its flight constants");
+            Expect(m->gravity==Offsets::ShellGravity&&m->drag==Offsets::ShellDrag,"ClassifiesKnownTypes: the mortar shell lost its flight constants");}
         for(const char* n:{"B_SmokeGrenade_White_C","B_SmokeGrenade_Red_C","B_Molotov_TriggerVolume_C","B_Molotov_FireField_C","BP_SmokeGrenadeVFX_C",
                            "B_WorldSmokeGrenade_Blue_C","GC_Grenade_Explode_C","GC_C4_Explode_C","B_WDCore_MoverPlayerCharacter_C","BP_Character_C"})
             Expect(!ClassifyProjectileType(n),"ClassifiesKnownTypes: unmarked type matched");
@@ -356,6 +360,16 @@ inline void ShellTrackerChecks(){
         Expect((out[0].point-f.landing).Length()<300&&out[0].point.z==0,"PredictsDragFlight: impact point more than 3 m off");
         Expect(std::fabs(out[0].secondsLeft-(f.landingTime-SampleAt(now)*.01))<.2,"PredictsDragFlight: time to impact off");
         Expect(out[0].actor==0x5000,"PredictsDragFlight: actor not carried");
+    }
+    {   // PredictsHowitzerFlight: the SPH-2's 155 mm shell flies on its own
+        // constants (range capture 2026-12-13: ~8x less drag than the mortar
+        // shell); a ~1.6 km high shot, 10 s before landing.
+        const auto* type=ClassifyProjectileType("BP_155mm_Expensive_C");
+        Expect(type,"PredictsHowitzerFlight: 155 mm shell not marked");
+        const auto h=MakeFlight({25000,2000,60000},{},type->gravity,type->drag);
+        ShellTracker tracker;std::vector<ShellImpact> out;const double now=h.landingTime-10;
+        for(std::size_t i=SampleAt(now-2);i<=SampleAt(now);++i)out=tracker.Update({Shell(h.at[i],ProjectileKind::MortarShell,"BP_155mm")},i*.01,0);
+        Expect(out.size()==1&&(out[0].point-h.landing).Length()<300,"PredictsHowitzerFlight: impact point more than 3 m off");
     }
     {   // StableUnderNoise: +-30 cm per axis; over the last 10 s,
         // consecutive predictions move at most 2 m.

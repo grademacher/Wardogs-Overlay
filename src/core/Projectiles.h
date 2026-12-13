@@ -18,17 +18,23 @@
 #include "core/Reader.h"
 
 namespace Wardogs {
-struct ProjectileType {std::string_view pattern;ProjectileKind kind;};
+// gravity/drag: the shell flight model (cm/s^2, 1/cm quadratic drag),
+// fitted per shell type; other kinds leave the mortar shell's.
+struct ProjectileType {std::string_view pattern;ProjectileKind kind;double gravity=Offsets::ShellGravity,drag=Offsets::ShellDrag;};
 // Marked types (Garrett 2026-12-10: frag, Molotov, C4 and mortar shells; not
 // smoke or signal grenades). Matched as substrings of the type name; the
 // related B_Molotov_TriggerVolume_C / B_Molotov_FireField_C do not contain
 // "B_Molotov_C".
-inline constexpr std::array<ProjectileType,7> ProjectileTypes{{
+inline constexpr std::array<ProjectileType,8> ProjectileTypes{{
     {"B_FragGrenade_C",ProjectileKind::Grenade},
     {"B_Molotov_C",ProjectileKind::Grenade},
     {"B_ThrowableC4_C",ProjectileKind::Grenade},
     {"BP_120x800mm_C",ProjectileKind::MortarShell},
-    {"BP_122mm_C",ProjectileKind::MortarShell},  // SPH-2 howitzer (live 2026-12-13); flight fit shared with the mortar shell
+    {"BP_122mm_C",ProjectileKind::MortarShell},  // a 122 mm shell (live 2026-12-13, its gun unknown); flight fit shared with the mortar shell
+    // SPH-2 howitzer, BP_155mm_Expensive_C (range capture 2026-12-13, six
+    // flights 4-39 s, 0.5-2.3 km): fitted from measured accelerations, landing
+    // replay within 11 m at 10 s out and 3 m at 5 s (mortar constants: up to 500 m).
+    {"BP_155mm",ProjectileKind::MortarShell,964.,5e-6},
     {"B_AT_Mine_C",ProjectileKind::Mine},   // capture 2026-12-10: static, world position at root+0x210
     {"B_Claymore_C",ProjectileKind::Mine},  // capture 2026-12-10: static, world position at root+0x210
 }};
