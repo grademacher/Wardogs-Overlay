@@ -224,6 +224,8 @@ static void MapWorker(std::uint64_t base,std::stop_token stop){
 // (the game itself when it maps win32kbase, otherwise that session's csrss).
 // Set when the worker flips settings.esp; the render loop persists the ini.
 static std::atomic<bool> espTogglePersist{false};
+// Weapon labels drawn on seated players, counted for the self-test.
+static int seatedWeaponLabels=0;
 // Set by either ESP toggle (F6 or the target-PC key); the render loop then
 // logs every player near you on the radar (see LogNearbyRadar).
 static std::atomic<bool> radarDumpRequested{false};
@@ -987,6 +989,17 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
         auto color=[&](ColorSlot slot){auto c=opts.colors[p.downed?DownedColor:squad?SquadColor:slot];if(occluded)c.w*=.45f;return PackedColor(c);};
         auto outlineVec=opts.colors[OutlineColor];if(occluded)outlineVec.w*=.45f;
         const auto outline=PackedColor(outlineVec);
+        // Seat labels (design 2026-12-12): the gun a player operates, in the
+        // vehicle color; nothing while driving or riding the APC; else the
+        // held item. Drawn for seated players too (live 2026-12-13: the
+        // seated branch below used to skip every label).
+        const auto seatLabel=Wardogs::ChooseSeatLabel(p.operating!=nullptr,p.seatedIn!=0,p.hands,p.inApc);
+        const bool hasWeapon=opts.weapon&&(seatLabel==Wardogs::SeatLabel::Gun||(seatLabel==Wardogs::SeatLabel::Held&&!p.weapon.empty()));
+        auto weaponLabel=[&](ImVec2 at){
+            // HeldItemText views either p.weapon or a string literal: both are
+            // NUL-terminated, so .data() is safe here with no per-frame copy.
+            if(hasWeapon&&seatLabel==Wardogs::SeatLabel::Gun)ClearLabel(draw,at,p.operating->gunLabel.c_str(),PackedColor(opts.colors[VehicleColor]),outline,labelSize,compact);
+            else if(hasWeapon)ClearLabel(draw,at,HeldItemText(p.weapon,p.weaponKind,opts.weaponTypeLabels).data(),PackedColor(opts.colors[WeaponOther+int(p.weaponKind)]),outline,labelSize,compact);};
         // Seated in a vehicle (Garrett 2026-12-11): head and spine only; the
         // vehicle itself carries the rest. Without a pose they keep the
         // normal box, so a seated player never disappears.
@@ -1004,6 +1017,8 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
             if(p.boneValid[0]&&projection.Project(p.bones[0],hx,hy)){
                 const float r=std::clamp(spine/5.f,2.5f,30.f);
                 draw->AddCircle({float(hx),float(hy)},r,outline,0,3.f*scale);draw->AddCircle({float(hx),float(hy)},r,color(BoneColor),0,1.5f*scale);
+                // The weapon label only (the vehicle carries the rest), above the head.
+                if(hasWeapon&&hx>=0&&hx<width&&hy>=0&&hy<height){weaponLabel({float(hx),std::max(float(hy)-r-labelSize-4.f*scale,labelSize+5*scale)});++seatedWeaponLabels;}
             }
             continue;
         }
@@ -1102,16 +1117,8 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
             }
         }
         if(opts.distance){char label[24];std::snprintf(label,sizeof(label),"%.0f m",meters);ClearLabel(draw,{top.x,below},label,color(DistanceColor),outline,labelSize,compact);}
-        // Seat labels (design 2026-12-12): the gun a player operates, in the
-        // vehicle color; nothing while driving or riding the APC; else the
-        // held item.
-        const auto seatLabel=Wardogs::ChooseSeatLabel(p.operating!=nullptr,p.seatedIn!=0,p.hands,p.inApc);
-        const bool hasWeapon=opts.weapon&&(seatLabel==Wardogs::SeatLabel::Gun||(seatLabel==Wardogs::SeatLabel::Held&&!p.weapon.empty()));
         if(opts.names&&!p.name.empty())ClearLabel(draw,{top.x,above-(hasWeapon?labelSize+3*scale:0)},p.name.c_str(),color(NameColor),outline,labelSize,compact);
-        // HeldItemText views either p.weapon or a string literal: both are
-        // NUL-terminated, so .data() is safe here with no per-frame copy.
-        if(hasWeapon&&seatLabel==Wardogs::SeatLabel::Gun)ClearLabel(draw,{top.x,above},p.operating->gunLabel.c_str(),PackedColor(opts.colors[VehicleColor]),outline,labelSize,compact);
-        else if(hasWeapon)ClearLabel(draw,{top.x,above},HeldItemText(p.weapon,p.weaponKind,opts.weaponTypeLabels).data(),PackedColor(opts.colors[WeaponOther+int(p.weaponKind)]),outline,labelSize,compact);
+        weaponLabel({top.x,above});
         if(opts.playerValue&&std::isfinite(p.playerValue)&&p.playerValue>=0){
             char value[48];std::snprintf(value,sizeof(value),"$%.0f",p.playerValue);
             ClearLabel(draw,{top.x,below+(opts.distance?labelSize+3*scale:0)},value,color(ValueColor),outline,labelSize,compact);
@@ -1655,7 +1662,10 @@ static Wardogs::Frame TestFrame(double time){
     part(0xB00,0xB00,hull,{1200,-250,-170},-60,hullRef,false,2); // empty enemy: drawn with "Show empty vehicles"
     part(0xC00,0xC00,hull,{1500,650,-170},10,hullRef,false,1);   // empty friendly: hidden by "Hide friendly vehicles"
     part(0xB01,0xB00,pods,{1200,-250,30},-60,{{0,0,-21}},false,2);    // rocket pods on the empty enemy: an aim line
-    f.players[5].seatedIn=0xA00;
+    // The gunner operates the turret; a passenger beside them keeps their rifle.
+    f.players[5].seatedIn=0xA00;f.players[5].hands=0;
+    {static const auto howitzer=[]{auto m=*turret;m.gunLabel="Howitzer";return std::make_shared<const Wardogs::VehicleModel>(std::move(m));}();f.players[5].operating=howitzer;}
+    f.players[6].seatedIn=0xA00;f.players[6].hands=1;f.players[6].weapon="AK-74";
     return f;
 }
 static bool CapturePng(const std::filesystem::path& path,bool opaque=false){
@@ -1839,7 +1849,7 @@ int main(int argc,char** argv){
         ImGui_ImplDX11_NewFrame();ImGui_ImplWin32_NewFrame();ImGui::NewFrame();
         std::string message;{std::lock_guard lock(stateMutex);message=status;}
         auto renderSettings=GetSettings();
-        if(test){renderSettings.vehicles=renderSettings.vehicleLabels=renderSettings.vehicleRadar=renderSettings.vehiclesEmpty=renderSettings.vehiclesHideFriendly=true;} // the test frame's vehicles
+        if(test){renderSettings.vehicles=renderSettings.vehicleLabels=renderSettings.vehicleRadar=renderSettings.vehiclesEmpty=renderSettings.vehiclesHideFriendly=true;renderSettings.weapon=true;} // the test frame's vehicles
         Wardogs::Published published;
         {
             // The self-test takes this same path, fed by a synthetic reader.
@@ -1896,6 +1906,9 @@ int main(int argc,char** argv){
         stageStart=Clock::now();
         ImGui::Render();const float clear[4]={0,0,0,blackBackground?1.f:0.f};context->OMSetRenderTargets(1,target.GetAddressOf(),nullptr);context->ClearRenderTargetView(target.Get(),clear);ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
         profiler.Add(FrameProfiler::RenderStage,stageStart);
+        // Seated players keep their weapon label (live 2026-12-13): the test
+        // frame's gunner and passenger draw theirs.
+        if(test&&frames==59){const bool seated=seatedWeaponLabels>0;Log("%s: seated weapon labels drawn (%d)",seated?"PASS":"FAIL",seatedWeaponLabels);captureOk=captureOk&&seated;}
         if(test&&frames==59)captureOk=CapturePng(std::filesystem::temp_directory_path()/L"WardogsLite-self-test.png",blackBackground)&&captureOk;
         stageStart=Clock::now();
         if(GraphicsError(swap->Present(1,0),"Present")){captureOk=false;running=false;}
