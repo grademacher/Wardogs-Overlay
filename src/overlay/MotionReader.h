@@ -68,6 +68,9 @@ class MotionReader {
     // Vehicle seats: attach parent -> owner actor (read once, the capture
     // after the parent was first seen), and parents still to look up.
     std::unordered_map<std::uint64_t,std::uint64_t> attachOwners_;std::vector<std::uint64_t> ownersToRead_;
+    // Seat labels: pawns seated in the previous capture (their hands field is
+    // queued in this one) and the pawns queued this capture.
+    std::unordered_set<std::uint64_t> seatedLast_,handsQueued_;
     struct VehicleRead {const VehicleEntry* entry;int buffer[2];};
     std::vector<VehicleRead> vehicleReads_;
     std::vector<Transform> transforms_;
@@ -342,11 +345,16 @@ public:
         std::unordered_set<std::uint64_t> asked,occupied;
         std::unordered_map<std::uint64_t,Relation> crews; // group -> Enemy if any player inside is, else Friendly if any is
         auto seat=[&](Player& p){
-            p.attachParent=0;p.seatedIn=0;
+            p.attachParent=0;p.seatedIn=0;p.hands=-1;p.inApc=false;p.operating=nullptr;
+            if(auto it=vehicles.operators.find(p.pawn);p.pawn&&it!=vehicles.operators.end())p.operating=it->second;
             if(!p.motion||!Read(p.motion->root+Offsets::SceneAttachParent,p.attachParent)||!Pointer(p.attachParent)){p.attachParent=0;return;}
             bool need=false;p.seatedIn=SeatGroup(p.attachParent,vehicles,attachOwners_,need);
             if(need&&asked.insert(p.attachParent).second)ownersToRead_.push_back(p.attachParent);
-            if(p.seatedIn)occupied.insert(p.seatedIn);
+            if(!p.seatedIn)return;
+            occupied.insert(p.seatedIn);
+            p.inApc=vehicles.apcGroups.contains(p.seatedIn);
+            // Queued only for players seated last capture: no read outside the batch.
+            if(std::uint32_t hands{};handsQueued_.contains(p.pawn)&&Read(p.pawn+Offsets::PawnHandsOnControls,hands))p.hands=int(std::min<std::uint32_t>(hands,0x7FFFFFFF));
         };
         seat(frame.local);
         for(auto& p:frame.players){
@@ -354,6 +362,24 @@ public:
             if(!p.seatedIn)continue;
             const auto rel=TeamRelation(frame.local,p);auto& crew=crews[p.seatedIn];
             if(rel==Relation::Enemy||(rel==Relation::Friendly&&crew==Relation::Unknown))crew=rel;
+        }
+        seatedLast_.clear();
+        for(const auto& p:frame.players)if(p.seatedIn)seatedLast_.insert(p.pawn);
+        // Operated guns (placed weapons have no indexed seat): the gun's group
+        // is occupied, its crew is the operator, and the local player's is theirs.
+        std::unordered_set<std::uint64_t> localGroups;
+        if(frame.local.seatedIn)localGroups.insert(frame.local.seatedIn);
+        if(!vehicles.gunGroupOf.empty()){
+            std::unordered_map<std::uint64_t,const Player*> byPawn;
+            for(const auto& p:frame.players)if(p.pawn)byPawn[p.pawn]=&p;
+            for(const auto& [pawn,group]:vehicles.gunGroupOf){
+                if(pawn==frame.local.pawn){localGroups.insert(group);continue;}
+                const auto it=byPawn.find(pawn);
+                if(it==byPawn.end())continue;
+                occupied.insert(group);
+                const auto rel=TeamRelation(frame.local,*it->second);auto& crew=crews[group];
+                if(rel==Relation::Enemy||(rel==Relation::Friendly&&crew==Relation::Unknown))crew=rel;
+            }
         }
         std::unordered_map<std::uint64_t,const VehicleEntry*> hulls; // group -> the entry that is the group
         for(const auto& e:vehicles.entries)if(e.actor==e.group)hulls[e.group]=&e;
@@ -372,8 +398,8 @@ public:
                 if(Read(e.buffers[k].data+std::uint64_t(bones[i])*sizeof(Transform),t)){Vector p{};if(VehiclePoint(v.world,t,p)){v.points[i]=p;v.pointValid[i]=true;}}
             }
             v.occupied=occupied.contains(e.group);
-            v.localInside=frame.local.seatedIn&&frame.local.seatedIn==e.group;
-            if(auto h=hulls.find(e.group);h!=hulls.end()){v.factionData=h->second->factionData;v.factionId=h->second->factionId;}
+            v.localInside=localGroups.contains(e.group);
+            if(auto h=hulls.find(e.group);h!=hulls.end()){v.factionData=h->second->factionData;v.factionId=h->second->factionId;v.label=h->second->label;}
             if(auto c=crews.find(e.group);c!=crews.end())v.occupants=c->second;
             frame.vehicles.push_back(std::move(v));
         }
@@ -383,11 +409,11 @@ public:
     Frame Capture(const Frame& seed,const DrawPolicy& policy,const ProjectileIndex* projectiles=nullptr,unsigned kinds=AllProjectileKinds,
                   const VehicleIndex* vehicles=nullptr,double vehicleRange=0) {
         if(!seed.valid||!seed.local.motion||!Pointer(seed.controller)||!Pointer(seed.cameraManager)||seed.cameraOffset<0) return {};
-        if(world_!=seed.world){lastLife_.clear();poseMarks_.clear();poseCache_.clear();badPending_.clear();lastSeen_.clear();lightCount_.clear();recentPoses_.clear();recentCount_.clear();hasLastLocal_=false;hasLastCamera_=false;attachOwners_.clear();ownersToRead_.clear();world_=seed.world;}
+        if(world_!=seed.world){lastLife_.clear();poseMarks_.clear();poseCache_.clear();badPending_.clear();lastSeen_.clear();lightCount_.clear();recentPoses_.clear();recentCount_.clear();hasLastLocal_=false;hasLastCamera_=false;attachOwners_.clear();ownersToRead_.clear();seatedLast_.clear();world_=seed.world;}
         if(vehicles&&vehicles->world!=seed.world)vehicles=nullptr;
         // No index (feature off, no vehicles, or a new level): owners cached
         // for the old one must not seat anyone later.
-        if(!vehicles){attachOwners_.clear();ownersToRead_.clear();}
+        if(!vehicles){attachOwners_.clear();ownersToRead_.clear();seatedLast_.clear();}
         std::unordered_set<std::uint64_t> roster;
         for(const auto& p:seed.players)roster.insert(p.pawn);
         std::erase_if(lastLife_,[&](const auto& pair){return !roster.contains(pair.first);});
@@ -545,6 +571,12 @@ public:
             for(std::size_t i=0;i<frame.players.size();++i)
                 if(!plans_[i].skip&&frame.players[i].motion)ranges.push_back({frame.players[i].motion->root+Offsets::SceneAttachParent,8});
             for(const auto parent:ownersToRead_)ranges.push_back({parent+Offsets::ComponentOwner,8});
+        }
+        handsQueued_.clear();
+        if(vehicles)for(std::size_t i=0;i<frame.players.size();++i){
+            const auto& p=frame.players[i];
+            if(plans_[i].skip||!p.motion||!seatedLast_.contains(p.pawn))continue;
+            ranges.push_back({p.pawn+Offsets::PawnHandsOnControls,4});handsQueued_.insert(p.pawn);
         }
         // Vehicle parts in range: mesh world transform, the buffer index and
         // the model's few bones in both buffers (the index picks one).

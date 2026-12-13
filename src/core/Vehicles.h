@@ -217,6 +217,15 @@ inline Vector AimEnd(const Transform& world,Vector pivot,double length){
     const Vector d=x-o;const double n=d.Length();
     return n>0?pivot+d*(length/n):pivot;
 }
+// Which weapon label a player shows (design 2026-12-12): the gun they
+// operate; none while driving (hands on the controls, seated) or riding the
+// APC; else their held item. Unread or unknown hands keep the held item.
+enum class SeatLabel : std::uint8_t {Held,Gun,None};
+inline SeatLabel ChooseSeatLabel(bool operatesGun,bool seated,int hands,bool inApc){
+    if(operatesGun)return SeatLabel::Gun;
+    if(seated&&(hands==0||inApc))return SeatLabel::None;
+    return SeatLabel::Held;
+}
 // Seated players: head and spine only (Garrett 2026-12-11). Skeleton slots
 // 0-5 run head to pelvis.
 inline constexpr int SeatedEdges[5][2]={{0,1},{1,2},{2,3},{3,4},{4,5}};

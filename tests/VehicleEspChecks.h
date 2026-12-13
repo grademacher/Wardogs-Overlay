@@ -419,4 +419,77 @@ inline void CaptureVehicleChecks(){
     Expect(!rig.Queued(ps[0].motion->root+Offsets::SceneAttachParent)&&find(off,ps[0].pawn)->seatedIn==0&&off.vehicles.empty(),"CaptureVehicles: feature off reads no seats");
     std::cout<<"PASS: capture reads seats and vehicle bones in its single batch\n";
 }
+// Seat labels (design 2026-12-12): operated guns, the hands field (read only
+// for players seated last capture, in the batch), placed weapons, the APC.
+inline void CaptureSeatLabelChecks(){
+    // The label rule.
+    Expect(ChooseSeatLabel(true,true,0,false)==SeatLabel::Gun,"rule: a gunner shows the gun");
+    Expect(ChooseSeatLabel(true,false,-1,false)==SeatLabel::Gun,"rule: an operator not seated on an indexed part shows the gun");
+    Expect(ChooseSeatLabel(false,true,0,false)==SeatLabel::None,"rule: a driver shows nothing");
+    Expect(ChooseSeatLabel(false,true,1,false)==SeatLabel::Held,"rule: a passenger keeps the held item");
+    Expect(ChooseSeatLabel(false,true,-1,false)==SeatLabel::Held,"rule: unread hands keep the held item");
+    Expect(ChooseSeatLabel(false,true,7,false)==SeatLabel::Held,"rule: an unknown hands value keeps the held item");
+    Expect(ChooseSeatLabel(false,true,1,true)==SeatLabel::None,"rule: APC riders show nothing");
+    Expect(ChooseSeatLabel(false,false,0,false)==SeatLabel::Held,"rule: on foot keeps the held item");
+
+    constexpr std::uint64_t base=0x10000000;
+    OptimizationTests::MotionRig rig(3,base);
+    const Vector local=rig.seed.local.position;
+    const auto& ps=rig.seed.players;
+    VehicleIndex index;index.world=rig.seed.world;
+    auto part=[&](std::uint64_t actor,std::uint64_t group,VehiclePart kind,const char* asset,double dx){
+        VehicleEntry e;e.actor=actor;e.root=e.mesh=actor+0x100000;e.group=group;e.part=kind;
+        e.model=std::make_shared<const VehicleModel>(BuildVehicleModel(asset,{"a","muzzle"},{{0,0,0},{50,0,0}},kind));
+        e.worldOffset=int(Offsets::ProjectileWorldTransform);e.position={local.x+dx,local.y,local.z};e.positioned=true;
+        Transform world;world.translation=e.position;rig.memory.Put(e.mesh+Offsets::ProjectileWorldTransform,world);
+        rig.memory.Put(e.mesh+Offsets::CurrentReadComponentTransforms,std::int32_t(0));
+        index.groupOf[e.actor]=group;index.groupOf[e.mesh]=group;
+        return e;};
+    const std::uint64_t humvee=0x81000000,m249=0x85000000,mortar=0x86000000,cram=0x87000000;
+    index.entries={part(humvee,humvee,VehiclePart::Hull,"SK_Humvee",1000),part(m249,humvee,VehiclePart::Gun,"SK_M249_Mounted",1000),
+        part(mortar,mortar,VehiclePart::Gun,"SK_Deployable_Mortar",500),part(cram,cram,VehiclePart::Gun,"SK_Phalanx_CIWS",700)};
+    index.entries[0].label=std::make_shared<const std::string>("Humvee (M249)");
+    index.entries[2].label=std::make_shared<const std::string>("L81 Mortar");
+    index.entries[3].label=std::make_shared<const std::string>("C-RAM");
+    // Player 0 drives (hands 0), player 1 mans the M249, player 2 the C-RAM;
+    // the local player mans the mortar. Teams: local 1, player 2 is an enemy.
+    index.operators={{ps[1].pawn,index.entries[1].model},{rig.seed.local.pawn,index.entries[2].model},{ps[2].pawn,index.entries[3].model}};
+    index.gunGroupOf={{ps[1].pawn,humvee},{rig.seed.local.pawn,mortar},{ps[2].pawn,cram}};
+    rig.seed.local.factionId=1;rig.seed.players[0].factionId=1;rig.seed.players[1].factionId=1;rig.seed.players[2].factionId=2;
+    rig.memory.Put(ps[0].motion->root+Offsets::SceneAttachParent,index.entries[0].mesh);
+    rig.memory.Put(ps[1].motion->root+Offsets::SceneAttachParent,index.entries[0].mesh);
+    rig.memory.Put(ps[2].motion->root+Offsets::SceneAttachParent,std::uint64_t(0)); // on an unindexed base
+    rig.memory.Put(rig.seed.local.motion->root+Offsets::SceneAttachParent,std::uint64_t(0));
+    rig.memory.Put(ps[0].pawn+Offsets::PawnHandsOnControls,std::uint32_t(0));
+    rig.memory.Put(ps[1].pawn+Offsets::PawnHandsOnControls,std::uint32_t(0));
+    auto find=[](const Frame& f,std::uint64_t pawn){for(const auto& p:f.players)if(p.pawn==pawn)return &p;return (const Player*)nullptr;};
+    auto view=[](const Frame& f,std::uint64_t actor){for(const auto& v:f.vehicles)if(v.actor==actor)return &v;return (const VehicleView*)nullptr;};
+    auto capture=[&](const VehicleIndex* vi,double range){
+        rig.memory.batches.clear();
+        auto f=rig.reader.Capture(rig.seed,OptimizationTests::CompatibilityPolicy(true),nullptr,AllProjectileKinds,vi,range);
+        Expect(rig.memory.batches.size()==1&&rig.memory.strayReads==0,"SeatLabels: read outside the one batch");
+        Expect(f.valid,"SeatLabels: frame invalid");
+        return f;};
+    const auto first=capture(&index,100000);
+    Expect(find(first,ps[0].pawn)->seatedIn==humvee&&find(first,ps[0].pawn)->hands==-1,"SeatLabels: hands not read on the first seated capture");
+    Expect(!rig.Queued(ps[0].pawn+Offsets::PawnHandsOnControls),"SeatLabels: hands not queued before the player was seen seated");
+    Expect(find(first,ps[1].pawn)->operating&&find(first,ps[1].pawn)->operating->gunLabel=="M249","SeatLabels: gunner operates the M249");
+    Expect(!find(first,ps[0].pawn)->operating,"SeatLabels: the driver operates nothing");
+    Expect(find(first,ps[2].pawn)->operating&&find(first,ps[2].pawn)->seatedIn==0,"SeatLabels: placed-weapon operator, not seated on an indexed part");
+    Expect(first.local.operating&&first.local.operating->gunLabel=="L81 Mortar","SeatLabels: local operates the mortar");
+    Expect(view(first,humvee)&&view(first,humvee)->occupied&&view(first,humvee)->label&&*view(first,humvee)->label=="Humvee (M249)","SeatLabels: hull label in the view");
+    Expect(view(first,mortar)&&view(first,mortar)->localInside,"SeatLabels: the local player's placed weapon is theirs");
+    Expect(view(first,cram)&&view(first,cram)->occupied&&view(first,cram)->occupants==Relation::Enemy,"SeatLabels: a manned placed weapon is occupied, with its operator's team");
+    Expect(!find(first,ps[0].pawn)->inApc,"SeatLabels: not in the APC");
+    const auto second=capture(&index,100000);
+    Expect(rig.Queued(ps[0].pawn+Offsets::PawnHandsOnControls)&&find(second,ps[0].pawn)->hands==0,"SeatLabels: hands read once seated");
+    Expect(!rig.Queued(ps[2].pawn+Offsets::PawnHandsOnControls),"SeatLabels: hands not queued for players not seated");
+    {   VehicleIndex apc=index;apc.apcGroups.insert(humvee);
+        const auto f=capture(&apc,100000);
+        Expect(find(f,ps[0].pawn)->inApc,"SeatLabels: riders of the APC group");}
+    const auto off=capture(&index,0); // Vehicles off, Current weapon on
+    Expect(off.vehicles.empty(),"SeatLabels: no parts read with range 0");
+    Expect(find(off,ps[0].pawn)->seatedIn==humvee&&find(off,ps[0].pawn)->hands==0&&find(off,ps[1].pawn)->operating,"SeatLabels: seats, hands and operators with Vehicles off");
+    std::cout<<"PASS: seat labels: operators, hands and placed weapons in the single batch\n";
+}
 }

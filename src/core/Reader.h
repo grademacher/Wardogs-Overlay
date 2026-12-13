@@ -265,6 +265,7 @@ inline const char* PoseNoteText(PoseNote note){
     constexpr const char* text[]={"not read","not wanted (range/team/life)","off screen","no skeleton setup yet","over the pose byte cap","header unread","header implausible","new header (bones next read)","no longer wanted","component transform bad","too few bones","reference pose","built","empty header, last pose held","empty header, from the old array","reference pose, last real pose held"};
     return text[static_cast<int>(note)];
 }
+struct VehicleModel;
 struct Player {
     std::uint64_t pawn{},state{},mesh{};
     Vector position{};
@@ -289,6 +290,11 @@ struct Player {
     // Root component's attach parent (root+0xF0) and, when that is a vehicle,
     // the vehicle's group (VehicleIndex): seated players draw head and spine only.
     std::uint64_t attachParent{},seatedIn{};
+    // Seat labels (2026-12-12): the hands field (PawnHandsOnControls; -1
+    // unread), the vehicle gun this player operates, and riding in the APC.
+    int hands=-1;
+    std::shared_ptr<const VehicleModel> operating;
+    bool inApc=false;
     // The motion reader meant to draw this player's skeleton this capture
     // (in range, on screen, alive), whether or not the pose was built.
     bool poseWanted=false;
@@ -361,7 +367,6 @@ inline Relation TeamRelation(const Player& a,const Player& b) {
 // A vehicle part read this capture (vehicle ESP, design 2026-12-11; see
 // core/Vehicles.h). points: the model's per-frame bones in world space, in
 // VehicleModel::read order; pointValid marks the ones read well.
-struct VehicleModel;
 struct VehicleView {
     std::uint64_t actor{},group{};
     bool gun=false;
@@ -369,6 +374,7 @@ struct VehicleView {
     std::shared_ptr<const VehicleModel> model;
     std::vector<Vector> points;std::vector<bool> pointValid;
     bool occupied=false,localInside=false;
+    std::shared_ptr<const std::string> label;              // the group's label (index thread), null until named
     std::uint64_t factionData{};std::uint32_t factionId{}; // the vehicle's own team (group's hull), 0 when unread
     Relation occupants=Relation::Unknown;                 // from the players inside: Enemy if any is
 };
