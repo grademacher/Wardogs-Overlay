@@ -1411,7 +1411,7 @@ static void DrawRadar(const Wardogs::Frame* frame,const Settings& opts,float wid
         }
         // Vehicle squares out to the radar's range (design 2026-12-13): near
         // hull views, then far hulls from the 10 Hz index; with the ESP off too.
-        if(opts.vehicles&&opts.vehicleRadar)for(const auto& b:Wardogs::Radar::VehicleBlipPositions(*frame,{opts.vehiclesEmpty,opts.vehiclesHideFriendly,opts.esp?double(opts.vehicleRange):0.})){
+        if(opts.vehicles&&opts.vehicleRadar)for(const auto& b:Wardogs::Radar::VehicleBlipPositions(*frame,{opts.vehiclesEmpty,opts.vehiclesHideFriendly})){
             double x{},y{};if(!projection.Project(b.position,x,y))continue;
             if(b.group==0xD00)++radarFarBlips; // the self-test frame's far blip
             const ImVec2 point{center.x+float(x)*plotRadius,center.y+float(y)*plotRadius};

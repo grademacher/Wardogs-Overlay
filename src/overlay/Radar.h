@@ -26,17 +26,17 @@ public:
         return std::isfinite(right)&&std::isfinite(down);
     }
 };
-// Vehicle squares (design 2026-12-13): hull views within Vehicle range
-// (metres; 0: no views, the ESP is off), then the hulls beyond it from the
-// index, all under the vehicle filters. Guns are never drawn.
-struct VehicleBlipFilter {bool showEmpty=false,hideFriendly=true;double vehicleRange=0;};
+// Vehicle squares (design 2026-12-13): the capture's hull views (within
+// Vehicle range), then every other hull from the index, all under the vehicle
+// filters. The capture decides near and far, one square per hull (review
+// 2026-12-13). Guns are never drawn.
+struct VehicleBlipFilter {bool showEmpty=false,hideFriendly=true;};
 struct RadarVehicle {std::uint64_t group{};Vector position{};};
 inline std::vector<RadarVehicle> VehicleBlipPositions(const Frame& frame,const VehicleBlipFilter& filter){
     std::vector<RadarVehicle> out;
     for(const auto& v:frame.vehicles){
         if(v.gun||!v.model||v.actor!=v.group)continue;
         if(!DrawVehicleGroup(v.occupied,filter.showEmpty,v.localInside,VehicleRelation(frame.local,v),filter.hideFriendly))continue;
-        if((v.world.translation-frame.local.position).Length()/100.>filter.vehicleRange)continue;
         out.push_back({v.group,v.world.translation});
     }
     for(const auto& b:frame.vehicleBlips){

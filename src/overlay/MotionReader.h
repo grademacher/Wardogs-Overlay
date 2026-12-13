@@ -74,7 +74,7 @@ class MotionReader {
     // Each player's seat at their last read (live 2026-12-13): a radar-only
     // player skipped this capture still occupies that vehicle.
     std::unordered_map<std::uint64_t,std::uint64_t> lastSeat_;
-    double blipRange_=0; // this capture's part range (cm): hulls beyond it are radar blips
+    std::unordered_set<std::uint64_t> viewedHulls_; // hull groups drawn as views this capture: the rest are radar blips
     // Per-capture scratch for ReadVehicles, kept to reuse their storage.
     std::unordered_map<std::uint64_t,const VehicleEntry*> seatHulls_;std::unordered_set<std::uint64_t> localGroups_,mannedBy_;
     struct VehicleRead {const VehicleEntry* entry;int buffer[2];};
@@ -408,7 +408,7 @@ public:
             if(rel==Relation::Enemy||(rel==Relation::Friendly&&crew==Relation::Unknown))crew=rel;
         }
         // Operators confirmed this capture (seated in the gun's vehicle or by the placed weapon).
-        auto& mannedBy=mannedBy_;mannedBy.clear();
+        auto& mannedBy=mannedBy_;mannedBy.clear();viewedHulls_.clear();
         if(frame.local.operating)mannedBy.insert(frame.local.pawn);
         for(const auto& p:frame.players)if(p.operating)mannedBy.insert(p.pawn);
         for(const auto& r:vehicleReads_){
@@ -431,14 +431,14 @@ public:
             v.localInside=localGroups.contains(e.group);
             if(auto h=hulls.find(e.group);h!=hulls.end()){v.factionData=h->second->factionData;v.factionId=h->second->factionId;v.label=h->second->label;}
             if(auto c=crews.find(e.group);c!=crews.end())v.occupants=c->second;
+            if(e.actor==e.group)viewedHulls_.insert(e.group);
             frame.vehicles.push_back(std::move(v));
         }
-        // Hulls beyond the part range (all of them at range 0, ESP off): radar
-        // blips from the index's 10 Hz position (design 2026-12-13). The same
-        // distance test as the part reads, so a hull is a view or a blip.
+        // Every other hull (beyond the part range, all of them at range 0 with
+        // the ESP off, or one whose read failed): a radar blip from the index's
+        // 10 Hz position (design 2026-12-13; review: one square per hull).
         for(const auto& e:vehicles.entries){
-            if(e.part!=VehiclePart::Hull||e.actor!=e.group||!e.positioned)continue;
-            if(blipRange_>0&&(e.position-frame.local.position).Length()<=blipRange_)continue;
+            if(e.part!=VehiclePart::Hull||e.actor!=e.group||!e.positioned||viewedHulls_.contains(e.group))continue;
             VehicleBlip b;b.group=e.group;b.position=e.position;b.occupied=occupied.contains(e.group);b.localInside=localGroups.contains(e.group);
             b.factionData=e.factionData;b.factionId=e.factionId;
             if(auto c=crews.find(e.group);c!=crews.end())b.occupants=c->second;
@@ -622,7 +622,7 @@ public:
         }
         // Vehicle parts in range: mesh world transform, the buffer index and
         // the model's few bones in both buffers (the index picks one).
-        vehicleReads_.clear();blipRange_=vehicleRange;
+        vehicleReads_.clear();
         if(vehicles&&vehicleRange>0)
             for(const auto& e:vehicles->entries){
                 if(!e.model||e.worldOffset<0||!e.positioned||(e.position-frame.local.position).Length()>vehicleRange)continue;

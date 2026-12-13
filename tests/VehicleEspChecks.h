@@ -512,6 +512,20 @@ inline void CaptureRadarBlipChecks(){
     rig.memory.Put(rig.seed.local.motion->root+Offsets::SceneAttachParent,std::uint64_t(0));
     Expect(VehicleRelation(far.local,Relation::Unknown,0,2)==Relation::Enemy&&VehicleRelation(far.local,Relation::Unknown,0,1)==Relation::Friendly
         &&VehicleRelation(far.local,Relation::Enemy,0,1)==Relation::Enemy,"CaptureBlips: team relation from a blip's crew and tag");
+    // Review 2026-12-13: exactly one square per hull. The view queue measures
+    // from the last capture's local position; walking 10 m away across the
+    // range edge must not give the hull both a view and a blip.
+    {   const auto root=rig.seed.local.motion->root;
+        capture(&index,1500); // hull 10 m away: a view, and the reader's last local position
+        rig.memory.Put(root+Offsets::SceneRelativeLocation,Vector{local.x-1000,local.y,local.z}); // now 20 m away
+        const auto f=capture(&index,1500);
+        Expect(f.vehicles.size()+f.vehicleBlips.size()==1,"CaptureBlips: a hull crossing the range edge as you move is one square");
+        rig.memory.Put(root+Offsets::SceneRelativeLocation,local);capture(&index,1500);}
+    // A near hull whose transform read fails is a blip at its index position, not gone.
+    {   Transform bad;bad.rotation.w=0;rig.memory.Put(hull.mesh+Offsets::ProjectileWorldTransform,bad); // zero rotation: invalid
+        const auto f=capture(&index,100000);
+        Expect(f.vehicles.empty()&&f.vehicleBlips.size()==1,"CaptureBlips: a near hull whose read fails stays as a blip");
+        rig.memory.Put(hull.mesh+Offsets::ProjectileWorldTransform,world);}
     // A far vehicle whose only occupant is radar-only (read every 3rd capture)
     // stays occupied, with that player's team, on every capture.
     {   OptimizationTests::MotionRig tiered(3,base);tiered.reader.radarOnlyTiering=true;
@@ -545,22 +559,22 @@ inline void RadarVehicleChecks(){
         VehicleBlip b;b.group=group;b.position=at;b.occupied=occupied;b.occupants=crew;b.factionId=team;b.localInside=localInside;return b;};
     Frame f;f.valid=true;f.local.factionId=1;
     f.vehicles={view(0xA0,{10000,0,0},true,Relation::Enemy),  // near enemy, 100 m
-                view(0xA1,{40000,0,0},true,Relation::Enemy)}; // a view past the 300 m range: dropped
+                view(0xA1,{40000,0,0},true,Relation::Enemy)}; // the capture decides near and far: drawn as given
     f.vehicleBlips={blip(0xB0,{50000,0,0},true,Relation::Enemy,2),  // far enemy
                     blip(0xB1,{60000,0,0},false,Relation::Unknown,2), // far empty enemy
                     blip(0xB2,{70000,0,0},true,Relation::Friendly,1), // far friendly
                     blip(0xB3,{80000,0,0},true,Relation::Unknown,1,true)}; // your own vehicle
     auto groups=[](const std::vector<Radar::RadarVehicle>& out){std::vector<std::uint64_t> g;for(const auto& r:out)g.push_back(r.group);return g;};
-    {   const auto out=Radar::VehicleBlipPositions(f,{false,true,300});
-        Expect(groups(out)==std::vector<std::uint64_t>{0xA0,0xB0}&&Near(out[1].position,{50000,0,0}),"RadarBlips: near views in range plus far blips, filtered");}
-    Expect(groups(Radar::VehicleBlipPositions(f,{true,true,300}))==std::vector<std::uint64_t>{0xA0,0xB0,0xB1},"RadarBlips: Show empty vehicles adds the empty far hull");
-    Expect(groups(Radar::VehicleBlipPositions(f,{false,false,300}))==std::vector<std::uint64_t>{0xA0,0xB0,0xB2},"RadarBlips: friendly far hull shown with Hide friendly off");
+    {   const auto out=Radar::VehicleBlipPositions(f,{false,true});
+        Expect(groups(out)==std::vector<std::uint64_t>{0xA0,0xA1,0xB0}&&Near(out[2].position,{50000,0,0}),"RadarBlips: the capture's views plus far blips, filtered");}
+    Expect(groups(Radar::VehicleBlipPositions(f,{true,true}))==std::vector<std::uint64_t>{0xA0,0xA1,0xB0,0xB1},"RadarBlips: Show empty vehicles adds the empty far hull");
+    Expect(groups(Radar::VehicleBlipPositions(f,{false,false}))==std::vector<std::uint64_t>{0xA0,0xA1,0xB0,0xB2},"RadarBlips: friendly far hull shown with Hide friendly off");
     {   Frame gunOnly;gunOnly.valid=true;gunOnly.vehicles={view(0xC0,{1000,0,0},true,Relation::Enemy,true)};
-        Expect(Radar::VehicleBlipPositions(gunOnly,{true,false,300}).empty(),"RadarBlips: guns never blip");}
+        Expect(Radar::VehicleBlipPositions(gunOnly,{true,false}).empty(),"RadarBlips: guns never blip");}
     {   Frame edge;edge.valid=true;edge.vehicles={view(0xD0,{29990,0,0},true,Relation::Enemy)};
-        Expect(Radar::VehicleBlipPositions(edge,{false,true,300}).size()==1,"RadarBlips: a hull at the range edge blips once");}
+        Expect(Radar::VehicleBlipPositions(edge,{false,true}).size()==1,"RadarBlips: a hull at the range edge blips once");}
     {   Frame espOff=f;espOff.vehicles.clear();
-        Expect(groups(Radar::VehicleBlipPositions(espOff,{false,true,0}))==std::vector<std::uint64_t>{0xB0},"RadarBlips: ESP off draws the blips alone");}
+        Expect(groups(Radar::VehicleBlipPositions(espOff,{false,true}))==std::vector<std::uint64_t>{0xB0},"RadarBlips: ESP off draws the blips alone");}
     Expect(WantVehicleIndex(false,true,false,true)&&!WantVehicleIndex(false,true,false,false)&&!WantVehicleIndex(false,false,true,true)&&WantVehicleIndex(true,false,true,false)&&WantVehicleIndex(true,true,false,false),
         "VehicleWants: index with ESP off only for radar vehicles");
     Expect(VehiclePartRange(false,true,300)==0&&VehiclePartRange(true,true,300)==30000&&VehiclePartRange(true,false,300)==0,"VehicleWants: ESP off reads no parts");
