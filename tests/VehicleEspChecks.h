@@ -506,8 +506,31 @@ inline void CaptureSeatLabelChecks(){
         Expect(mortar.pivot==14&&mortar.muzzle==11&&mortar.throughLine,"gun line: mortar from its base through the bipod clamp, not the sight");
         const auto browning=BuildVehicleModel("SK_Browning_Mounted",{"root_J","vehicleWeapon_Pitch_J","Barrel","muzzleFlash"},{{0,0,0},{0,-9,50},{0,33,50},{0,95,50}},VehiclePart::Gun);
         Expect(browning.muzzle==3&&!browning.throughLine,"gun line: a gun with a muzzle joint keeps pivot to muzzle");
-        const auto [a,b]=GunLineEnds(mortar,{0,0,24},{66,0,134},MinGunLine);
-        Expect(Near(a,{66,0,134})&&std::abs((b-a).Length()-MinGunLine)<1e-6&&(b-a).z>0&&(b-a).x>0,"gun line: a through line starts at the clamp and runs on along the tube");
+        // The clamp sits ~20 cm in front of the tube: the tube points
+        // MortarTubeLift above base->clamp (fitted 2026-12-13 from the game's
+        // 290 m and 684 m range readings at base->clamp 64.2 and 33.4 deg).
+        Expect(std::abs(mortar.tubeLift-MortarTubeLift)<1e-9&&std::abs(MortarTubeLift-8.8)<1e-9,"gun line: the mortar's tube lies 8.8 deg above its clamp line");
+        {   constexpr double Pi=3.14159265358979323846;const double clampDeg=33.4,r=std::hypot(110.,66.);
+            const Vector base{0,0,24},clamp=base+Vector{r*std::cos(clampDeg*Pi/180),0,r*std::sin(clampDeg*Pi/180)};
+            const auto [a,b]=GunLineEnds(mortar,base,clamp,MinGunLine);
+            const Vector d=b-a;const double up=std::asin(d.z/d.Length())*180/Pi;
+            Expect(std::abs(up-(clampDeg+8.8))<1e-6&&std::abs(d.Length()-MinGunLine)<1e-6&&d.x>0,"gun line: the mortar's line points 8.8 deg above its clamp line");
+            Expect(std::abs((a-base).Length()-r)<1e-6&&std::abs(std::asin((a-base).z/r)*180/Pi-(clampDeg+8.8))<1e-6,"gun line: the mortar's line starts on the tube at the clamp's distance");}
+        Expect(cram.tubeLift==0,"gun line: only the bipod clamp lifts");
+        // Aim by a joint's own axis (survey 2026-12-13, guns aimed up): the
+        // C-RAM's pitch joint +X is the barrel (60 deg up while the joints'
+        // line read 51; its barrel joint turns with it); the Talon SAM's
+        // launcher joint +X is its tube.
+        Expect(cram.aimBone==3&&Near(cram.aimAxis,{1,0,0}),"gun line: C-RAM aims by its barrel joint's +X");
+        const auto talon=BuildVehicleModel("SK_Mistral_Anti_Aircraft",{"root_J","base_J","missileLauncher_J"},{{0,0,-45},{0,0,28},{-24,0,155}},VehiclePart::Gun);
+        Expect(talon.aimBone==2&&Near(talon.aimAxis,{1,0,0})&&talon.muzzle==2&&talon.throughLine,"gun line: Talon SAM aims along its launcher joint's +X from that joint");
+        Expect(mortar.aimBone<0&&browning.aimBone<0,"gun line: mortar and Browning keep their joint-to-joint lines");
+        {   Transform bone;bone.rotation={0,-std::sin(0.5),0,std::cos(0.5)}; // 57.3 deg pitch up about +Y
+            Transform world;world.translation={100,0,0};
+            const Vector d=AimDirection(world,bone,{1,0,0});
+            Expect(std::abs(d.Length()-1)<1e-9&&std::abs(d.z-std::sin(1.0))<1e-6&&std::abs(d.x-std::cos(1.0))<1e-6,"gun line: a joint axis turned into the world");
+            const auto [e,f]=GunLineEndsAimed({5,5,5},d,MinGunLine);
+            Expect(Near(e,{5,5,5})&&std::abs((f-e).Length()-MinGunLine)<1e-6&&(f-e).z>0,"gun line: an aimed line runs from its start along the axis");}
         const auto [c,d]=GunLineEnds(browning,{0,0,0},{50,0,0},MinGunLine);
         Expect(Near(c,{0,0,0})&&Near(d,{50,0,0}),"gun line: pivot to muzzle lines are drawn as read");}
     // A placed weapon's label anchor: its pivot when read, else the mesh origin.

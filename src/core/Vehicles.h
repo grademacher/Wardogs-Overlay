@@ -154,11 +154,19 @@ struct VehicleModel {
     std::vector<int> wheels;       // wheel spin joints (hulls)
     int pivot=-1,muzzle=-1;        // gun line (guns)
     bool throughLine=false;        // the line starts at the muzzle joint and runs on along pivot->muzzle (a barrel or tube joint, not its end)
+    double tubeLift=0;             // degrees the tube points above pivot->muzzle (a clamp off the tube's axis: MortarTubeLift)
+    int aimBone=-1;                // >=0: the line runs from this joint (the muzzle) along its own aimAxis, not pivot->muzzle
+    Vector aimAxis{};              // in the joint's frame (survey 2026-12-13: the C-RAM's joint line sat ~9 deg below its barrel)
     double aim=0;                  // >0: no muzzle; the line runs this far (cm) along the mesh's +X from the pivot (rocket pods)
     std::vector<int> read;         // bones read per frame: wheels, then pivot and muzzle
     Vector lo{},hi{};              // reference-pose bounds (component space): the hull box
 };
 inline constexpr double PodAimLength=400; // cm
+// The mortar and Stingray tube points this far above base->bipod clamp, the
+// clamp ~20 cm in front of the tube. Fitted 2026-12-13 from the game's range
+// readout (290 m and 684 m at base->clamp 64.2 and 33.4 deg) with the shell
+// flight model (ShellGravity, ShellDrag): both within 2 m.
+inline constexpr double MortarTubeLift=8.8;
 // Hulls draw wheels and a box (a hull's own muzzle sockets, exhausts on the
 // tank hull, are not a gun); guns draw a line from pivot to muzzle.
 inline VehicleModel BuildVehicleModel(std::string_view asset,const std::vector<std::string>& names,const std::vector<Vector>& reference,VehiclePart part){
@@ -183,9 +191,16 @@ inline VehicleModel BuildVehicleModel(std::string_view asset,const std::vector<s
         // the tube's bipod clamp (mortar, Stingray; survey 2026-12-13): the
         // line runs on along the barrel from that joint.
         if(m.muzzle<0&&m.pivot>=0){
-            int on=first("barrel");if(on<0)on=first("bipod");
+            const int barrel=first("barrel");int on=barrel;if(on<0)on=first("bipod");
             if(on>=0&&on!=m.pivot){m.muzzle=on;m.throughLine=true;}
+            // A barrel joint's +X is the barrel (C-RAM, survey 2026-12-13);
+            // the bipod clamp sits off the tube's axis, so no axis there.
+            if(on==barrel&&on>=0&&on!=m.pivot){m.aimBone=on;m.aimAxis={1,0,0};}
+            else if(on>=0&&on!=m.pivot)m.tubeLift=MortarTubeLift;
         }
+        // A launcher joint (Talon SAM: root, base, launcher; no pitch joint):
+        // its +X is the tube, the line runs from it.
+        if(m.muzzle<0)if(const int tube=first("launcher");tube>=0&&tube!=m.pivot){m.muzzle=tube;m.throughLine=true;m.aimBone=tube;m.aimAxis={1,0,0};}
         // No muzzle joint: the bone farthest from the pivot ends the line.
         if(m.muzzle<0&&m.pivot>=0&&reference.size()==names.size()){
             double farthest=0;
@@ -249,8 +264,27 @@ inline Vector ExtendGunLine(Vector start,Vector end,double minLength){
 inline std::pair<Vector,Vector> GunLineEnds(const VehicleModel& m,Vector pivot,Vector muzzle,double length){
     if(!m.throughLine)return {pivot,muzzle};
     const Vector d=muzzle-pivot;const double n=d.Length();
+    // A tube above the pivot->clamp line (mortar): turned up by tubeLift in
+    // its vertical plane; the line starts on the tube, as far out as the clamp.
+    if(m.tubeLift!=0&&n>0){
+        const double flat=std::hypot(d.x,d.y);
+        if(flat>0){
+            const double up=std::atan2(d.z,flat)+m.tubeLift*3.14159265358979323846/180;
+            const Vector t{d.x/flat*std::cos(up),d.y/flat*std::cos(up),std::sin(up)};
+            return {pivot+t*n,pivot+t*(n+length)};
+        }
+    }
     return {muzzle,n>0?muzzle+d*(length/n):muzzle};
 }
+// A joint's axis (its own frame) as a world direction of unit length; zero
+// when the transforms are unusable.
+inline Vector AimDirection(const Transform& world,const Transform& bone,Vector axis){
+    const Vector o=world.Apply(bone.translation),d=world.Apply(bone.Apply(axis*100))-o;
+    const double n=d.Length();
+    return n>0&&std::isfinite(n)?d*(1/n):Vector{};
+}
+// An aimed gun line: from start along a unit direction, length cm.
+inline std::pair<Vector,Vector> GunLineEndsAimed(Vector start,Vector direction,double length){return {start,start+direction*length};}
 // Which weapon label a player shows (design 2026-12-12): the gun they
 // operate; none while driving (hands on the controls, seated) or riding the
 // APC; else their held item. Unread or unknown hands keep the held item.

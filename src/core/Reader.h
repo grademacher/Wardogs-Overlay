@@ -375,6 +375,7 @@ struct VehicleView {
     std::shared_ptr<const VehicleModel> model;
     std::vector<Vector> points;std::vector<bool> pointValid;
     bool occupied=false,localInside=false;
+    Vector aim{};bool aimValid=false; // guns aimed by a joint's axis (model aimBone): the world direction this capture
     bool manned=false; // a gun someone operates this capture: its line draws only then (Garrett 2026-12-13)
     std::shared_ptr<const std::string> label;              // the group's label (index thread), null until named
     std::uint64_t factionData{};std::uint32_t factionId{}; // the vehicle's own team (group's hull), 0 when unread

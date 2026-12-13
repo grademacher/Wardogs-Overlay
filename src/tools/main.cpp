@@ -5626,7 +5626,7 @@ static int DumpVehiclesMode(int argc,char** argv){
     // share a layout, so later actors reuse the probe's mesh offset.
     struct TypeInfo {int attempts{},count{};std::optional<MeshProbe> mesh;bool candidate{},logged{},late{};};
     std::unordered_map<std::uint64_t,TypeInfo> types;
-    struct Vehicle {std::uint64_t type{},root{},mesh{},asset{};std::vector<Wardogs::Transform> baseline;std::vector<Wardogs::BoneMotion> motion;
+    struct Vehicle {std::uint64_t type{},root{},mesh{},asset{};std::vector<Wardogs::Transform> baseline,latest;std::vector<Wardogs::BoneMotion> motion;
         int reads{},good{},unusable{};std::string why;double topSpeed{},maxGap{},lastT{-1};Wardogs::Vector lastPos{};};
     std::unordered_map<std::uint64_t,Vehicle> vehicles;
     std::unordered_map<std::uint64_t,MeshProbe> skeletons; // per skeletal asset
@@ -5709,6 +5709,27 @@ static int DumpVehiclesMode(int argc,char** argv){
             Log("vehicle-axes: '%s' model '%s' actor 0x%llX | mesh +X (%.2f,%.2f,%.2f) +Y (%.2f,%.2f,%.2f) +Z (%.2f,%.2f,%.2f)",name.c_str(),v.asset?names.Get(v.asset).c_str():"?",
                 static_cast<unsigned long long>(actor),x.x/100,x.y/100,x.z/100,y.x/100,y.y/100,y.z/100,z.x/100,z.y/100,z.z/100);
         }
+        // Gun joints that turned (survey 2026-12-13): each one's axes in the
+        // mesh at the last read, and the direction to its parent, so the
+        // barrel's own axis can be told apart from a line between two joints
+        // that sit off the barrel's center (the C-RAM's pointed ~8 deg low).
+        if(sk!=skeletons.end()&&v.latest.size()==sk->second.parents.size())
+            for(int i=0;i<int(v.latest.size());++i){
+                // Joints that turned, and the gun joints whatever they did (a gun
+                // held at one aim for the whole run, mortar calibration 2026-12-13).
+                const bool gunJoint=i<int(bones.size())&&(Wardogs::ContainsNoCase(bones[i],"pitch")||Wardogs::ContainsNoCase(bones[i],"barrel")
+                    ||Wardogs::ContainsNoCase(bones[i],"bipod")||Wardogs::ContainsNoCase(bones[i],"mortar_")||Wardogs::ContainsNoCase(bones[i],"launcher"));
+                if(!gunJoint&&!(i<int(v.motion.size())&&v.motion[i].turnDeg>5))continue;
+                const auto& b=v.latest[i];
+                const auto x=b.Apply({100,0,0})-b.translation,y=b.Apply({0,100,0})-b.translation,z=b.Apply({0,0,100})-b.translation;
+                const int parent=sk->second.parents[i];
+                Wardogs::Vector toParent{};
+                if(parent>=0&&parent<int(v.latest.size())){const auto d=b.translation-v.latest[parent].translation;const double n=d.Length();if(n>0.5)toParent=d*(1/n);}
+                Log("vehicle-gun-axes: '%s' '%s' at (%.0f,%.0f,%.0f) +X (%.2f,%.2f,%.2f) +Y (%.2f,%.2f,%.2f) +Z (%.2f,%.2f,%.2f) | from parent '%s' (%.2f,%.2f,%.2f)",
+                    v.asset?names.Get(v.asset).c_str():"?",i<int(bones.size())?bones[i].c_str():"?",b.translation.x,b.translation.y,b.translation.z,
+                    x.x/100,x.y/100,x.z/100,y.x/100,y.y/100,y.z/100,z.x/100,z.y/100,z.z/100,
+                    parent>=0&&parent<int(bones.size())?bones[parent].c_str():"-",toParent.x,toParent.y,toParent.z);
+            }
         if(v.baseline.size()==1||(sk!=skeletons.end()&&sk->second.bones<=3))
             for(std::size_t i=0;i<v.baseline.size();++i){const auto& b=v.baseline[i];const auto f=b.Apply({100,0,0})-b.translation;
                 Log("vehicle-axes:   bone %zu '%s' at (%.0f,%.0f,%.0f) +X (%.2f,%.2f,%.2f)",i,i<bones.size()?bones[i].c_str():"?",b.translation.x,b.translation.y,b.translation.z,f.x/100,f.y/100,f.z/100);}
@@ -5967,6 +5988,7 @@ static int DumpVehiclesMode(int argc,char** argv){
                 if(unusable==int(pose.size())){v.why="no usable bone transform";continue;}
                 ++v.good;
                 if(v.baseline.empty())v.baseline=pose;
+                v.latest=pose;
                 Wardogs::AccumulateBoneMotion(v.baseline,pose,v.motion);
             }
         }

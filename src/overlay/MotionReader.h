@@ -422,7 +422,8 @@ public:
             v.points.assign(bones.size(),{});v.pointValid.assign(bones.size(),false);
             if(k>=0)for(std::size_t i=0;i<bones.size();++i){
                 Transform t{};
-                if(Read(e.buffers[k].data+std::uint64_t(bones[i])*sizeof(Transform),t)){Vector p{};if(VehiclePoint(v.world,t,p)){v.points[i]=p;v.pointValid[i]=true;}}
+                if(Read(e.buffers[k].data+std::uint64_t(bones[i])*sizeof(Transform),t)){Vector p{};if(VehiclePoint(v.world,t,p)){v.points[i]=p;v.pointValid[i]=true;
+                    if(bones[i]==e.model->aimBone){v.aim=AimDirection(v.world,t,e.model->aimAxis);v.aimValid=v.aim.Length()>0.5;}}}
             }
             v.occupied=occupied.contains(e.group);
             v.manned=v.gun&&e.operatorPawn&&mannedBy.contains(e.operatorPawn);

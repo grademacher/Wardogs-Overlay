@@ -1169,7 +1169,8 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
                 // The line only while someone operates the gun (Garrett 2026-12-13).
                 if(!v.manned){}
                 else if(m.pivot>=0&&m.muzzle>=0&&v.pointValid.size()>=at+2&&v.pointValid[at]&&v.pointValid[at+1]){
-                    auto [start,end]=Wardogs::GunLineEnds(m,v.points[at],v.points[at+1],Wardogs::MinGunLine);
+                    auto [start,end]=v.aimValid?Wardogs::GunLineEndsAimed(v.points[at+1],v.aim,Wardogs::MinGunLine)
+                                               :Wardogs::GunLineEnds(m,v.points[at],v.points[at+1],Wardogs::MinGunLine);
                     // One gun piece across both sides (Little Bird miniguns): its line on the hull's centerline.
                     if(const auto hull=hulls.find(v.group);m.centerLine&&hull!=hulls.end()){start=Wardogs::CenterOnHull(*hull->second,start);end=Wardogs::CenterOnHull(*hull->second,end);}
                     if(v.actor!=v.group)end=Wardogs::ExtendGunLine(start,end,Wardogs::MinGunLine); // on a vehicle: past its body
