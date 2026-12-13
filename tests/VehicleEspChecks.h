@@ -484,6 +484,11 @@ inline void CaptureSeatLabelChecks(){
         // Per vehicle, for the live check of the hands field (2026-12-13).
         const auto byVehicle=SeatsByVehicle(players);
         Expect(byVehicle.size()==2&&byVehicle.at(1)=="gun 0 1 ?"&&byVehicle.at(2)=="1","seats by vehicle: gun, hands, unread");}
+    // Gun lines on a vehicle reach past its body (Garrett 2026-12-13: a
+    // Little Bird minigun's line was hard to see in the air).
+    Expect(Near(ExtendGunLine({0,0,0},{50,0,0},MinGunLine),{MinGunLine,0,0}),"gun line: a short line is extended along its direction");
+    Expect(Near(ExtendGunLine({0,0,0},{0,900,0},MinGunLine),{0,900,0}),"gun line: a long line is kept");
+    Expect(Near(ExtendGunLine({5,5,5},{5,5,5},MinGunLine),{5,5,5}),"gun line: a zero-length line stays");
     // A placed weapon's label anchor: its pivot when read, else the mesh origin.
     {   VehicleView v;v.world.translation={10,20,30};
         v.model=std::make_shared<const VehicleModel>(BuildVehicleModel("SK_STN_05",{"a","muzzle"},{{0,0,0},{50,0,0}},VehiclePart::Gun));

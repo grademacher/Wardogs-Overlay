@@ -367,6 +367,9 @@ static void Worker() {
             struct Seen {Wardogs::ProjectileKind kind{};double first{},lastPrediction{-1};Wardogs::Vector last{},predicted{};bool hasPrediction{};double secondsLeft{};};
             std::unordered_map<std::uint64_t,Seen> seenProjectiles;
             std::uint64_t seatWorld=0;double seatLevelAt=Seconds(),lastSeatReport=Seconds();std::set<std::pair<std::uint64_t,int>> seatHandsLogged;
+            // Each seated player's hands value and since when (live 2026-12-13:
+            // does it flip, or read 0 for passengers?); changes logged, capped per level.
+            struct SeatHands {std::uint64_t group{};int hands{-1};double since{};};std::unordered_map<std::uint64_t,SeatHands> seatHands;int seatChangesLogged=0;
             while(running){
                 const auto trigger=readChannel.WaitTrigger(.1);
                 if(!trigger){if(!housekeeping())break;continue;}
@@ -401,7 +404,7 @@ static void Worker() {
                 // 15 s, and each new (vehicle, hands) pair for the first 10
                 // minutes of a level (live check of the hands field).
                 if(frame.valid&&opts.esp&&opts.weapon){
-                    if(frame.world!=seatWorld){seatWorld=frame.world;seatLevelAt=Seconds();seatHandsLogged.clear();}
+                    if(frame.world!=seatWorld){seatWorld=frame.world;seatLevelAt=Seconds();seatHandsLogged.clear();seatHands.clear();seatChangesLogged=0;}
                     std::shared_ptr<const Wardogs::VehicleIndex> index=vehicles;
                     auto labelOf=[&](std::uint64_t group){
                         if(index)for(const auto& e:index->entries)if(e.actor==group&&e.label)return *e.label;
@@ -409,6 +412,16 @@ static void Worker() {
                     if(Seconds()-seatLevelAt<600)for(const auto& p:frame.players)
                         if(p.seatedIn&&p.hands>=0&&seatHandsLogged.insert({p.seatedIn,p.hands}).second)
                             Log("Seats: hands %d in '%s'",p.hands,labelOf(p.seatedIn).c_str());
+                    for(const auto& p:frame.players){
+                        if(!p.seatedIn||p.hands<0)continue;
+                        auto& s=seatHands[p.pawn];const double now=Seconds();
+                        if(s.group==p.seatedIn&&s.hands!=p.hands&&seatChangesLogged<400){
+                            ++seatChangesLogged;
+                            Log("Seats: pawn %llx in '%s' hands %d -> %d after %.2f s",static_cast<unsigned long long>(p.pawn),labelOf(p.seatedIn).c_str(),s.hands,p.hands,now-s.since);
+                        }
+                        if(s.group!=p.seatedIn||s.hands!=p.hands)s={p.seatedIn,p.hands,now};
+                    }
+                    if(seatHands.size()>256)seatHands.clear();
                     if(Seconds()-lastSeatReport>=15){
                         lastSeatReport=Seconds();
                         const auto c=Wardogs::CountSeats(frame.players);
@@ -1136,11 +1149,12 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
                     auto start=v.points[at],end=v.points[at+1];
                     // One gun piece across both sides (Little Bird miniguns): its line on the hull's centerline.
                     if(const auto hull=hulls.find(v.group);m.centerLine&&hull!=hulls.end()){start=Wardogs::CenterOnHull(*hull->second,start);end=Wardogs::CenterOnHull(*hull->second,end);}
+                    if(v.actor!=v.group)end=Wardogs::ExtendGunLine(start,end,Wardogs::MinGunLine); // on a vehicle: past its body
                     line(start,end,2.5f*scale);dot(end,2.5f*scale);}
                 else if(m.aim>0&&v.pointValid.size()>=at+1&&v.pointValid[at]){ // rocket pods: along the mesh's facing, on the hull's centerline
                     const auto hull=hulls.find(v.group);
                     const auto start=hull!=hulls.end()?Wardogs::CenterOnHull(*hull->second,v.points[at]):v.points[at];
-                    const auto end=Wardogs::AimEnd(v.world,start,m.aim);
+                    const auto end=Wardogs::AimEnd(v.world,start,std::max(m.aim,Wardogs::MinGunLine));
                     line(start,end,2.5f*scale);dot(end,2.5f*scale);}
                 // A gun with no hull (placed weapons) carries its own label,
                 // whether or not its line drew this frame.
@@ -1303,6 +1317,11 @@ static void LogNearbyRadar(const Wardogs::Frame* frame,const Wardogs::RawHistory
             p.hasBones?1:0,int(std::count(p.boneValid.begin(),p.boneValid.end(),true)),Wardogs::PoseNoteText(note),fresh?"":" (not in the newest read)",
             p.motion&&p.motion->poseOffset>=0?"yes":"no",p.motion?unsigned(std::max(p.motion->poseOffset,0)):0u,p.motion&&p.motion->hasReference?1:0,
             static_cast<unsigned long long>(p.pawn));
+        if(p.seatedIn||p.operating){
+            const auto rule=Wardogs::ChooseSeatLabel(p.operating!=nullptr,p.seatedIn!=0,p.hands,p.inApc);
+            Log("    seat %llx | hands %d | in APC %d | operating '%s' | held '%s' | label %s",static_cast<unsigned long long>(p.seatedIn),p.hands,p.inApc?1:0,
+                p.operating?p.operating->gunLabel.c_str():"",p.weapon.c_str(),rule==Wardogs::SeatLabel::Gun?"gun":rule==Wardogs::SeatLabel::None?"none":"held");
+        }
     }
 }
 static void DrawRadar(const Wardogs::Frame* frame,const Settings& opts,float width,float height){

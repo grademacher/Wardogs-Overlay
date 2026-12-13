@@ -229,6 +229,13 @@ inline Vector AimEnd(const Transform& world,Vector pivot,double length){
     const Vector d=x-o;const double n=d.Length();
     return n>0?pivot+d*(length/n):pivot;
 }
+// A vehicle gun's line runs at least this far from its pivot, past the body
+// (Garrett 2026-12-13: short lines were hard to see on a flying Little Bird).
+inline constexpr double MinGunLine=600;
+inline Vector ExtendGunLine(Vector start,Vector end,double minLength){
+    const Vector d=end-start;const double n=d.Length();
+    return n>0&&n<minLength?start+d*(minLength/n):end;
+}
 // Which weapon label a player shows (design 2026-12-12): the gun they
 // operate; none while driving (hands on the controls, seated) or riding the
 // APC; else their held item. Unread or unknown hands keep the held item.
