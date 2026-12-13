@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <climits>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -53,9 +54,90 @@ inline std::string VehicleLabel(std::string_view asset){
     std::string out(asset);std::replace(out.begin(),out.end(),'_',' ');
     return out;
 }
+// Clear names (design 2026-12-12, firing-range seat probes): bodies, and the
+// guns gunners and placed-weapon operators show. Matched on the exact asset
+// name, case ignored; looked up on the index thread only.
+namespace VehicleNames {
+inline constexpr bool EqualNoCase(std::string_view a,std::string_view b){
+    if(a.size()!=b.size())return false;
+    for(std::size_t i=0;i<a.size();++i){
+        const char x=a[i]>='A'&&a[i]<='Z'?char(a[i]-'A'+'a'):a[i],y=b[i]>='A'&&b[i]<='Z'?char(b[i]-'A'+'a'):b[i];
+        if(x!=y)return false;
+    }
+    return true;
+}
+// In priority order: when one player owns several guns, or a body's variant
+// suffix has a choice, the first row wins.
+struct Gun {std::string_view asset,label;};
+inline constexpr std::array<Gun,15> guns{{
+    {"SK_Deployable_Mortar","L81 Mortar"},{"SK_Phalanx_CIWS","C-RAM"},{"SK_Mistral_Anti_Aircraft","Talon SAM"},{"SK_STN_05","Stingray"},
+    {"SK_TNK_02_Turret","Howitzer"},{"SK_TNK_01_Turret","Cannon"},{"SK_TNK_04_Turret","Cannon"},{"SK_TNK_03_Turret","AA cannon"},
+    {"SK_Helicopter_Turret","30mm"},{"SKM_ROT_02_MisslePods_01a","Rockets"},{"SKM_ROT_03_MissilePods_01a","Rockets"},
+    {"SK_Littlebird_Turrets","Minigun"},{"_PassengerGun_","Minigun"}, // any *_PassengerGun_* (Humvee, Lakota door guns)
+    {"SK_M249_Mounted","M249"},{"SK_Browning_Mounted","Browning"}}};
+inline constexpr std::size_t PassengerGunRow=12;
+// Bodies; variants: gun labels appended in parentheses for armed versions
+// that share the body. The tank base is named by its turret.
+struct Body {std::string_view asset,name;std::array<std::string_view,2> variants;};
+inline constexpr std::array<Body,16> bodies{{
+    {"SK_WHL_01","Quad",{}},{"SK_WHL_06","Buggy",{}},{"SK_WHL_08_Default","Jeep",{}},{"SK_WHL_08_MG","Jeep (Browning)",{}},
+    {"SK_WHL_02_SUV","SUV",{}},{"SK_WHL_02_Pickup","Pickup",{}},{"SK_Humvee","Humvee",{"M249","Minigun"}},
+    {"SK_WHL_07","Ural",{}},{"SK_WHL_07_Battle","Ural Defender",{"M249",""}},{"SK_TNK_02","SPH-2",{}},
+    {"SK_TNK_Base","",{}},{"SK_TNK_04","T-72B3",{}},{"SK_ROT_03","MH-6",{"Minigun","Rockets"}},
+    {"SK_ROT_04","Lakota",{"Minigun",""}},{"SK_ROT_02","Havoc",{}},{"SK_SPW_Base","APC",{}}}};
+struct Turret {std::string_view asset,name;};
+inline constexpr std::array<Turret,2> tankBase{{{"SK_TNK_03_Turret","Gepard"},{"SK_TNK_01_Turret","L2A6"}}};
+inline constexpr bool Unique(){
+    for(std::size_t i=0;i<guns.size();++i)for(std::size_t j=i+1;j<guns.size();++j)if(EqualNoCase(guns[i].asset,guns[j].asset))return false;
+    for(std::size_t i=0;i<bodies.size();++i)for(std::size_t j=i+1;j<bodies.size();++j)if(EqualNoCase(bodies[i].asset,bodies[j].asset))return false;
+    return true;
+}
+static_assert(Unique(),"vehicle name tables: an asset is listed twice");
+static_assert(guns[PassengerGunRow].asset=="_PassengerGun_");
+}
+// The gun's row in the priority order, INT_MAX when unknown.
+inline int GunOrder(std::string_view asset){
+    for(std::size_t i=0;i<VehicleNames::guns.size();++i)
+        if(i==VehicleNames::PassengerGunRow?ContainsNoCase(asset,VehicleNames::guns[i].asset):VehicleNames::EqualNoCase(asset,VehicleNames::guns[i].asset))return int(i);
+    return INT_MAX;
+}
+// What a gunner or operator of this gun shows; empty when unknown.
+inline std::string_view GunLabel(std::string_view asset){
+    const int row=GunOrder(asset);
+    return row==INT_MAX?std::string_view{}:VehicleNames::guns[std::size_t(row)].label;
+}
+// A hull's label: its body's name, the tank base by its turret, and armed
+// variants with their gun; unknown bodies keep the code label.
+inline std::string HullLabel(std::string_view body,const std::vector<std::string_view>& guns){
+    const auto it=std::find_if(VehicleNames::bodies.begin(),VehicleNames::bodies.end(),[&](const auto& b){return VehicleNames::EqualNoCase(b.asset,body);});
+    if(it==VehicleNames::bodies.end())return VehicleLabel(body);
+    if(it->name.empty()){
+        for(const auto& t:VehicleNames::tankBase)
+            for(const auto g:guns)if(VehicleNames::EqualNoCase(g,t.asset))return std::string(t.name);
+        return VehicleLabel(body);
+    }
+    std::string out(it->name);
+    int best=INT_MAX;std::string_view suffix;
+    for(const auto g:guns){
+        const auto label=GunLabel(g);
+        if(label.empty()||std::find(it->variants.begin(),it->variants.end(),label)==it->variants.end())continue;
+        if(const int order=GunOrder(g);order<best){best=order;suffix=label;}
+    }
+    if(!suffix.empty()){out+=" (";out+=suffix;out+=')';}
+    return out;
+}
+// In either table: models missing from both are logged once.
+inline bool VehicleNamed(std::string_view asset){
+    return !GunLabel(asset).empty()||std::any_of(VehicleNames::bodies.begin(),VehicleNames::bodies.end(),[&](const auto& b){return VehicleNames::EqualNoCase(b.asset,asset);});
+}
+// The APC (B_SPW_C): enclosed, so its riders show no weapon label.
+inline bool IsApcType(std::string_view className){return className.starts_with("B_SPW_");}
 // What is drawn of one model, picked once from its bone table.
 struct VehicleModel {
     std::string label;
+    std::string asset;             // the model's asset name (SK_...)
+    std::string gunLabel;          // guns: the gunner's label (table name, else label)
+    bool centerLine=false;         // guns: draw the line on the hull's centerline (one gun piece across both sides)
     int bones{};
     std::vector<int> wheels;       // wheel spin joints (hulls)
     int pivot=-1,muzzle=-1;        // gun line (guns)
@@ -67,7 +149,13 @@ inline constexpr double PodAimLength=400; // cm
 // Hulls draw wheels and a box (a hull's own muzzle sockets, exhausts on the
 // tank hull, are not a gun); guns draw a line from pivot to muzzle.
 inline VehicleModel BuildVehicleModel(std::string_view asset,const std::vector<std::string>& names,const std::vector<Vector>& reference,VehiclePart part){
-    VehicleModel m;m.label=VehicleLabel(asset);m.bones=int(names.size());
+    VehicleModel m;m.label=VehicleLabel(asset);m.asset=asset;m.bones=int(names.size());
+    if(part==VehiclePart::Gun){
+        const auto named=GunLabel(asset);
+        m.gunLabel=named.empty()?m.label:std::string(named);
+        // Both Little Bird miniguns are one gun piece (2026-12-12): one line, centered.
+        m.centerLine=VehicleNames::EqualNoCase(asset,"SK_Littlebird_Turrets");
+    }
     auto first=[&](std::string_view word){
         for(int i=0;i<int(names.size());++i)if(ContainsNoCase(names[i],word))return i;
         return -1;};

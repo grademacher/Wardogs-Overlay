@@ -3,6 +3,8 @@
 // frame (wheels, hull box, gun line), seat groups and the vehicle index.
 #include "../src/core/Vehicles.h"
 #include <algorithm>
+#include <climits>
+#include <utility>
 #include <cmath>
 #include <cstring>
 #include <iostream>
@@ -79,6 +81,39 @@ inline void VehicleEspChecks(){
     Expect(VehicleLabel("SK_M249_Mounted")=="M249 Mounted","label: SK_M249_Mounted");
     Expect(VehicleLabel("Humvee")=="Humvee","label: no prefix");
     Expect(VehicleLabel("")=="Vehicle","label: unnamed");
+
+    // Names (design 2026-12-12): every probed model, fallbacks, variants.
+    {   const std::pair<const char*,const char*> guns[]={{"SK_M249_Mounted","M249"},{"SK_Browning_Mounted","Browning"},
+            {"SK_WHL_05_PassengerGun_01b","Minigun"},{"SK_ROT_04_PassengerGun_01a","Minigun"},{"SK_ROT_04_PassengerGun_01b","Minigun"},
+            {"SK_Littlebird_Turrets","Minigun"},{"SKM_ROT_03_MissilePods_01a","Rockets"},{"SKM_ROT_02_MisslePods_01a","Rockets"},
+            {"SK_Helicopter_Turret","30mm"},{"SK_TNK_01_Turret","Cannon"},{"SK_TNK_04_Turret","Cannon"},{"SK_TNK_03_Turret","AA cannon"},
+            {"SK_TNK_02_Turret","Howitzer"},{"SK_Deployable_Mortar","L81 Mortar"},{"SK_Phalanx_CIWS","C-RAM"},
+            {"SK_Mistral_Anti_Aircraft","Talon SAM"},{"SK_STN_05","Stingray"}};
+        for(auto [a,l]:guns)Expect(GunLabel(a)==l,a);
+        Expect(GunLabel("sk_m249_mounted")=="M249","gun name: case");
+        Expect(GunLabel("SK_M249_Mounted_02").empty()&&GunLabel("").empty(),"gun name: unknown is empty");
+        Expect(GunOrder("SK_Deployable_Mortar")<GunOrder("SK_M249_Mounted")&&GunOrder("SK_X")==INT_MAX,"gun order");
+        const std::pair<const char*,const char*> bodies[]={{"SK_WHL_01","Quad"},{"SK_WHL_06","Buggy"},{"SK_WHL_08_Default","Jeep"},
+            {"SK_WHL_08_MG","Jeep (Browning)"},{"SK_WHL_02_SUV","SUV"},{"SK_WHL_02_Pickup","Pickup"},{"SK_Humvee","Humvee"},
+            {"SK_WHL_07","Ural"},{"SK_WHL_07_Battle","Ural Defender"},{"SK_TNK_02","SPH-2"},{"SK_TNK_04","T-72B3"},
+            {"SK_ROT_03","MH-6"},{"SK_ROT_04","Lakota"},{"SK_ROT_02","Havoc"},{"SK_SPW_Base","APC"}};
+        for(auto [b,l]:bodies)Expect(HullLabel(b,{})==l,b);
+        Expect(HullLabel("SK_Humvee",{"SK_M249_Mounted"})=="Humvee (M249)","hull: Humvee M249");
+        Expect(HullLabel("SK_Humvee",{"SK_WHL_05_PassengerGun_01b"})=="Humvee (Minigun)","hull: Humvee minigun");
+        Expect(HullLabel("SK_WHL_07_Battle",{"SK_M249_Mounted","SK_M249_Mounted"})=="Ural Defender (M249)","hull: Ural Defender M249");
+        Expect(HullLabel("SK_ROT_03",{"SKM_ROT_03_MissilePods_01a"})=="MH-6 (Rockets)","hull: MH-6 rockets");
+        Expect(HullLabel("SK_ROT_03",{"SK_M249_Mounted","SK_Littlebird_Turrets"})=="MH-6 (Minigun)","hull: only listed variant guns");
+        Expect(HullLabel("SK_ROT_04",{"SK_ROT_04_PassengerGun_01b","SK_ROT_04_PassengerGun_01a"})=="Lakota (Minigun)","hull: Lakota door guns");
+        Expect(HullLabel("SK_TNK_02",{"SK_TNK_02_Turret","SK_M249_Mounted"})=="SPH-2","hull: tanks carry no suffix");
+        Expect(HullLabel("SK_TNK_Base",{"SK_TNK_03_Turret"})=="Gepard"&&HullLabel("SK_TNK_Base",{"SK_M249_Mounted","SK_TNK_01_Turret"})=="L2A6","hull: base by turret");
+        Expect(HullLabel("SK_TNK_Base",{})=="TNK Base","hull: base without a known turret falls back");
+        Expect(HullLabel("SK_WHL_09",{"SK_M249_Mounted"})=="WHL 09","hull: unknown body falls back");
+        Expect(VehicleNamed("SK_Humvee")&&VehicleNamed("SK_STN_05")&&!VehicleNamed("SK_WHL_09"),"named models");
+        Expect(IsApcType("B_SPW_C")&&!IsApcType("B_TNK_01_C"),"APC type");
+        const auto lb=BuildVehicleModel("SK_Littlebird_Turrets",{"a","muzzle"},{{0,0,0},{50,0,0}},VehiclePart::Gun);
+        Expect(lb.centerLine&&lb.gunLabel=="Minigun"&&lb.asset=="SK_Littlebird_Turrets","model: little bird miniguns centered");
+        const auto odd=BuildVehicleModel("SK_Odd_Gun",{"a","b"},{{0,0,0},{50,0,0}},VehiclePart::Gun);
+        Expect(!odd.centerLine&&odd.gunLabel=="Odd Gun","model: unknown gun keeps the code label");}
 
     // Model frames from the 2026-12-11 bone tables.
     {   const std::vector<std::string> names{"rootTurret_J","turretYaw_Attach","turretPitch_Attach","muzzleFlash_01_Socket","turretBarrel_01_Attach"};
