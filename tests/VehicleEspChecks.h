@@ -2,6 +2,7 @@
 // Vehicle ESP (design 2026-12-11): which types are vehicles, each model's
 // frame (wheels, hull box, gun line), seat groups and the vehicle index.
 #include "../src/core/Vehicles.h"
+#include "../src/overlay/Radar.h"
 #include <algorithm>
 #include <climits>
 #include <utility>
@@ -532,6 +533,38 @@ inline void CaptureRadarBlipChecks(){
         }
         Expect(skipped&&allOccupied&&allEnemy,"CaptureBlips: radar-only crew keeps a far vehicle occupied");}
     std::cout<<"PASS: capture emits radar blips for far hulls from the index, no reads\n";
+}
+// What the radar draws (design 2026-12-13): near hull views within Vehicle
+// range, then the far blips, under the same filters; and when the vehicle
+// index and part reads are wanted.
+inline void RadarVehicleChecks(){
+    const auto model=std::make_shared<const VehicleModel>(BuildVehicleModel("SK_WHL_01",{"root_J","frontRWheelSpin_J"},{{0,0,0},{100,50,30}},VehiclePart::Hull));
+    auto view=[&](std::uint64_t group,Vector at,bool occupied,Relation crew,bool gun=false){
+        VehicleView v;v.actor=gun?group+1:group;v.group=group;v.gun=gun;v.model=model;v.world.translation=at;v.occupied=occupied;v.occupants=crew;return v;};
+    auto blip=[](std::uint64_t group,Vector at,bool occupied,Relation crew,std::uint32_t team,bool localInside=false){
+        VehicleBlip b;b.group=group;b.position=at;b.occupied=occupied;b.occupants=crew;b.factionId=team;b.localInside=localInside;return b;};
+    Frame f;f.valid=true;f.local.factionId=1;
+    f.vehicles={view(0xA0,{10000,0,0},true,Relation::Enemy),  // near enemy, 100 m
+                view(0xA1,{40000,0,0},true,Relation::Enemy)}; // a view past the 300 m range: dropped
+    f.vehicleBlips={blip(0xB0,{50000,0,0},true,Relation::Enemy,2),  // far enemy
+                    blip(0xB1,{60000,0,0},false,Relation::Unknown,2), // far empty enemy
+                    blip(0xB2,{70000,0,0},true,Relation::Friendly,1), // far friendly
+                    blip(0xB3,{80000,0,0},true,Relation::Unknown,1,true)}; // your own vehicle
+    auto groups=[](const std::vector<Radar::RadarVehicle>& out){std::vector<std::uint64_t> g;for(const auto& r:out)g.push_back(r.group);return g;};
+    {   const auto out=Radar::VehicleBlipPositions(f,{false,true,300});
+        Expect(groups(out)==std::vector<std::uint64_t>{0xA0,0xB0}&&Near(out[1].position,{50000,0,0}),"RadarBlips: near views in range plus far blips, filtered");}
+    Expect(groups(Radar::VehicleBlipPositions(f,{true,true,300}))==std::vector<std::uint64_t>{0xA0,0xB0,0xB1},"RadarBlips: Show empty vehicles adds the empty far hull");
+    Expect(groups(Radar::VehicleBlipPositions(f,{false,false,300}))==std::vector<std::uint64_t>{0xA0,0xB0,0xB2},"RadarBlips: friendly far hull shown with Hide friendly off");
+    {   Frame gunOnly;gunOnly.valid=true;gunOnly.vehicles={view(0xC0,{1000,0,0},true,Relation::Enemy,true)};
+        Expect(Radar::VehicleBlipPositions(gunOnly,{true,false,300}).empty(),"RadarBlips: guns never blip");}
+    {   Frame edge;edge.valid=true;edge.vehicles={view(0xD0,{29990,0,0},true,Relation::Enemy)};
+        Expect(Radar::VehicleBlipPositions(edge,{false,true,300}).size()==1,"RadarBlips: a hull at the range edge blips once");}
+    {   Frame espOff=f;espOff.vehicles.clear();
+        Expect(groups(Radar::VehicleBlipPositions(espOff,{false,true,0}))==std::vector<std::uint64_t>{0xB0},"RadarBlips: ESP off draws the blips alone");}
+    Expect(WantVehicleIndex(false,true,false,true)&&!WantVehicleIndex(false,true,false,false)&&!WantVehicleIndex(false,false,true,true)&&WantVehicleIndex(true,false,true,false)&&WantVehicleIndex(true,true,false,false),
+        "VehicleWants: index with ESP off only for radar vehicles");
+    Expect(VehiclePartRange(false,true,300)==0&&VehiclePartRange(true,true,300)==30000&&VehiclePartRange(true,false,300)==0,"VehicleWants: ESP off reads no parts");
+    std::cout<<"PASS: radar draws near views and far blips under the vehicle filters; vehicle wants\n";
 }
 // Seat labels (design 2026-12-12): operated guns, the hands field (read only
 // for players seated last capture, in the batch), placed weapons, the APC.

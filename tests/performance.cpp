@@ -81,7 +81,7 @@ int main(){
         OptimizationTests::RawTests::RawHistoryChecks();OptimizationTests::RawTests::ReadChannelChecks();OptimizationTests::RawTests::ScreenJumpsChecks();OptimizationTests::RawTests::SmoothingChecks();OptimizationTests::RawTests::WorldJumpsChecks();OptimizationTests::RawTests::StepFillChecks();
         OptimizationTests::ProjectileTests::NameMissRetryChecks();OptimizationTests::ProjectileTests::ProjectileIndexChecks();OptimizationTests::ProjectileTests::CaptureProjectileChecks();OptimizationTests::ProjectileTests::ShellTrackerChecks();
         OptimizationTests::VehicleTests::VehicleSurveyChecks();
-        OptimizationTests::VehicleEspTests::VehicleEspChecks();OptimizationTests::VehicleEspTests::CaptureVehicleChecks();OptimizationTests::VehicleEspTests::CaptureSeatLabelChecks();OptimizationTests::VehicleEspTests::CaptureRadarBlipChecks();
+        OptimizationTests::VehicleEspTests::VehicleEspChecks();OptimizationTests::VehicleEspTests::CaptureVehicleChecks();OptimizationTests::VehicleEspTests::CaptureSeatLabelChecks();OptimizationTests::VehicleEspTests::CaptureRadarBlipChecks();OptimizationTests::VehicleEspTests::RadarVehicleChecks();
         std::cout<<"PASS: all checks\n";
         return 0;
     }catch(const std::exception& e){std::cerr<<"FAIL: "<<e.what()<<"\n";return 1;}

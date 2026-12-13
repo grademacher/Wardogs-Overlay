@@ -221,6 +221,11 @@ inline VehicleModel BuildVehicleModel(std::string_view asset,const std::vector<s
     }
     return m;
 }
+// When the vehicle index runs and the capture gets it (seats), and how far
+// vehicle parts are read per frame (design 2026-12-13): radar vehicles need
+// the index with the ESP off too; parts are read only for the ESP.
+inline bool WantVehicleIndex(bool esp,bool vehicles,bool weapon,bool vehicleRadar){return (esp&&(vehicles||weapon))||(vehicles&&vehicleRadar);}
+inline double VehiclePartRange(bool esp,bool vehicles,int rangeMetres){return esp&&vehicles?rangeMetres*100.:0.;}
 // Box corners: bit 0 picks x hi, bit 1 y hi, bit 2 z hi.
 inline std::array<Vector,8> HullCorners(const Transform& world,Vector lo,Vector hi){
     std::array<Vector,8> out{};
