@@ -71,6 +71,8 @@ class MotionReader {
     // Seat labels: pawns seated in the previous capture (their hands field is
     // queued in this one) and the pawns queued this capture.
     std::unordered_set<std::uint64_t> seatedLast_,handsQueued_;
+    // Per-capture scratch for ReadVehicles, kept to reuse their storage.
+    std::unordered_map<std::uint64_t,const VehicleEntry*> seatHulls_;std::unordered_set<std::uint64_t> localGroups_;
     struct VehicleRead {const VehicleEntry* entry;int buffer[2];};
     std::vector<VehicleRead> vehicleReads_;
     std::vector<Transform> transforms_;
@@ -343,7 +345,7 @@ public:
         ownersToRead_.clear();
         if(attachOwners_.size()>512)attachOwners_.clear();
         std::unordered_set<std::uint64_t> asked,occupied;
-        std::unordered_map<std::uint64_t,const VehicleEntry*> hulls; // group -> the entry that is the group
+        auto& hulls=seatHulls_;hulls.clear(); // group -> the entry that is the group
         for(const auto& e:vehicles.entries)if(e.actor==e.group)hulls[e.group]=&e;
         // A gun's owner counts only while its operator is seated in the gun's
         // vehicle, or stands by a placed weapon (review 2026-12-12: a stale
@@ -381,7 +383,7 @@ public:
         for(const auto& p:frame.players)if(p.seatedIn)seatedLast_.insert(p.pawn);
         // Operated guns (placed weapons have no indexed seat): the gun's group
         // is occupied, its crew is the operator, and the local player's is theirs.
-        std::unordered_set<std::uint64_t> localGroups;
+        auto& localGroups=localGroups_;localGroups.clear();
         if(frame.local.seatedIn)localGroups.insert(frame.local.seatedIn);
         if(frame.local.operating)localGroups.insert(vehicles.gunGroupOf.at(frame.local.pawn));
         for(const auto& p:frame.players){

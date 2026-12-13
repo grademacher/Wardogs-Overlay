@@ -304,6 +304,33 @@ inline void VehicleEspChecks(){
         Expect(named,"labels only: group labels");
         indexer.drawing=true;indexer.Update(1,{0x1100,0x1200},reads);
         Expect(g.arrayReads>0,"labels only: drawing on reads the bone buffers again");}
+    // Deferred minors (review 2026-12-12).
+    {   FakeGame g;g.names={{0x7001,"B_TNK_01_C"},{0x7002,"WDVehicleWeapon"},{0x5001,"SK_TNK_Base"},{0x5002,"SK_TNK_09_Turret"},{0x5003,"SK_Odd_Gun"}};
+        g.bones={{0x5001,{"root_J"}},{0x5002,{"a","muzzle"}}}; // no bone table for SK_Odd_Gun: it never gets a model
+        g.Actor(0x1100,0x7001,0x2100,0x2100,Offsets::VehicleHullMesh,0x5001);
+        g.Actor(0x1200,0x7002,0x2200,0x3200,Offsets::VehicleGunMesh,0x5002);
+        g.pointers[0x2200+Offsets::SceneAttachParent]=0x2100;g.pointers[0x1200+Offsets::ActorOwner]=0x5000;
+        g.Actor(0x1300,0x7002,0x2300,0x3300,Offsets::VehicleGunMesh,0x5003);g.pointers[0x1300+Offsets::ActorOwner]=0x6000;
+        VehicleIndexer indexer;auto reads=g.Reads();
+        const std::vector<std::uint64_t> all{0x1100,0x1200,0x1300};
+        indexer.Update(1,all,reads);
+        // A hull whose name fell back (tank base with an unknown turret) is reported once.
+        auto unnamed=indexer.TakeUnnamed();
+        Expect(unnamed.size()==1&&unnamed[0].find("SK_TNK_Base")!=std::string::npos&&unnamed[0].find("SK_TNK_09_Turret")!=std::string::npos,"unnamed: tank base with an unknown turret reported");
+        indexer.Update(1,all,reads);
+        Expect(indexer.TakeUnnamed().empty(),"unnamed: reported once");
+        // An operated gun without a model is reported once.
+        auto modelless=indexer.TakeModelless();
+        Expect(modelless.size()==1&&modelless[0]==0x1300,"modelless: operated gun without a model reported");
+        indexer.Update(1,all,reads);
+        Expect(indexer.TakeModelless().empty(),"modelless: reported once");
+        // A gun missing from one list read drops its operator at once.
+        Expect(indexer.Index().operators.count(0x5000)==1,"stale: gunner before the missed read");
+        Expect(indexer.Update(1,{0x1100,0x1300},reads)&&indexer.Index().operators.count(0x5000)==0,"stale: a gun missing from the list read drops its operator");
+        Expect(indexer.Index().entries.size()==3,"stale: the gun itself is kept through one missed read");}
+    {   Expect(!HullNamed("SK_TNK_Base",{"SK_TNK_09_Turret"})&&HullNamed("SK_TNK_Base",{"SK_TNK_01_Turret"}),"hull named: tank base by its turret");
+        Expect(!HullNamed("SK_Humvee",{"SK_M249_Mounted_02"})&&HullNamed("SK_Humvee",{"SK_M249_Mounted"})&&HullNamed("SK_Humvee",{}),"hull named: an armed body with an unknown gun");
+        Expect(!HullNamed("SK_WHL_09",{})&&HullNamed("SK_TNK_02",{"SK_TNK_02_Turret"}),"hull named: unknown body; tank with its turret");}
 
     // Helicopter: the hull mesh field holds something without a model, the
     // root is the mesh (class not surveyed): the root wins.
@@ -448,6 +475,18 @@ inline void CaptureSeatLabelChecks(){
     Expect(ChooseSeatLabel(false,true,7,false)==SeatLabel::Held,"rule: an unknown hands value keeps the held item");
     Expect(ChooseSeatLabel(false,true,1,true)==SeatLabel::None,"rule: APC riders show nothing");
     Expect(ChooseSeatLabel(false,false,0,false)==SeatLabel::Held,"rule: on foot keeps the held item");
+    // Seat counts for the 15 s log: unread hands are their own bucket.
+    {   auto make=[](bool operating,std::uint64_t seat,int hands,bool apc){Player p;p.seatedIn=seat;p.hands=hands;p.inApc=apc;
+            if(operating)p.operating=std::make_shared<const VehicleModel>();return p;};
+        const std::vector<Player> players{make(true,1,0,false),make(false,1,0,false),make(false,1,1,false),make(false,1,-1,false),make(false,2,1,true),make(false,0,1,false)};
+        const auto c=CountSeats(players);
+        Expect(c.operating==1&&c.driving==1&&c.riding==1&&c.unread==1&&c.apc==1,"seat counts: unread hands are not riders");}
+    // A placed weapon's label anchor: its pivot when read, else the mesh origin.
+    {   VehicleView v;v.world.translation={10,20,30};
+        v.model=std::make_shared<const VehicleModel>(BuildVehicleModel("SK_STN_05",{"a","muzzle"},{{0,0,0},{50,0,0}},VehiclePart::Gun));
+        Expect(Near(PlacedLabelAnchor(v),{10,20,30}),"placed label: mesh origin when the pivot is unread");
+        v.points={{1,2,3},{4,5,6}};v.pointValid={true,false};
+        Expect(Near(PlacedLabelAnchor(v),{1,2,3}),"placed label: the pivot when read, even without a muzzle point");}
 
     constexpr std::uint64_t base=0x10000000;
     OptimizationTests::MotionRig rig(3,base);

@@ -4036,15 +4036,6 @@ static int ProbeWeaponMode(int argc,char** argv){
             char part[256];std::snprintf(part,sizeof(part),"%s'%s' on '%s' (%s, asset '%s')",level?" -> ":"",
                 typeOf(parent).c_str(),typeOf(owner).c_str(),level?"carrier":"seat",owner?assetOf(owner).c_str():"");
             chain+=part;
-            // Attach socket name candidates (FName ids just past the parent field).
-            if(false)for(std::uint64_t at=0x80;at<0x240;at+=4){
-                std::uint32_t id{};
-                if(!reader.Read(root+at,id)||!id)continue;
-                const auto name=reader.Name(id);
-                if(name.empty())continue;
-                char socket[160];std::snprintf(socket,sizeof(socket)," [+0x%llX '%s']",static_cast<unsigned long long>(at),name.c_str());
-                chain+=socket;
-            }
             root=owner?reader.Ptr(owner+O::ActorRootComponent):0;
         }
         Log("%s seat %016llX | %s",who,static_cast<unsigned long long>(p.pawn),chain.empty()?"on foot":chain.c_str());
@@ -4058,8 +4049,9 @@ static int ProbeWeaponMode(int argc,char** argv){
     const auto localRoot=frame.local.pawn?reader.Ptr(frame.local.pawn+O::ActorRootComponent):0;
     const auto seatPart=localRoot?reader.Ptr(localRoot+O::SceneAttachParent):0;
     const auto vehicle=seatPart?reader.Ptr(seatPart+O::ComponentOwner):0;
-    if(frame.local.pawn){std::uint32_t seat420{},w3f8{};reader.Read(frame.local.pawn+0x420,seat420);reader.Read(frame.local.pawn+0x3F8,w3f8);
-        Log("* hands: pawn+0x420 %u | +0x3F8 %u%s",seat420,w3f8,vehicle?"":" (on foot)");}
+    // Hands field (Offsets::PawnHandsOnControls): 0 on a vehicle's controls (driver, gunner), 1 otherwise.
+    if(frame.local.pawn){std::uint32_t hands{};const bool read=reader.Read(frame.local.pawn+O::PawnHandsOnControls,hands);
+        Log("* hands: %s%s",read?std::to_string(hands).c_str():"unread",vehicle?"":" (on foot)");}
     if(vehicle){
         Log("* vehicle %016llX '%s' asset '%s' owner %016llX | seat part %016llX '%s' | local controller %016llX",
             static_cast<unsigned long long>(vehicle),typeOf(vehicle).c_str(),assetOf(vehicle).c_str(),
@@ -4074,62 +4066,6 @@ static int ProbeWeaponMode(int argc,char** argv){
         Log("* possession: vehicle state %016llX | our pawn's state %016llX | controller's state %016llX | that state's pawn %016llX (%s)",
             static_cast<unsigned long long>(vehicleState),static_cast<unsigned long long>(stateFromPawn),static_cast<unsigned long long>(stateFromController),
             static_cast<unsigned long long>(pawnOfState),pawnOfState==vehicle?"= vehicle":pawnOfState==frame.local.pawn?"= our character":"other");
-        // Where the vehicle records our character: direct fields, and one hop
-        // through each pointer it holds (seat lists, seat components).
-        {
-            constexpr std::size_t span=0x1800,inner=0x400;
-            std::vector<std::uint64_t> slots(span/8);
-            auto chunked=[&](std::uint64_t at,std::vector<std::uint64_t>& out){bool any=false;
-                for(std::size_t k=0;k<out.size()*8;k+=0x200){const auto n=std::min<std::size_t>(0x200,out.size()*8-k);
-                    if(reader.ReadRaw(at+k,reinterpret_cast<char*>(out.data())+k,n))any=true;else std::fill_n(reinterpret_cast<char*>(out.data())+k,n,0);}
-                return any;};
-            if(chunked(vehicle,slots)){
-                const auto me=frame.local.pawn;
-                for(std::size_t i=0;i<slots.size();++i)if(slots[i]==me)Log("* holds us: vehicle+0x%llX",static_cast<unsigned long long>(i*8));
-                // Raw dumps for a driver/passenger diff (seat-*.bin in the working folder).
-                auto dump=[&](const char* file,std::uint64_t at,std::size_t bytes){
-                    std::vector<std::uint64_t> v(bytes/8);chunked(at,v);
-                    if(FILE* f=std::fopen(file,"wb")){std::fwrite(v.data(),1,bytes,f);std::fclose(f);}};
-                dump("seat-vehicle.bin",vehicle,0x1800);
-                dump("seat-pawn.bin",me,0x4000);
-                if(const auto mr=reader.Ptr(me+O::ActorRootComponent))dump("seat-root.bin",mr,0x400);
-                {   // Seat candidates from the quad driver/passenger diff (2026-12-12).
-                    std::uint32_t seat420{},w3f8{},w6d0{};reader.Read(me+0x420,seat420);reader.Read(me+0x3F8,w3f8);reader.Read(me+0x6D0,w6d0);
-                    const auto p3e8=reader.Ptr(me+0x3E8),p6c0=reader.Ptr(me+0x6C0),v720=reader.Ptr(vehicle+0x720);
-                    Log("* seat fields: pawn+0x420 %u | +0x3F8 %u | +0x6D0 %u | +0x3E8 %016llX '%s' (%s) | +0x6C0 %016llX '%s' | vehicle+0x720 %016llX '%s' (%s)",
-                        seat420,w3f8,w6d0,static_cast<unsigned long long>(p3e8),typeOf(p3e8).c_str(),nameOf(p3e8).c_str(),
-                        static_cast<unsigned long long>(p6c0),typeOf(p6c0).c_str(),static_cast<unsigned long long>(v720),typeOf(v720).c_str(),nameOf(v720).c_str());
-                }
-                // Weak pointers: the object's index (UObject+0x0C) then a serial.
-                std::int32_t myIndex{};reader.Read(me+0xC,myIndex);
-                Log("* our object index %d",myIndex);
-                auto words=[&](const std::vector<std::uint64_t>& v,std::size_t i){return std::pair<std::int32_t,std::int32_t>{std::int32_t(v[i]&0xFFFFFFFF),std::int32_t(v[i]>>32)};};
-                if(myIndex>0){
-                    for(std::size_t i=0;i<slots.size();++i){auto [a,b]=words(slots,i);
-                        if(a==myIndex)Log("* weak us: vehicle+0x%llX (serial %d)",static_cast<unsigned long long>(i*8),b);
-                        if(b==myIndex)Log("* weak us: vehicle+0x%llX",static_cast<unsigned long long>(i*8+4));}
-                    std::vector<std::uint64_t> in(inner/8);
-                    for(std::size_t i=0;i<slots.size();++i){
-                        const auto p=slots[i];
-                        if(!Wardogs::Pointer(p)||p==me||p==vehicle||!chunked(p,in))continue;
-                        for(std::size_t j=0;j<in.size();++j){auto [a,b]=words(in,j);
-                            if(a==myIndex||b==myIndex)Log("* weak us: vehicle+0x%llX -> %016llX '%s' +0x%llX",static_cast<unsigned long long>(i*8),
-                                static_cast<unsigned long long>(p),typeOf(p).c_str(),static_cast<unsigned long long>(j*8+(a==myIndex?0:4)));}
-                    }
-                }
-                std::vector<std::uint64_t> buffer(inner/8);
-                for(std::size_t i=0;i<slots.size();++i){
-                    const auto p=slots[i];
-                    if(!Wardogs::Pointer(p)||p==me||p==vehicle)continue;
-                    if(!chunked(p,buffer))continue;
-                    for(std::size_t j=0;j<buffer.size();++j)if(buffer[j]==me){
-                        const auto ty=typeOf(p);
-                        Log("* holds us: vehicle+0x%llX -> %016llX '%s' +0x%llX",static_cast<unsigned long long>(i*8),static_cast<unsigned long long>(p),
-                            ty.c_str(),static_cast<unsigned long long>(j*8));
-                    }
-                }
-            }
-        }
         const auto level=reader.Ptr(frame.world+O::WorldPersistentLevel);
         Wardogs::Array arr{};
         if(level&&reader.Read(level+O::LevelActors,arr)&&Wardogs::Pointer(arr.data)&&arr.count>0&&arr.count<100000){

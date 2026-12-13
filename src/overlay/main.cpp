@@ -411,14 +411,8 @@ static void Worker() {
                             Log("Seats: hands %d in '%s'",p.hands,labelOf(p.seatedIn).c_str());
                     if(Seconds()-lastSeatReport>=15){
                         lastSeatReport=Seconds();
-                        std::size_t operating=0,driving=0,riding=0,apc=0,unread=0;
-                        for(const auto& p:frame.players){
-                            if(p.operating){++operating;continue;}
-                            if(!p.seatedIn)continue;
-                            if(p.inApc)++apc;else if(p.hands==0)++driving;else ++riding;
-                            if(p.hands<0)++unread;
-                        }
-                        Log("Seats: operating %zu | driving %zu | riding %zu | in APC %zu | hands unread %zu",operating,driving,riding,apc,unread);
+                        const auto c=Wardogs::CountSeats(frame.players);
+                        Log("Seats: operating %zu | driving %zu | riding %zu | in APC %zu | hands unread %zu",c.operating,c.driving,c.riding,c.apc,c.unread);
                     }
                 }
                 if(frame.valid){
@@ -723,6 +717,8 @@ static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
             vehicles.drawing=opts.vehicles;
             const bool vehiclesChanged=vehicles.Update(world,actors,vehicleReads);
             for(const auto& name:vehicles.TakeUnmatched())Log("Vehicles: type '%s' looks like a vehicle but is not marked (survey it with --dump-vehicles)",name.c_str());
+            for(const auto& note:vehicles.TakeUnnamed())Log("Vehicles: no full name for %s",note.c_str());
+            for(const auto gun:vehicles.TakeModelless())Log("Vehicles: gun 0x%llX has an operator but no model (no gun label)",static_cast<unsigned long long>(gun));
             const auto& index=vehicles.Index();
             for(const auto& e:index.entries)if(e.model&&modelsLogged.insert(e.asset).second){
                 Log("Vehicles: %s model '%s' - %d bones, %zu wheels%s",e.part==Wardogs::VehiclePart::Hull?"hull":"gun",e.model->label.c_str(),e.model->bones,e.model->wheels.size(),e.model->aim>0?", aim line":e.model->pivot>=0?", gun line":"");
@@ -1131,20 +1127,21 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
                     auto start=v.points[at],end=v.points[at+1];
                     // One gun piece across both sides (Little Bird miniguns): its line on the hull's centerline.
                     if(const auto hull=hulls.find(v.group);m.centerLine&&hull!=hulls.end()){start=Wardogs::CenterOnHull(*hull->second,start);end=Wardogs::CenterOnHull(*hull->second,end);}
-                    line(start,end,2.5f*scale);dot(end,2.5f*scale);
-                    // A gun with no hull (placed weapons) carries its own label.
-                    if(opts.vehicleLabels&&v.actor==v.group){
-                        double x{},y{};
-                        if(projection.Project(start,x,y)){
-                            char label[96];std::snprintf(label,sizeof(label),"%s  %d m",v.label?v.label->c_str():m.gunLabel.c_str(),int(std::lround(meters)));
-                            ClearLabel(draw,{float(x),float(y)-labelSize-6.f*scale},label,fill,outline,labelSize,compact);
-                        }
-                    }}
+                    line(start,end,2.5f*scale);dot(end,2.5f*scale);}
                 else if(m.aim>0&&v.pointValid.size()>=at+1&&v.pointValid[at]){ // rocket pods: along the mesh's facing, on the hull's centerline
                     const auto hull=hulls.find(v.group);
                     const auto start=hull!=hulls.end()?Wardogs::CenterOnHull(*hull->second,v.points[at]):v.points[at];
                     const auto end=Wardogs::AimEnd(v.world,start,m.aim);
                     line(start,end,2.5f*scale);dot(end,2.5f*scale);}
+                // A gun with no hull (placed weapons) carries its own label,
+                // whether or not its line drew this frame.
+                if(opts.vehicleLabels&&v.actor==v.group){
+                    double x{},y{};
+                    if(projection.Project(Wardogs::PlacedLabelAnchor(v),x,y)){
+                        char label[96];std::snprintf(label,sizeof(label),"%s  %d m",v.label?v.label->c_str():m.gunLabel.c_str(),int(std::lround(meters)));
+                        ClearLabel(draw,{float(x),float(y)-labelSize-6.f*scale},label,fill,outline,labelSize,compact);
+                    }
+                }
                 continue;
             }
             const auto corners=Wardogs::HullCorners(v.world,m.lo,m.hi);

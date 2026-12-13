@@ -126,6 +126,17 @@ inline std::string HullLabel(std::string_view body,const std::vector<std::string
     if(!suffix.empty()){out+=" (";out+=suffix;out+=')';}
     return out;
 }
+// Whether HullLabel found a full name: a known body, the tank base with a
+// known turret, and every gun on it known (else the label fell back or may
+// miss a variant suffix, and is logged once).
+inline bool HullNamed(std::string_view body,const std::vector<std::string_view>& guns){
+    const auto it=std::find_if(VehicleNames::bodies.begin(),VehicleNames::bodies.end(),[&](const auto& b){return VehicleNames::EqualNoCase(b.asset,body);});
+    if(it==VehicleNames::bodies.end())return false;
+    for(const auto g:guns)if(GunLabel(g).empty())return false;
+    if(!it->name.empty())return true;
+    return std::any_of(VehicleNames::tankBase.begin(),VehicleNames::tankBase.end(),[&](const auto& t){
+        return std::any_of(guns.begin(),guns.end(),[&](std::string_view g){return VehicleNames::EqualNoCase(g,t.asset);});});
+}
 // In either table: models missing from both are logged once.
 inline bool VehicleNamed(std::string_view asset){
     return !GunLabel(asset).empty()||std::any_of(VehicleNames::bodies.begin(),VehicleNames::bodies.end(),[&](const auto& b){return VehicleNames::EqualNoCase(b.asset,asset);});
@@ -226,6 +237,27 @@ inline SeatLabel ChooseSeatLabel(bool operatesGun,bool seated,int hands,bool inA
     if(seated&&(hands==0||inApc))return SeatLabel::None;
     return SeatLabel::Held;
 }
+// What the seat rule decided, for the 15 s log. Unread hands are their own
+// bucket (they show the held item until read).
+struct SeatCounts {std::size_t operating{},driving{},riding{},apc{},unread{};};
+inline SeatCounts CountSeats(const std::vector<Player>& players){
+    SeatCounts c;
+    for(const auto& p:players){
+        if(p.operating){++c.operating;continue;}
+        if(!p.seatedIn)continue;
+        if(p.inApc)++c.apc;else if(p.hands==0)++c.driving;else if(p.hands<0)++c.unread;else ++c.riding;
+    }
+    return c;
+}
+// Where a placed weapon's name is drawn: its pivot when this capture read
+// it, else its mesh origin, so the name shows even without a gun line.
+inline Vector PlacedLabelAnchor(const VehicleView& v){
+    if(v.model&&v.model->pivot>=0){
+        const std::size_t at=v.model->wheels.size();
+        if(v.pointValid.size()>at&&v.pointValid[at])return v.points[at];
+    }
+    return v.world.translation;
+}
 // Seated players: head and spine only (Garrett 2026-12-11). Skeleton slots
 // 0-5 run head to pelvis.
 inline constexpr int SeatedEdges[5][2]={{0,1},{1,2},{2,3},{3,4},{4,5}};
@@ -306,6 +338,8 @@ public:
         std::unordered_set<std::uint64_t> present(actors.begin(),actors.end());
         for(auto it=index_.entries.begin();it!=index_.entries.end();){
             if(!present.contains(it->actor)){
+                // Kept through a short list read, but not as anyone's gun.
+                it->operatorPawn=0;
                 if(++it->missing>=MissingPasses){seen_.erase(it->actor);it=index_.entries.erase(it);changed=true;}else ++it;
                 continue;
             }
@@ -350,11 +384,15 @@ public:
         for(const auto a:actors)if(a&&!seen_.contains(a))out.push_back(a);
         return out;
     }
-    void Reset(){index_={};seen_.clear();types_.clear();apcTypes_.clear();models_.clear();modelTries_.clear();factionField_.clear();classNames_.clear();}
+    void Reset(){index_={};seen_.clear();types_.clear();apcTypes_.clear();unnamed_.clear();reportedUnnamed_.clear();modelless_.clear();reportedModelless_.clear();models_.clear();modelTries_.clear();factionField_.clear();classNames_.clear();}
     // The team field found for a type: offset, 0 while unknown or not found.
     std::uint64_t FactionField(std::uint64_t type) const {auto it=factionField_.find(type);return it==factionField_.end()?0:it->second.offset;}
     const VehicleIndex& Index() const {return index_;}
     std::vector<std::string> TakeUnmatched(){return std::exchange(unmatched_,{});}
+    // Hulls whose label fell back ("body [guns] -> label"), once per text; and
+    // guns with an operator but no model (no gun label possible), once per actor.
+    std::vector<std::string> TakeUnnamed(){return std::exchange(unnamed_,{});}
+    std::vector<std::uint64_t> TakeModelless(){return std::exchange(modelless_,{});}
 private:
     // Root, mesh, model, bone buffers and position of one part.
     bool Refresh(VehicleEntry& e,const VehicleReads& r){
@@ -471,7 +509,17 @@ private:
             if(e.part==VehiclePart::Hull&&apcTypes_.contains(e.type))index_.apcGroups.insert(e.actor);
             std::string text;
             if(e.group==e.actor&&e.model){
-                if(e.part==VehiclePart::Hull){auto it=guns.find(e.actor);text=HullLabel(e.model->asset,it==guns.end()?std::vector<std::string_view>{}:it->second);}
+                if(e.part==VehiclePart::Hull){
+                    auto it=guns.find(e.actor);
+                    const auto& list=it==guns.end()?std::vector<std::string_view>{}:it->second;
+                    text=HullLabel(e.model->asset,list);
+                    if(!HullNamed(e.model->asset,list)){
+                        std::string note=e.model->asset+" [";
+                        for(std::size_t i=0;i<list.size();++i){if(i)note+=", ";note+=list[i];}
+                        note+="] -> "+text;
+                        if(reportedUnnamed_.insert(note).second)unnamed_.push_back(std::move(note));
+                    }
+                }
                 else text=e.model->gunLabel;
             }
             if(text.empty()){changed|=e.label!=nullptr;e.label=nullptr;continue;}
@@ -485,7 +533,8 @@ private:
         std::unordered_map<std::uint64_t,std::shared_ptr<const VehicleModel>> operators;
         std::unordered_map<std::uint64_t,std::uint64_t> groups;std::unordered_map<std::uint64_t,int> order;
         for(const auto& e:index_.entries){
-            if(e.part!=VehiclePart::Gun||!e.operatorPawn||!e.model)continue;
+            if(e.part!=VehiclePart::Gun||!e.operatorPawn)continue;
+            if(!e.model){if(reportedModelless_.insert(e.actor).second)modelless_.push_back(e.actor);continue;}
             const int rank=GunOrder(e.model->asset);
             auto it=order.find(e.operatorPawn);
             if(it!=order.end()&&it->second<=rank)continue;
@@ -499,6 +548,8 @@ private:
     std::unordered_set<std::uint64_t> seen_;
     std::unordered_map<std::uint64_t,std::optional<VehiclePart>> types_;
     std::unordered_set<std::uint64_t> apcTypes_; // types named as the APC
+    std::vector<std::string> unnamed_;std::unordered_set<std::string> reportedUnnamed_;
+    std::vector<std::uint64_t> modelless_;std::unordered_set<std::uint64_t> reportedModelless_;
     std::unordered_map<std::uint64_t,std::shared_ptr<const VehicleModel>> models_;
     std::unordered_map<std::uint64_t,int> modelTries_;
     std::vector<std::string> unmatched_;
