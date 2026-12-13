@@ -295,6 +295,9 @@ public:
     static constexpr int MissingPasses=3; // a vehicle leaves after this many list reads without it
     static constexpr int ModelTries=10;   // skeleton reads per asset before giving up
     static constexpr int FactionTries=5;  // team field searches per type before giving up
+    // Off: labels only (Vehicles off, Current weapon on): no bone buffers and
+    // no team search, which only the vehicle drawing uses (review 2026-12-12).
+    bool drawing=true;
     // Feed the current actor list. Returns true when parts were added,
     // removed or regrouped, or a model arrived.
     bool Update(std::uint64_t world,const std::vector<std::uint64_t>& actors,const VehicleReads& r){
@@ -360,7 +363,7 @@ private:
         // A gun's operator: its owner is the operating player's pawn (seat
         // probes 2026-12-12), 0 when nobody operates it or the read fails.
         if(e.part==VehiclePart::Gun)e.operatorPawn=r.pointer(e.actor+Offsets::ActorOwner);
-        ReadFaction(e,r);
+        if(drawing)ReadFaction(e,r);
         // The part's mesh field; a hull's mesh may also be its root (it is on
         // wheeled vehicles and tanks; a class not surveyed, like the helicopter,
         // may keep something else in the field). The first with a model wins.
@@ -381,7 +384,7 @@ private:
             e.asset=asset;
             changed=model!=e.model;e.model=std::move(model);
         }
-        for(int k=0;k<2;++k){Array a{};if(r.array(e.mesh+(k?Offsets::ComponentTransformsBuffer1:Offsets::ComponentTransformsBuffer0),a))e.buffers[k]=a;}
+        if(drawing)for(int k=0;k<2;++k){Array a{};if(r.array(e.mesh+(k?Offsets::ComponentTransformsBuffer1:Offsets::ComponentTransformsBuffer0),a))e.buffers[k]=a;}
         Transform t{};
         if(const int offset=r.world(e.mesh,t);offset>=0&&t.Valid()){e.worldOffset=offset;e.position=t.translation;e.positioned=true;}
         return changed;

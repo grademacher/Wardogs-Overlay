@@ -709,14 +709,18 @@ static void ProjectileWorker(std::uint64_t base,std::stop_token stop){
                 ranges.push_back({e.actor+O::UObjectClass,8});ranges.push_back({e.actor+O::ActorRootComponent,8});
                 ranges.push_back({e.actor+(e.part==Wardogs::VehiclePart::Hull?O::VehicleHullMesh:O::VehicleGunMesh),8});
                 if(e.root&&e.root!=e.mesh)ranges.push_back({e.root+O::SkinnedAsset,8}); // a hull's other mesh candidate
-                if(const auto f=vehicles.FactionField(e.type))ranges.push_back({e.actor+f,8});
-                if(e.factionData)ranges.push_back({e.factionData+O::FactionTag,4});
-                if(e.mesh){ranges.push_back({e.mesh+O::SkinnedAsset,8});ranges.push_back({e.mesh+O::ComponentTransformsBuffer0,2*sizeof(Wardogs::Array)});
+                if(opts.vehicles){ // team and bone buffers: drawing only (labels-only mode skips them)
+                    if(const auto f=vehicles.FactionField(e.type))ranges.push_back({e.actor+f,8});
+                    if(e.factionData)ranges.push_back({e.factionData+O::FactionTag,4});
+                    if(e.mesh)ranges.push_back({e.mesh+O::ComponentTransformsBuffer0,2*sizeof(Wardogs::Array)});
+                }
+                if(e.mesh){ranges.push_back({e.mesh+O::SkinnedAsset,8});
                     ranges.push_back({e.mesh+std::uint64_t(e.worldOffset>=0?e.worldOffset:int(O::ProjectileWorldTransform)),sizeof(Wardogs::Transform)});}
                 if(e.part==Wardogs::VehiclePart::Gun&&e.root)ranges.push_back({e.root+O::SceneAttachParent,8});
                 if(e.part==Wardogs::VehiclePart::Gun)ranges.push_back({e.actor+O::ActorOwner,8}); // its operator
             }
             if(!ranges.empty())memory.Prefetch(ranges);
+            vehicles.drawing=opts.vehicles;
             const bool vehiclesChanged=vehicles.Update(world,actors,vehicleReads);
             for(const auto& name:vehicles.TakeUnmatched())Log("Vehicles: type '%s' looks like a vehicle but is not marked (survey it with --dump-vehicles)",name.c_str());
             const auto& index=vehicles.Index();

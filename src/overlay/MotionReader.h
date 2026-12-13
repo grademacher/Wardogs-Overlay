@@ -343,10 +343,23 @@ public:
         ownersToRead_.clear();
         if(attachOwners_.size()>512)attachOwners_.clear();
         std::unordered_set<std::uint64_t> asked,occupied;
+        std::unordered_map<std::uint64_t,const VehicleEntry*> hulls; // group -> the entry that is the group
+        for(const auto& e:vehicles.entries)if(e.actor==e.group)hulls[e.group]=&e;
+        // A gun's owner counts only while its operator is seated in the gun's
+        // vehicle, or stands by a placed weapon (review 2026-12-12: a stale
+        // owner must not label a player who left the gun).
+        constexpr double PlacedWeaponReach=300; // cm from the gun's mesh
+        auto operates=[&](const Player& p){
+            const auto g=vehicles.gunGroupOf.find(p.pawn);
+            if(!p.pawn||g==vehicles.gunGroupOf.end())return false;
+            const auto h=hulls.find(g->second);
+            if(h==hulls.end())return false;
+            if(h->second->part==VehiclePart::Hull)return p.seatedIn==g->second;
+            return h->second->positioned&&(p.position-h->second->position).Length()<=PlacedWeaponReach;
+        };
         std::unordered_map<std::uint64_t,Relation> crews; // group -> Enemy if any player inside is, else Friendly if any is
         auto seat=[&](Player& p){
             p.attachParent=0;p.seatedIn=0;p.hands=-1;p.inApc=false;p.operating=nullptr;
-            if(auto it=vehicles.operators.find(p.pawn);p.pawn&&it!=vehicles.operators.end())p.operating=it->second;
             if(!p.motion||!Read(p.motion->root+Offsets::SceneAttachParent,p.attachParent)||!Pointer(p.attachParent)){p.attachParent=0;return;}
             bool need=false;p.seatedIn=SeatGroup(p.attachParent,vehicles,attachOwners_,need);
             if(need&&asked.insert(p.attachParent).second)ownersToRead_.push_back(p.attachParent);
@@ -356,9 +369,10 @@ public:
             // Queued only for players seated last capture: no read outside the batch.
             if(std::uint32_t hands{};handsQueued_.contains(p.pawn)&&Read(p.pawn+Offsets::PawnHandsOnControls,hands))p.hands=int(std::min<std::uint32_t>(hands,0x7FFFFFFF));
         };
-        seat(frame.local);
+        auto operating=[&](Player& p){if(operates(p))if(const auto it=vehicles.operators.find(p.pawn);it!=vehicles.operators.end())p.operating=it->second;};
+        seat(frame.local);operating(frame.local);
         for(auto& p:frame.players){
-            seat(p);
+            seat(p);operating(p);
             if(!p.seatedIn)continue;
             const auto rel=TeamRelation(frame.local,p);auto& crew=crews[p.seatedIn];
             if(rel==Relation::Enemy||(rel==Relation::Friendly&&crew==Relation::Unknown))crew=rel;
@@ -369,20 +383,14 @@ public:
         // is occupied, its crew is the operator, and the local player's is theirs.
         std::unordered_set<std::uint64_t> localGroups;
         if(frame.local.seatedIn)localGroups.insert(frame.local.seatedIn);
-        if(!vehicles.gunGroupOf.empty()){
-            std::unordered_map<std::uint64_t,const Player*> byPawn;
-            for(const auto& p:frame.players)if(p.pawn)byPawn[p.pawn]=&p;
-            for(const auto& [pawn,group]:vehicles.gunGroupOf){
-                if(pawn==frame.local.pawn){localGroups.insert(group);continue;}
-                const auto it=byPawn.find(pawn);
-                if(it==byPawn.end())continue;
-                occupied.insert(group);
-                const auto rel=TeamRelation(frame.local,*it->second);auto& crew=crews[group];
-                if(rel==Relation::Enemy||(rel==Relation::Friendly&&crew==Relation::Unknown))crew=rel;
-            }
+        if(frame.local.operating)localGroups.insert(vehicles.gunGroupOf.at(frame.local.pawn));
+        for(const auto& p:frame.players){
+            if(!p.operating)continue;
+            const auto group=vehicles.gunGroupOf.at(p.pawn);
+            occupied.insert(group);
+            const auto rel=TeamRelation(frame.local,p);auto& crew=crews[group];
+            if(rel==Relation::Enemy||(rel==Relation::Friendly&&crew==Relation::Unknown))crew=rel;
         }
-        std::unordered_map<std::uint64_t,const VehicleEntry*> hulls; // group -> the entry that is the group
-        for(const auto& e:vehicles.entries)if(e.actor==e.group)hulls[e.group]=&e;
         for(const auto& r:vehicleReads_){
             const auto& e=*r.entry;
             VehicleView v;v.actor=e.actor;v.group=e.group;v.gun=e.part==VehiclePart::Gun;v.model=e.model;

@@ -26,7 +26,7 @@ struct FakeGame {
     std::map<std::uint64_t,std::vector<std::string>> bones;
     std::map<std::uint64_t,Vector> places;
     std::map<std::uint64_t,std::uint32_t> words;
-    int skeletonReads=0,rawReads=0;
+    int skeletonReads=0,rawReads=0,arrayReads=0;
     std::vector<std::vector<std::uint64_t>> prefetches; // address lists the indexer asked to batch
     VehicleReads Reads(){
         VehicleReads r;
@@ -40,7 +40,7 @@ struct FakeGame {
         r.world=[this](std::uint64_t component,Transform& t){
             auto it=places.find(component);if(it==places.end())return -1;
             t=Transform{};t.translation=it->second;return int(Offsets::ProjectileWorldTransform);};
-        r.array=[](std::uint64_t,Array& out){out={0x9000,4,4};return true;};
+        r.array=[this](std::uint64_t,Array& out){++arrayReads;out={0x9000,4,4};return true;};
         r.u32=[this](std::uint64_t a){auto it=words.find(a);return it==words.end()?0u:it->second;};
         r.raw=[this](std::uint64_t a,void* out,std::size_t n){
             ++rawReads;std::memset(out,0,n);
@@ -287,6 +287,23 @@ inline void VehicleEspChecks(){
         Expect(indexer.Update(1,actors,reads),"operators: leaving the gun changes the index");
         Expect(indexer.Index().operators.empty()&&indexer.Index().gunGroupOf.empty(),"operators: cleared when the gunner leaves");
         Expect(!indexer.Update(1,actors,reads),"operators: no change reported when nothing changed");}
+    // Labels only (Vehicles off, Current weapon on; review 2026-12-12): no bone
+    // buffers and no team search, but models, positions, labels and operators.
+    {   FakeGame g;g.names={{0x7001,"WDWheeledVehiclePawn"},{0x7002,"WDVehicleWeapon"},{0x5001,"SK_Humvee"},{0x5002,"SK_M249_Mounted"}};
+        g.bones={{0x5001,{"root_J"}},{0x5002,{"a","muzzle"}}};
+        g.Actor(0x1100,0x7001,0x2100,0x2100,Offsets::VehicleHullMesh,0x5001);
+        g.Actor(0x1200,0x7002,0x2200,0x3200,Offsets::VehicleGunMesh,0x5002);
+        g.pointers[0x2200+Offsets::SceneAttachParent]=0x2100;g.pointers[0x1200+Offsets::ActorOwner]=0x5000;
+        VehicleIndexer indexer;indexer.drawing=false;auto reads=g.Reads();
+        indexer.Update(1,{0x1100,0x1200},reads);
+        const auto& index=indexer.Index();
+        Expect(g.arrayReads==0&&g.rawReads==0,"labels only: no bone buffers, no team search");
+        Expect(index.entries.size()==2&&index.entries[0].positioned&&index.entries[1].positioned,"labels only: positions read");
+        Expect(index.operators.count(0x5000)==1,"labels only: operators read");
+        bool named=false;for(const auto& e:index.entries)if(e.label&&*e.label=="Humvee (M249)")named=true;
+        Expect(named,"labels only: group labels");
+        indexer.drawing=true;indexer.Update(1,{0x1100,0x1200},reads);
+        Expect(g.arrayReads>0,"labels only: drawing on reads the bone buffers again");}
 
     // Helicopter: the hull mesh field holds something without a model, the
     // root is the mesh (class not surveyed): the root wins.
@@ -447,7 +464,10 @@ inline void CaptureSeatLabelChecks(){
         return e;};
     const std::uint64_t humvee=0x81000000,m249=0x85000000,mortar=0x86000000,cram=0x87000000;
     index.entries={part(humvee,humvee,VehiclePart::Hull,"SK_Humvee",1000),part(m249,humvee,VehiclePart::Gun,"SK_M249_Mounted",1000),
-        part(mortar,mortar,VehiclePart::Gun,"SK_Deployable_Mortar",500),part(cram,cram,VehiclePart::Gun,"SK_Phalanx_CIWS",700)};
+        part(mortar,mortar,VehiclePart::Gun,"SK_Deployable_Mortar",150),part(cram,cram,VehiclePart::Gun,"SK_Phalanx_CIWS",700)};
+    // Placed weapons sit next to their operator (the C-RAM by player 2).
+    auto place=[&](VehicleEntry& e,Vector at){e.position=at;Transform world;world.translation=at;rig.memory.Put(e.mesh+Offsets::ProjectileWorldTransform,world);};
+    place(index.entries[3],{ps[2].position.x+100,ps[2].position.y,ps[2].position.z});
     index.entries[0].label=std::make_shared<const std::string>("Humvee (M249)");
     index.entries[2].label=std::make_shared<const std::string>("L81 Mortar");
     index.entries[3].label=std::make_shared<const std::string>("C-RAM");
@@ -484,6 +504,18 @@ inline void CaptureSeatLabelChecks(){
     const auto second=capture(&index,100000);
     Expect(rig.Queued(ps[0].pawn+Offsets::PawnHandsOnControls)&&find(second,ps[0].pawn)->hands==0,"SeatLabels: hands read once seated");
     Expect(!rig.Queued(ps[2].pawn+Offsets::PawnHandsOnControls),"SeatLabels: hands not queued for players not seated");
+    // A stale owner (review 2026-12-12): the gun counts only when its operator
+    // is seated in the gun's vehicle, or stands by a placed weapon.
+    {   rig.memory.Put(ps[1].motion->root+Offsets::SceneAttachParent,std::uint64_t(0));
+        const auto f=capture(&index,100000);
+        Expect(!find(f,ps[1].pawn)->operating,"SeatLabels: an owner off the vehicle is not its gunner");
+        rig.memory.Put(ps[1].motion->root+Offsets::SceneAttachParent,index.entries[0].mesh);}
+    {   VehicleIndex far=index;place(far.entries[3],{ps[2].position.x+5000,ps[2].position.y,ps[2].position.z});
+        const auto f=capture(&far,100000);
+        Expect(!find(f,ps[2].pawn)->operating,"SeatLabels: an owner away from a placed weapon is not its operator");
+        const auto v=view(f,cram);
+        Expect(!v||!v->occupied,"SeatLabels: a placed weapon whose owner walked away is not occupied");
+        place(index.entries[3],{ps[2].position.x+100,ps[2].position.y,ps[2].position.z});}
     {   VehicleIndex apc=index;apc.apcGroups.insert(humvee);
         const auto f=capture(&apc,100000);
         Expect(find(f,ps[0].pawn)->inApc,"SeatLabels: riders of the APC group");}
