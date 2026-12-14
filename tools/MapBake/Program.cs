@@ -1,0 +1,170 @@
+﻿// MapBake: feasibility spike commands for reading Wardogs' installed packages.
+// Spike only. Reads the game install folder; never writes to it.
+using System.Text;
+using CUE4Parse.UE4.Versions;
+
+namespace MapBake;
+
+internal static class Program
+{
+    private static int Main(string[] args)
+    {
+        var opts = ParseArgs(args);
+        if (args.Length == 0 || args[0] != "spike")
+        {
+            Console.WriteLine("usage: MapBake spike --game <installDir> [--ue GAME_UE5_x]");
+            Console.WriteLine("         (no option)            containers, encryption, world/tile package-id probes");
+            Console.WriteLine("         --toc                  raw .utoc/.pak header facts (encryption, compression)");
+            Console.WriteLine("         --exe                  PE sections/entropy and marker strings of the game exe");
+            Console.WriteLine("         --probe <pat;pat>      package-id probe; {x}/{y} expand over --range N");
+            Console.WriteLine("         --script <regex>       native class names from the global container");
+            Console.WriteLine("         --world W --cell n|path [--aes hex --oodle dll --usmap file]   cell dump (gated)");
+            return 2;
+        }
+        if (!opts.TryGetValue("game", out var game))
+        {
+            Console.WriteLine("--game <installDir> is required");
+            return 2;
+        }
+        var paks = Path.Combine(game, "Wardogs", "Content", "Paks");
+        if (opts.ContainsKey("toc"))
+        {
+            TocScan.Run(paks);
+            return 0;
+        }
+        if (opts.ContainsKey("exe"))
+        {
+            ExeScan.Run(Path.Combine(game, "Wardogs", "Binaries", "Win64", "WardogsClient-Win64-Shipping.exe"));
+            return 0;
+        }
+        if (opts.TryGetValue("probe", out var pattern))
+        {
+            foreach (var pat in pattern.Split(';'))
+                Spike.ProbePattern(game, pat, int.Parse(opts.GetValueOrDefault("range", "256")));
+            return 0;
+        }
+        var ver = Enum.Parse<EGame>(opts.GetValueOrDefault("ue", "GAME_UE5_6"));
+        if (opts.TryGetValue("script", out var filter))
+        {
+            Spike.ScriptObjects(game, ver, filter);
+            return 0;
+        }
+        if (opts.ContainsKey("world") || opts.ContainsKey("cell") || opts.ContainsKey("package"))
+            return CellDump.Run(game, ver, opts);
+        Spike.List(game, ver);
+        return 0;
+    }
+
+    private static Dictionary<string, string> ParseArgs(string[] args)
+    {
+        var d = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 1; i < args.Length; i++)
+        {
+            if (!args[i].StartsWith("--")) continue;
+            var key = args[i][2..];
+            var val = (i + 1 < args.Length && !args[i + 1].StartsWith("--")) ? args[++i] : "";
+            d[key] = val;
+        }
+        return d;
+    }
+}
+
+// Raw reader for IoStore .utoc headers and legacy .pak footers, independent of
+// CUE4Parse, so encryption and compression facts come straight from the files.
+internal static class TocScan
+{
+    public static void Run(string paksDir)
+    {
+        foreach (var utoc in Directory.GetFiles(paksDir, "*.utoc").OrderBy(f => f))
+            ScanUtoc(utoc);
+        foreach (var pak in Directory.GetFiles(paksDir, "*.pak").OrderBy(f => f))
+            ScanPak(pak);
+    }
+
+    private static void ScanUtoc(string path)
+    {
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var br = new BinaryReader(fs);
+        var magic = Encoding.ASCII.GetString(br.ReadBytes(16));
+        byte version = br.ReadByte();
+        br.ReadByte(); br.ReadUInt16();
+        uint headerSize = br.ReadUInt32();
+        uint entryCount = br.ReadUInt32();
+        uint blockCount = br.ReadUInt32();
+        uint blockEntrySize = br.ReadUInt32();
+        uint methodCount = br.ReadUInt32();
+        uint methodLen = br.ReadUInt32();
+        uint blockSize = br.ReadUInt32();
+        uint dirIndexSize = br.ReadUInt32();
+        uint partitionCount = br.ReadUInt32();
+        ulong containerId = br.ReadUInt64();
+        var keyGuid = br.ReadBytes(16);
+        byte flags = br.ReadByte();
+        br.ReadByte(); br.ReadUInt16();
+        uint seedsCount = br.ReadUInt32();
+        ulong partitionSize = br.ReadUInt64();
+        uint noHashCount = br.ReadUInt32();
+
+        long pos = headerSize;
+        pos += (long)entryCount * 12;      // chunk ids
+        pos += (long)entryCount * 10;      // offset and lengths
+        pos += (long)seedsCount * 4;
+        pos += (long)noHashCount * 4;
+        pos += (long)blockCount * blockEntrySize;
+        fs.Position = pos;
+        var methods = new List<string>();
+        for (int i = 0; i < methodCount; i++)
+            methods.Add(Encoding.ASCII.GetString(br.ReadBytes((int)methodLen)).TrimEnd('\0'));
+
+        // Count blocks per compression method (block entry byte 11 = method index, 0 = none).
+        fs.Position = pos - (long)blockCount * blockEntrySize;
+        var perMethod = new long[methodCount + 1];
+        for (long b = 0; b < blockCount; b++)
+        {
+            var e = br.ReadBytes((int)blockEntrySize);
+            perMethod[e[11]]++;
+        }
+
+        var flagNames = new List<string>();
+        if ((flags & 1) != 0) flagNames.Add("Compressed");
+        if ((flags & 2) != 0) flagNames.Add("Encrypted");
+        if ((flags & 4) != 0) flagNames.Add("Signed");
+        if ((flags & 8) != 0) flagNames.Add("Indexed");
+        if ((flags & 16) != 0) flagNames.Add("OnDemand");
+        Console.WriteLine($"{Path.GetFileName(path)}: magic-ok={magic == "-==--==--==--==-"} tocVersion={version} entries={entryCount} blocks={blockCount} blockSize={blockSize} dirIndex={dirIndexSize} partitions={partitionCount} partitionSize={partitionSize}");
+        Console.WriteLine($"    flags=0x{flags:X2} [{string.Join(",", flagNames)}] keyGuid={Convert.ToHexString(keyGuid)} containerId=0x{containerId:X16}");
+        Console.WriteLine($"    compression: none={perMethod[0]} " + string.Join(" ", methods.Select((m, i) => $"{m}={perMethod[i + 1]}")));
+    }
+
+    private static void ScanPak(string path)
+    {
+        // Pak footer (v8+): EncryptionKeyGuid(16) bEncryptedIndex(1) Magic(4) Version(4) IndexOffset(8) IndexSize(8) IndexHash(20) [CompressionMethods 32*N]
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var br = new BinaryReader(fs);
+        const uint PakMagic = 0x5A6F12E1;
+        long len = fs.Length;
+        for (int methods = 5; methods >= 0; methods--)
+        {
+            long footer = 16 + 1 + 4 + 4 + 8 + 8 + 20 + 32L * methods;
+            if (footer > len) continue;
+            fs.Position = len - footer;
+            var guid = br.ReadBytes(16);
+            byte encIndex = br.ReadByte();
+            uint magic = br.ReadUInt32();
+            if (magic != PakMagic) continue;
+            int ver = br.ReadInt32();
+            long idxOff = br.ReadInt64();
+            long idxSize = br.ReadInt64();
+            br.ReadBytes(20);
+            var names = new List<string>();
+            for (int i = 0; i < methods; i++)
+            {
+                var s = Encoding.ASCII.GetString(br.ReadBytes(32)).TrimEnd('\0');
+                if (s.Length > 0) names.Add(s);
+            }
+            Console.WriteLine($"{Path.GetFileName(path)}: pakVersion={ver} size={len} encryptedIndex={encIndex} keyGuid={Convert.ToHexString(guid)} indexSize={idxSize} compression=[{string.Join(",", names)}]");
+            return;
+        }
+        Console.WriteLine($"{Path.GetFileName(path)}: pak footer not recognized");
+    }
+}
