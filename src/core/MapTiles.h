@@ -102,6 +102,56 @@ inline bool Solid(const Tile& t,Vector p){
     return false;
 }
 
+// Buildable (placed structure) template: closed triangle mesh in actor-local cm, 9 floats per triangle.
+// File 'WGB1': u32 magic 0x31424757, u16 version=1, u32 triangleCount, then 9 x f32 per triangle.
+struct BuildableMesh{std::vector<float> tris;Vector lo{},hi{};std::size_t Count() const{return tris.size()/9;}
+    void Bounds(){
+        if(tris.empty()){lo=hi={};return;}
+        lo={1e30,1e30,1e30};hi={-1e30,-1e30,-1e30};
+        for(std::size_t i=0;i<tris.size();i+=3){
+            lo={std::fmin(lo.x,tris[i]),std::fmin(lo.y,tris[i+1]),std::fmin(lo.z,tris[i+2])};
+            hi={std::fmax(hi.x,tris[i]),std::fmax(hi.y,tris[i+1]),std::fmax(hi.z,tris[i+2])};}}};
+inline bool ReadBuildableMesh(std::span<const std::uint8_t> data,BuildableMesh& out){
+    using namespace Detail;
+    In in{data};BuildableMesh m;
+    if(in.Get(4)!=0x31424757||in.Get(2)!=1||in.bad)return false;
+    const auto n=std::uint32_t(in.Get(4));
+    if(in.bad||n==0||n>2000000||data.size()-in.at!=std::size_t(n)*36)return false;
+    m.tris.resize(std::size_t(n)*9);
+    for(auto& f:m.tris){const auto b=std::uint32_t(in.Get(4));std::memcpy(&f,&b,4);if(!std::isfinite(f))return false;}
+    if(in.bad||in.at!=data.size())return false;
+    m.Bounds();out=std::move(m);return true;
+}
+// A buildable placed in the world: point-in-mesh by +Z ray parity in the actor's local frame.
+struct PlacedMesh{
+    std::shared_ptr<const BuildableMesh> mesh;Transform tf;Vector center{};double radius{};
+    Vector ToLocal(Vector p) const{
+        Vector d=p-tf.translation;
+        const double n=std::sqrt(tf.rotation.x*tf.rotation.x+tf.rotation.y*tf.rotation.y+tf.rotation.z*tf.rotation.z+tf.rotation.w*tf.rotation.w);
+        const Vector q{-tf.rotation.x/n,-tf.rotation.y/n,-tf.rotation.z/n};const double w=tf.rotation.w/n; // conjugate
+        const Vector t=q.Cross(d)*2;d=d+t*w+q.Cross(t);
+        return {d.x/tf.scale.x,d.y/tf.scale.y,d.z/tf.scale.z};
+    }
+    bool Contains(Vector wp) const{
+        if((wp-center).Length()>radius)return false;
+        const Vector p=ToLocal(wp);
+        if(p.x<mesh->lo.x||p.x>mesh->hi.x||p.y<mesh->lo.y||p.y>mesh->hi.y||p.z<mesh->lo.z||p.z>mesh->hi.z)return false;
+        const double px=p.x+1.3e-4,py=p.y+2.9e-4; // jitter so the ray never grazes a shared edge
+        int hits=0;const float* f=mesh->tris.data();
+        for(std::size_t i=0,n=mesh->Count();i<n;i++,f+=9){
+            const double e1x=f[3]-f[0],e1y=f[4]-f[1],e2x=f[6]-f[0],e2y=f[7]-f[1];
+            const double det=e1x*e2y-e1y*e2x;
+            if(std::fabs(det)<1e-9)continue;
+            const double dx=px-f[0],dy=py-f[1];
+            const double u=(dx*e2y-dy*e2x)/det,v=(e1x*dy-e1y*dx)/det;
+            if(u<0||v<0||u+v>1)continue;
+            const double z=f[2]+u*(double(f[5])-f[2])+v*(double(f[8])-f[2]);
+            if(z>p.z)hits++;
+        }
+        return hits&1;
+    }
+};
+
 // Loaded tiles keyed by (tx,ty); owns them so immutable snapshots can be shared with the render thread.
 class TileSet{
 public:
@@ -109,8 +159,18 @@ public:
     void Add(std::shared_ptr<const Tile> t){if(t){const auto k=Key(t->tx,t->ty);tiles[k]=std::move(t);}}
     const Tile* Find(int tx,int ty) const{const auto it=tiles.find(Key(tx,ty));return it==tiles.end()?nullptr:it->second.get();}
     std::size_t Size() const{return tiles.size();}
+    // Placed buildables stamp solids on top of the tiles; an invalid transform is ignored.
+    void AddBuildable(std::shared_ptr<const BuildableMesh> m,const Transform& tf){
+        if(!m||m->Count()==0||!tf.Valid())return;
+        PlacedMesh pm;pm.mesh=std::move(m);pm.tf=tf;
+        const Vector c=(pm.mesh->lo+pm.mesh->hi)*.5,h=(pm.mesh->hi-pm.mesh->lo)*.5;
+        const double sm=std::fmax(tf.scale.x,std::fmax(tf.scale.y,tf.scale.z));
+        pm.center=tf.Apply(c);pm.radius=h.Length()*sm+1;stamps.push_back(std::move(pm));
+    }
+    std::size_t BuildableCount() const{return stamps.size();}
     Hit Probe(Vector p) const{
         if(!p.Valid(1e8))return Hit::Missing; // NaN or huge: never cast to int
+        for(const auto& b:stamps)if(b.Contains(p))return Hit::Solid;
         const auto [tx,ty]=TileOf(p.x,p.y);const Tile* t=Find(tx,ty);
         if(!t)return Hit::Missing;
         return Solid(*t,p)?Hit::Solid:Hit::None;
@@ -118,5 +178,6 @@ public:
 private:
     static std::uint64_t Key(int tx,int ty){return (std::uint64_t(std::uint32_t(tx))<<32)|std::uint32_t(ty);}
     std::unordered_map<std::uint64_t,std::shared_ptr<const Tile>> tiles;
+    std::vector<PlacedMesh> stamps;
 };
 }

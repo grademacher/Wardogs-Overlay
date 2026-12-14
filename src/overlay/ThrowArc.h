@@ -11,6 +11,11 @@ namespace Wardogs::ThrowArc {
 enum class ThrowMode:std::uint8_t{None,Overhand,Underhand};
 // What the poll knows about the held grenade; ShouldDrawArc (a later task) reads it.
 struct ThrowState{bool grenadeInHand=false;ThrowMode mode=ThrowMode::None;bool holdKnown=true;float fuseLeft=-1;double stamp=0;};
+// Draw only on a fresh poll with a grenade in hand; an unknown hold state still draws, a known no-throw does not.
+inline bool ShouldDrawArc(const ThrowState& s,double now,bool enabled){
+    if(!enabled||!s.grenadeInHand||now-s.stamp>0.3)return false;
+    return !s.holdKnown||s.mode!=ThrowMode::None;
+}
 // speed cm/s; gravity cm/s^2; drag as in ShellTracker (a=-g*z-drag*|v|*v); originCam = (forward,right,up) offset in camera axes.
 struct ArcParams{double speed{},pitchOffsetDeg{},gravity{},drag{};Vector originCam{};};
 enum class ArcEnd{Hit,Fallback,Fuse,TimeLimit};
