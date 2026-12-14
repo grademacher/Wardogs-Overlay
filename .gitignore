@@ -25,3 +25,6 @@ bin/WardogsLite-trace.csv
 # MapBake (.NET) build output
 /tools/MapBake/bin/
 /tools/MapBake/obj/
+
+# Oodle DLL built locally by tools/Oodle/build-oodle.ps1 (from the UE SDK; never committed)
+/tools/Oodle/bin/
