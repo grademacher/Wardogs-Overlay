@@ -25,6 +25,7 @@
 #include "core/Dma.h"
 #include "tools/Dumper.h"
 #include "tools/Anchors.h"
+#include "tools/PakKey.h"
 #include "core/ActorArray.h"
 #include "core/VehicleSurvey.h"
 #include "overlay/MotionReader.h"
@@ -7519,6 +7520,78 @@ static int BenchReadMode(int argc,char** argv){
     run("C inval",invalid);
     return 0;
 }
+// --find-pak-key [--out=<file>]: attach to the game, read the main module's
+// executable sections over DMA (bounded, read-only; the image is decrypted in
+// memory at run time), and scan them for the pak AES key-callback pattern
+// (PakKey.h). Candidates are written as 0x+64-hex with their module offset to
+// the out file (default bin\pak-key-candidates.txt) and the log. A candidate is
+// just a guess; MapBake verifies it offline against the containers. Writes
+// nothing to the game. Reads never abort on a failed page (zero-filled).
+static int FindPakKeyMode(int argc,char** argv){
+    std::string outPath="bin\\pak-key-candidates.txt";
+    for(int i=2;i<argc;++i){
+        const std::string_view arg(argv[i]);
+        if(arg.starts_with("--out="))outPath=std::string(arg.substr(6));
+    }
+    SetConsoleCtrlHandler(ConsoleControl,TRUE);
+    Dma::vmm=OpenDma();
+    if(!Dma::vmm)return 1;
+    struct CloseVmm {~CloseVmm(){CloseToolDma();}} close;
+    std::uint64_t base{};
+    for(int tries=0;running&&tries<300&&!base;++tries){
+        DWORD pid{};
+        if(!(tries%25))VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1);
+        if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
+            base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
+            if(base)Dma::pid=pid;
+        }
+        if(!base){if(!tries)Log("Waiting for %s ...",Wardogs::ProcessName);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));}
+    }
+    if(!base){Log("ERROR: game process not found within 60 seconds.");return 1;}
+    Log("Game found: PID %lu, module 0x%llX; reading executable sections...",Dma::pid,
+        static_cast<unsigned long long>(base));
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
+        [&](const auto& ranges){memory.Prefetch(ranges);});
+    const auto sections=Wardogs::Anchors::PeSections(reader,base);
+    if(sections.empty()){Log("ERROR: could not parse module PE header.");return 1;}
+    std::vector<Wardogs::PakKey::Candidate> all;
+    std::uint64_t scanned=0;
+    const double start=Seconds();
+    for(const auto& s:sections){
+        if(s.name.find("text")==std::string::npos)continue; // executable code only
+        std::vector<std::uint8_t> buffer;
+        const auto covered=Wardogs::Anchors::ReadSectionBuffered(reader,base,s,buffer);
+        scanned+=s.size;
+        Log("  %-9s rva 0x%-9llX size 0x%llX (%.1f%% readable) scanning...",s.name.c_str(),
+            static_cast<unsigned long long>(s.rva),static_cast<unsigned long long>(s.size),
+            s.size?100.0*double(covered)/double(s.size):0.0);
+        const auto hits=Wardogs::PakKey::FindKeyCallbackCandidates(buffer,200);
+        for(const auto& h:hits){
+            const std::uint64_t rva=s.rva+h.offset;
+            if(std::none_of(all.begin(),all.end(),[&](const auto& c){return c.key==h.key;})){
+                all.push_back({std::size_t(rva),h.key});
+                if(all.size()>=200)break;
+            }
+        }
+        if(all.size()>=200)break;
+    }
+    const double elapsed=Seconds()-start;
+    Log("Scanned %.2f MB of code in %.2f s; %zu key candidate(s).",scanned/1048576.0,elapsed,all.size());
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(outPath).parent_path(),ec);
+    std::ofstream out(outPath,std::ios::trunc);
+    if(!out){Log("ERROR: cannot open %s for writing.",outPath.c_str());}
+    for(const auto& c:all){
+        const auto hex=Wardogs::PakKey::ToHex(c.key);
+        Log("  candidate %s  (module+0x%llX)",hex.c_str(),static_cast<unsigned long long>(c.offset));
+        if(out)out<<hex<<"  module+0x"<<std::hex<<c.offset<<std::dec<<"\n";
+    }
+    if(out)Log("Wrote %zu candidate(s) to %s. Verify with: MapBake testkey --game <dir> --keys %s",
+        all.size(),outPath.c_str(),outPath.c_str());
+    return all.empty()?1:0;
+}
 static int Usage(){
     Log("Wardogs Tools: console-only diagnostic and investigative utilities.");
     Log("Usage: WardogsTools.exe <mode> [options]");
@@ -7567,6 +7640,7 @@ static int Usage(){
         "--read-export      dump a kernel export body: <module.sys> <Name> [--out=f]",
         "--scan-module      find byte pattern in a module: <module.sys> <hexpattern>",
         "--scan-ripref      find RIP-relative refs to an address: <module.sys> 0xTARGET [--range=N]",
+        "--find-pak-key     scan the game image for the pak AES key callback [--out=<file>]",
         "--find-squad        resolve squad membership [--squadmate=name]",
         "--find-actors       standalone level actor array discovery",
         "--watch-projectiles grenade/mortar motion discovery [--seconds=N] [--classes: name every moving projectile, type histogram, shell target/velocity fields] [--track=<name,...>: follow named types from the moment they appear]",
@@ -7635,6 +7709,7 @@ int main(int argc,char** argv){
     if(argc>1&&std::string_view(argv[1])=="--read-export") return ReadExportMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--scan-module") return ScanModuleMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--scan-ripref") return ScanRiprefMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--find-pak-key") return FindPakKeyMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--find-squad") return FindSquadMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--find-actors") return FindActorsMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--watch-projectiles") return WatchProjectilesMode(argc,argv);

@@ -2,13 +2,15 @@
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net8.0</TargetFramework>
+    <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="CUE4Parse" Version="1.2.2" />
+    <!-- 1.2.2.202612 is the newest CUE4Parse NuGet; it defines EGame.GAME_UE5_7
+         (the game is UE 5.7.4) and targets net10.0 only. Pinned exactly. -->
+    <PackageReference Include="CUE4Parse" Version="1.2.2.202612" />
   </ItemGroup>
 
 </Project>

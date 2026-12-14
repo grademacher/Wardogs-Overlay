@@ -10,15 +10,17 @@ internal static class Program
     private static int Main(string[] args)
     {
         var opts = ParseArgs(args);
-        if (args.Length == 0 || args[0] != "spike")
+        var cmd = args.Length > 0 ? args[0] : "";
+        if (cmd != "spike" && cmd != "testkey")
         {
-            Console.WriteLine("usage: MapBake spike --game <installDir> [--ue GAME_UE5_x]");
-            Console.WriteLine("         (no option)            containers, encryption, world/tile package-id probes");
-            Console.WriteLine("         --toc                  raw .utoc/.pak header facts (encryption, compression)");
-            Console.WriteLine("         --exe                  PE sections/entropy and marker strings of the game exe");
-            Console.WriteLine("         --probe <pat;pat>      package-id probe; {x}/{y} expand over --range N");
-            Console.WriteLine("         --script <regex>       native class names from the global container");
-            Console.WriteLine("         --world W --cell n|path [--aes hex --oodle dll --usmap file]   cell dump (gated)");
+            Console.WriteLine("usage: MapBake <command> --game <installDir> [--ue GAME_UE5_x]   (default UE: GAME_UE5_7)");
+            Console.WriteLine("  spike   (no option)            containers, encryption, world/tile package-id probes");
+            Console.WriteLine("          --toc                  raw .utoc/.pak header facts (encryption, compression)");
+            Console.WriteLine("          --exe                  PE sections/entropy and marker strings of the game exe");
+            Console.WriteLine("          --probe <pat;pat>      package-id probe; {x}/{y} expand over --range N");
+            Console.WriteLine("          --script <regex>       native class names from the global container");
+            Console.WriteLine("          --world W --cell n|path [--aes hex --oodle dll --usmap file]   cell dump (gated)");
+            Console.WriteLine("  testkey --keys <file> [--oodle <dll>]   try each candidate key against the containers");
             return 2;
         }
         if (!opts.TryGetValue("game", out var game))
@@ -26,6 +28,9 @@ internal static class Program
             Console.WriteLine("--game <installDir> is required");
             return 2;
         }
+        var verMain = Enum.Parse<EGame>(opts.GetValueOrDefault("ue", "GAME_UE5_7"));
+        if (cmd == "testkey")
+            return KeyTest.Run(game, verMain, opts);
         var paks = Path.Combine(game, "Wardogs", "Content", "Paks");
         if (opts.ContainsKey("toc"))
         {
@@ -43,7 +48,7 @@ internal static class Program
                 Spike.ProbePattern(game, pat, int.Parse(opts.GetValueOrDefault("range", "256")));
             return 0;
         }
-        var ver = Enum.Parse<EGame>(opts.GetValueOrDefault("ue", "GAME_UE5_6"));
+        var ver = verMain;
         if (opts.TryGetValue("script", out var filter))
         {
             Spike.ScriptObjects(game, ver, filter);
