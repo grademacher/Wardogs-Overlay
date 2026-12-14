@@ -45,13 +45,18 @@ inline bool StartsWithNoCase(std::string_view text,std::string_view prefix) {
     }
     return true;
 }
-}
-inline HeldItem DescribeItem(std::string_view tag) {
+// Strips the item namespace prefix (case-insensitive). False when the tag is
+// not an item tag at all; on success tag is left as the item name.
+inline bool StripItemPrefix(std::string_view& tag) {
     // Live namespaces: "Id.Item.*" and "ID.Item.*" (both seen 2026-12-12);
     // older builds used "Item.Weapon.*" / "Id.Item.Weapon.*" / "Id.Weapon.*".
-    bool itemTag=false;
     for(std::string_view prefix:{"id.item.weapon.","id.weapon.","item.weapon.","id.item."})
-        if(Detail::StartsWithNoCase(tag,prefix)){tag.remove_prefix(prefix.size());itemTag=true;break;}
+        if(StartsWithNoCase(tag,prefix)){tag.remove_prefix(prefix.size());return true;}
+    return false;
+}
+}
+inline HeldItem DescribeItem(std::string_view tag) {
+    bool itemTag=Detail::StripItemPrefix(tag);
     // Not an item tag (e.g. a stale HeldItemId offset decoding an unrelated
     // name): no label, so nothing is drawn over the player.
     if(!itemTag)return {};
@@ -71,6 +76,12 @@ inline HeldItem DescribeItem(std::string_view tag) {
     if(family("BuildTool"))return {"Hammer",WeaponKind::Other,true};
     if(family("RepairTool"))return {"Repair",WeaponKind::Other,true};
     return {std::string(tag),WeaponKind::Other,false};
+}
+// True only for the frag grenade (item name after the item prefix, exact,
+// case-sensitive): smoke, signal, mines, launchers and C4 are not lethal here.
+inline bool IsLethalGrenadeTag(std::string_view tag) {
+    if(!Detail::StripItemPrefix(tag))return false;
+    return tag=="M67Grenade";
 }
 inline std::string_view WeaponKindName(WeaponKind kind) {
     static constexpr std::string_view names[]{"Other","SMG","Pistol","Sniper","Marksman","Assault","LMG","Shotgun","Launcher"};

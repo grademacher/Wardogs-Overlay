@@ -130,6 +130,13 @@ inline void WeaponChecks() {
     Check(DescribeItem("Id.Item.").label.empty()&&!DescribeItem("Id.Item.").known,"bare item prefix");
     Check(DescribeItem("").label.empty()&&!DescribeItem("").known,"empty tag");
     {const auto u=DescribeItem("Id.Item."+std::string(300,'x'));Check(u.label==std::string(128,'x')&&!u.known,"oversize tag not truncated to 128");}
+    // Lethal grenade (throw-arc preview): only the frag grenade is lethal.
+    Check(IsLethalGrenadeTag("Id.Item.M67Grenade"),"frag grenade must be lethal");
+    Check(IsLethalGrenadeTag("ID.Item.M67Grenade"),"frag grenade must be lethal under the ID namespace");
+    Check(!IsLethalGrenadeTag("Id.Item.m67grenade"),"lethal tag match must stay case-sensitive");
+    Check(!IsLethalGrenadeTag("Id.Item.SmokeGrenade.Red")&&!IsLethalGrenadeTag("Id.Item.ATMine")&&!IsLethalGrenadeTag("Id.Item.MMGL"),"smoke, mine and launcher must not be lethal");
+    Check(!IsLethalGrenadeTag("Id.Item.Molotov")&&!IsLethalGrenadeTag("Id.Item.C4Trigger"),"molotov and C4 must not be lethal");
+    Check(!IsLethalGrenadeTag("")&&!IsLethalGrenadeTag("Id.Item."),"empty and bare prefix must not be lethal");
     const std::string bushmaster="Bushmaster",health="Health",bow="Bow";
     Check(HeldItemText(bushmaster,K::Assault,true)=="Assault","type mode gun");
     Check(HeldItemText(bushmaster,K::Assault,false)=="Bushmaster","name mode gun");
