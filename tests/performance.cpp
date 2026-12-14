@@ -14,6 +14,7 @@
 #include "VehicleChecks.h"
 #include "VehicleEspChecks.h"
 #include "MapTileChecks.h"
+#include "ThrowArcChecks.h"
 
 using namespace Wardogs;
 static void Require(bool ok,const char* message){if(!ok)throw std::runtime_error(message);}
@@ -84,6 +85,7 @@ int main(){
         OptimizationTests::VehicleTests::VehicleSurveyChecks();
         OptimizationTests::VehicleEspTests::VehicleEspChecks();OptimizationTests::VehicleEspTests::CaptureVehicleChecks();OptimizationTests::VehicleEspTests::CaptureSeatLabelChecks();OptimizationTests::VehicleEspTests::CaptureRadarBlipChecks();OptimizationTests::VehicleEspTests::RadarVehicleChecks();
         OptimizationTests::MapTileTests::MapTileChecks();
+        OptimizationTests::ThrowArcTests::ThrowArcChecks();
         std::cout<<"PASS: all checks\n";
         return 0;
     }catch(const std::exception& e){std::cerr<<"FAIL: "<<e.what()<<"\n";return 1;}

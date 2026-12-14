@@ -110,6 +110,7 @@ public:
     const Tile* Find(int tx,int ty) const{const auto it=tiles.find(Key(tx,ty));return it==tiles.end()?nullptr:it->second.get();}
     std::size_t Size() const{return tiles.size();}
     Hit Probe(Vector p) const{
+        if(!p.Valid(1e8))return Hit::Missing; // NaN or huge: never cast to int
         const auto [tx,ty]=TileOf(p.x,p.y);const Tile* t=Find(tx,ty);
         if(!t)return Hit::Missing;
         return Solid(*t,p)?Hit::Solid:Hit::None;

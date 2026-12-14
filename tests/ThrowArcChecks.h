@@ -1,0 +1,108 @@
+#pragma once
+// Throw arc: integration against map tiles, fuse, ground fallback, degenerate aims.
+#include "../src/overlay/ThrowArc.h"
+#include <chrono>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+
+namespace OptimizationTests::ThrowArcTests {
+using namespace Wardogs;using namespace Wardogs::ThrowArc;using Wardogs::MapTiles::Tile;using Wardogs::MapTiles::TileSet;using Wardogs::MapTiles::Span;
+inline void Expect(bool ok,const char* message){if(!ok)throw std::runtime_error(message);}
+
+constexpr double G=980,V=1000;
+inline Camera Cam(double pitch=45,double yaw=0,Vector at={0,3200,200}){Camera c;c.location=at;c.rotation={pitch,yaw,0};c.fov=90;return c;}
+inline ArcParams Plain(){ArcParams p;p.speed=V;p.pitchOffsetDeg=0;p.gravity=G;p.drag=0;p.originCam={0,0,0};return p;}
+inline std::shared_ptr<Tile> FlatTile(int tx,int ty,double z=0,bool fine=false){
+    auto t=std::make_shared<Tile>();t->tx=tx;t->ty=ty;t->baseZ=0;t->terrain.fill(std::uint16_t(z/MapTiles::HeightUnitCm));
+    if(fine)t->fineIndex.assign(std::size_t(MapTiles::FineN)*MapTiles::FineN,0);
+    return t;}
+// Columns x in [x0,x1) cm, y in [100,3400) cm (the camera sits at y=3200).
+inline void Fill(Tile& t,double x0,double x1,std::initializer_list<Span> s){
+    for(int cy=int(100/MapTiles::FineCm);cy<int(3400/MapTiles::FineCm);cy++)for(int cx=int(x0/MapTiles::FineCm);cx<int(x1/MapTiles::FineCm);cx++){
+        t.fineIndex[std::size_t(cy)*MapTiles::FineN+cx]=(std::uint32_t(s.size())<<24)|std::uint32_t(t.spans.size()+1);
+        for(auto v:s)t.spans.push_back(v);}}
+inline double Closed(double h){const double s=std::sqrt(.5)*V;return (s/G)*(s+std::sqrt(s*s+2*G*h));} // landing x for 45 deg from height h
+
+inline void ArcFlatGround(){
+    TileSet ts;ts.Add(FlatTile(0,0));
+    const auto a=ComputeArc(Cam(),Plain(),ts,-1e9,-1);
+    Expect(a.how==ArcEnd::Hit,"flat ground should end with Hit");
+    const double want=Closed(200);
+    Expect(std::fabs(a.end.x-want)<want*.01,"landing distance off by more than 1%");
+    Expect(std::fabs(a.end.z)<5,"landing height not at the ground");
+}
+inline void ArcHitsWall(){
+    auto t=FlatTile(0,0,0,true);Fill(*t,1000,1100,{{0,250}});TileSet ts;ts.Add(t);
+    const auto a=ComputeArc(Cam(),Plain(),ts,-1e9,-1);
+    Expect(a.how==ArcEnd::Hit,"wall should be a Hit");
+    Expect(std::fabs(a.end.x-1000)<=2.5,"end not at the wall face");
+}
+inline void ArcThroughWindow(){
+    auto t=FlatTile(0,0,0,true);Fill(*t,1000,1025,{{0,75},{150,250}}); // open between 150 and 300 cm; arc is at about 220 cm
+    TileSet ts;ts.Add(t);
+    const auto a=ComputeArc(Cam(),Plain(),ts,-1e9,-1);
+    Expect(a.how==ArcEnd::Hit&&a.end.x>1025,"arc should pass the window and land beyond");
+}
+inline void ArcLandsOnRoof(){
+    auto t=FlatTile(0,0,0,true);Fill(*t,500,1500,{{125,150}}); // roof 250..300 cm
+    TileSet ts;ts.Add(t);
+    const auto a=ComputeArc(Cam(),Plain(),ts,-1e9,-1);
+    Expect(a.how==ArcEnd::Hit&&std::fabs(a.end.z-300)<=3,"end should be on the roof top");
+    Expect(a.end.x>500&&a.end.x<1500,"landing not over the roof");
+}
+inline void ArcFuseEndsInAir(){
+    TileSet ts;ts.Add(FlatTile(0,0));
+    const auto a=ComputeArc(Cam(),Plain(),ts,-1e9,.5f);
+    Expect(a.how==ArcEnd::Fuse,"fuse should end the arc");
+    const double s=std::sqrt(.5)*V,t=.5;
+    Expect(std::fabs(a.end.x-s*t)<2&&std::fabs(a.end.z-(200+s*t-.5*G*t*t))<2&&std::fabs(a.end.y-3200)<1e-6,"fuse end not at the 0.5 s position");
+    Expect(a.points.size()>=2&&a.points.size()<=65,"point count");
+}
+inline void ArcFallsBackOnMissingTile(){
+    TileSet ts;
+    const auto a=ComputeArc(Cam(),Plain(),ts,0,-1);
+    Expect(a.how==ArcEnd::Fallback,"missing tiles should fall back");
+    const double want=Closed(200);
+    Expect(std::fabs(a.end.x-want)<want*.01&&std::fabs(a.end.z)<1e-6,"fallback landing wrong");
+    // a loaded tile after a missing one resumes normal testing: tile 1 is a 600 cm plateau
+    TileSet two;two.Add(FlatTile(1,0,600));
+    auto c=Cam(0,0,{6000,3200,1000});
+    const auto b=ComputeArc(c,Plain(),two,-1e9,-1);
+    Expect(b.how==ArcEnd::Hit&&b.end.x>=6400,"should hit the loaded tile after a missing one");
+}
+inline void ArcVerticalAndNoHit(){
+    TileSet ts;const double nan=std::numeric_limits<double>::quiet_NaN();
+    for(double pitch:{89.,-89.,90.,-90.}){
+        const auto a=ComputeArc(Cam(pitch),Plain(),ts,-1e9,-1);
+        Expect(a.how==ArcEnd::TimeLimit,"no data should reach the time limit");
+        Expect(a.points.size()<=65&&!a.points.empty(),"point count");
+        for(auto p:a.points)Expect(p.Valid(),"non-finite point");
+        Expect(a.end.Valid()&&a.points.back().x==a.end.x&&a.points.back().z==a.end.z,"end point");
+    }
+    const auto d=ComputeArc(Cam(45,0,{0,0,100000}),Plain(),ts,-1e9,-1); // over a 1 km drop
+    Expect(d.how==ArcEnd::TimeLimit&&d.points.size()<=65,"1 km drop");
+    const auto n=ComputeArc(Cam(nan),Plain(),ts,nan,-1);
+    Expect(n.points.size()<=65&&n.end.Valid(),"NaN camera must not produce points");
+    const auto f=ComputeArc(Cam(),Plain(),ts,-1e9,-1,0);
+    Expect(f.how==ArcEnd::TimeLimit&&f.points.size()<=65,"zero time limit");
+}
+inline void ArcDrag(){
+    TileSet ts;ts.Add(FlatTile(0,0));auto p=Plain();p.drag=.0005;
+    const auto a=ComputeArc(Cam(),p,ts,-1e9,-1),b=ComputeArc(Cam(),Plain(),ts,-1e9,-1);
+    Expect(a.how==ArcEnd::Hit&&a.end.x<b.end.x*.95,"drag should shorten the throw");
+}
+inline void ArcBenchmark(){
+    TileSet ts;for(int i=0;i<3;i++)for(int j=0;j<3;j++)ts.Add(FlatTile(i,j,0,true));
+    double sink=0;const int N=10000;
+    const auto t0=std::chrono::steady_clock::now();
+    for(int i=0;i<N;i++){const auto a=ComputeArc(Cam(30+(i%30),i%360,{9600,9600,200}),Plain(),ts,0,3.f);sink+=a.end.x+double(a.points.size());}
+    const double mean=std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-t0).count()/N;
+    std::cout<<"ThrowArc benchmark: mean "<<mean<<" us per arc (checksum "<<sink<<")\n";
+    Expect(mean<50,"arc mean above 50 us");
+}
+inline void ThrowArcChecks(){
+    ArcFlatGround();ArcHitsWall();ArcThroughWindow();ArcLandsOnRoof();ArcFuseEndsInAir();ArcFallsBackOnMissingTile();ArcVerticalAndNoHit();ArcDrag();ArcBenchmark();
+    std::cout<<"PASS: throw arc checks\n";
+}
+}

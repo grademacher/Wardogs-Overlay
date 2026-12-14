@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 namespace OptimizationTests::MapTileTests {
@@ -87,8 +88,14 @@ inline void LookupAcrossTileSeam(){
     Expect(s.Probe({-0.1,100,500})==TileSet::Hit::Missing,"tile (-1,0) is absent");
     Expect(TileOf(-0.1,6400)==std::pair<int,int>(-1,1),"TileOf floors");
 }
+inline void ProbeNonFinite(){
+    auto a=std::make_shared<Tile>();a->tx=0;a->ty=0;TileSet s;s.Add(a);
+    const double nan=std::numeric_limits<double>::quiet_NaN(),inf=std::numeric_limits<double>::infinity();
+    Expect(s.Probe({nan,0,0})==TileSet::Hit::Missing&&s.Probe({0,nan,0})==TileSet::Hit::Missing&&s.Probe({0,0,nan})==TileSet::Hit::Missing,"Probe(NaN) should be Missing");
+    Expect(s.Probe({inf,0,0})==TileSet::Hit::Missing&&s.Probe({0,-1e300,0})==TileSet::Hit::Missing&&s.Probe({2e8,0,0})==TileSet::Hit::Missing,"Probe(huge) should be Missing");
+}
 inline void MapTileChecks(){
-    TileRoundTrip();GoldenFile();TerrainBilinear();SolidSpans();LookupAcrossTileSeam();
+    TileRoundTrip();GoldenFile();TerrainBilinear();SolidSpans();LookupAcrossTileSeam();ProbeNonFinite();
     std::cout<<"PASS: map tile format and lookup checks\n";
 }
 }
