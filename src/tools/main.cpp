@@ -5616,7 +5616,7 @@ static int WatchThrowMode(int argc,char** argv){
     ThrowLog("  1. Take out a frag. Throw FIVE overhand (left button) and FIVE underhand (right button) onto flat open ground,");
     ThrowLog("     each at a different pitch (looking down, level, up ~15, ~30, ~45 degrees). Release promptly, no cooking.");
     ThrowLog("     Let each one explode before the next throw. Stand still while throwing if you can.");
-    ThrowLog("  2. Two COOKED throws: hold the throw button about 2 s, then release.");
+    ThrowLog("  2. Four COOKED throws: hold the throw button about 2 s, then release.");
     ThrowLog("  3. Place each buildable kind once and press the mark key at the moment it is placed;");
     ThrowLog("     then destroy or remove one of them and press the mark key again.");
     ThrowLog("  4. If you can, load a second world (another map) before the timer ends: the world-name check repeats on");
@@ -5674,7 +5674,7 @@ static int WatchThrowMode(int argc,char** argv){
     std::uint64_t heldItem=0;std::uint32_t heldId=0;std::string heldTag="(none)";bool heldGrenade=false;int heldMisses=0,heldNameMisses=0;
     struct Hold {int id{},button{};std::string tag;bool grenade{};std::uint64_t item{};
         double down{},up{};Wardogs::Camera camDown{},camUp{};bool camDownOk{},camUpOk{};Wardogs::Vector pawnDown{},pawnUp{};double gameDown{},gameUp{};
-        std::vector<Snap> samples;Snap pre,prePrev,post;double lastSample{},analyzeAt{};bool analyzed{};
+        std::vector<Snap> samples;Snap pre,prePrev,release,post;double lastSample{},analyzeAt{};bool analyzed{};
         std::unordered_map<std::uint64_t,std::uint32_t> steady;};
     std::vector<std::unique_ptr<Hold>> holds;int activeHold=-1;std::vector<int> pendingAnalysis;
     Snap idlePre,idlePrePrev;double lastIdle=0,urgentUntil=0,lastPawnRead=0;
@@ -5799,16 +5799,17 @@ static int WatchThrowMode(int argc,char** argv){
     auto analyzeHold=[&](Hold& h){
         h.analyzed=true;
         const char* bn=h.button==0?"LMB":"RMB";
-        if(h.samples.size()<2){ThrowLog("hold #%d %s: only %zu sample(s); no field analysis.",h.id,bn,h.samples.size());h.samples.clear();return;}
+        if(h.samples.empty()){ThrowLog("hold #%d %s: no in-hold sample; no field analysis.",h.id,bn);h.release=Snap{};h.post=Snap{};return;}
         const Snap& first=h.samples.front();
-        ThrowLog("== hold #%d %s analysis: '%s', held %.3f s, %zu samples over %.2f s, %zu objects, baseline %s, after-release %s ==",
+        ThrowLog("== hold #%d %s analysis: '%s', held %.3f s, %zu in-hold samples over %.2f s, %zu objects, baseline %s, button-up %s, after-release %s ==",
             h.id,bn,h.tag.c_str(),h.up-h.down,h.samples.size(),h.samples.back().t-first.t,first.objs.size(),
-            h.pre.valid?"yes":"no",h.post.valid?"yes":"no (item changed or unread)");
+            h.pre.valid?"yes":"no",h.release.valid?"yes":"no",h.post.valid?"yes":"no (item changed or unread)");
         int cookLines=0,stateLines=0,cookTotal=0;std::size_t stateTotal=0;
         for(const auto& ref:first.objs){
             std::vector<const ObjSnap*> seq;std::vector<double> ts;
             for(const auto& s:h.samples)if(const auto* o=Find(s,ref.slot,ref.address)){seq.push_back(o);ts.push_back(s.t);}
-            if(seq.size()<2)continue;
+            if(seq.empty())continue;
+            const ObjSnap* atUp=h.release.valid?Find(h.release,ref.slot,ref.address):nullptr;
             const ObjSnap* pre=h.pre.valid?Find(h.pre,ref.slot,ref.address):nullptr;
             const ObjSnap* prePrev=h.prePrev.valid?Find(h.prePrev,ref.slot,ref.address):nullptr;
             const ObjSnap* post=h.post.valid?Find(h.post,ref.slot,ref.address):nullptr;
@@ -5835,8 +5836,10 @@ static int WatchThrowMode(int argc,char** argv){
                 const std::uint64_t key=(std::uint64_t(lid)<<16)|(isDouble?0x8000u:0u)|off;
                 auto& a=cookAgg[key];++a.holds;a.rateSum+=slope;a.clockLike+=clock?1:0;a.lastStart=v.front();a.lastEnd=v.back();a.isDouble=isDouble;
                 ++(h.button==0?a.lmb:a.rmb);++cookTotal;
-                if(cookLines++<24)ThrowLog("  cook-candidate: hold #%d %s %s+0x%03zX %s %.3f -> %.3f over %.2f s (rate %+.2f s/s) | %s",
-                    h.id,bn,labels[lid].c_str(),off,isDouble?"double":"float",v.front(),v.back(),dt,slope,before);
+                char upText[48]="no button-up sample";
+                if(atUp)std::snprintf(upText,sizeof(upText),"at button-up %.3f",read(*atUp,off));
+                if(cookLines++<24)ThrowLog("  cook-candidate: hold #%d %s %s+0x%03zX %s %.3f -> %.3f over %.2f s (rate %+.2f s/s) | %s | %s",
+                    h.id,bn,labels[lid].c_str(),off,isDouble?"double":"float",v.front(),v.back(),dt,slope,before,upText);
             };
             for(std::size_t off=0;off+4<=n;off+=4){
                 const std::uint32_t v0=U32(*seq[0],off);bool steady=true;
@@ -5846,14 +5849,14 @@ static int WatchThrowMode(int argc,char** argv){
                 h.steady[key]=v0;
                 const bool preStable=pre&&(!prePrev||U32(*prePrev,off)==U32(*pre,off));
                 const bool pressSet=preStable&&U32(*pre,off)!=v0;
-                const bool releaseSet=post&&U32(*post,off)!=v0;
+                const bool releaseSet=(atUp&&U32(*atUp,off)!=v0)||(post&&U32(*post,off)!=v0);
                 if(!pressSet&&!releaseSet)continue;
                 ++stateTotal;
                 auto& a=stateAgg[key];a.press+=pressSet?1:0;a.release+=releaseSet?1:0;++(h.button==0?a.lmb:a.rmb);
-                a.lastPre=pre?U32(*pre,off):0;a.lastHold=v0;a.lastPost=post?U32(*post,off):0;
+                a.lastPre=pre?U32(*pre,off):0;a.lastHold=v0;a.lastPost=atUp?U32(*atUp,off):post?U32(*post,off):0;
                 if(stateLines++<40){
-                    char after[48]="(no after-release sample)";
-                    if(post)std::snprintf(after,sizeof(after),"0x%08X",U32(*post,off));
+                    char after[96]="";
+                    std::snprintf(after,sizeof(after),"button-up %s%08X, +0.2 s %s%08X",atUp?"0x":"(none) ",atUp?U32(*atUp,off):0u,post?"0x":"(none) ",post?U32(*post,off):0u);
                     ThrowLog("  state-candidate: hold #%d %s %s+0x%03zX set at %s | before %s hold 0x%08X after %s | as float %g / %g",
                         h.id,bn,labels[lid].c_str(),off,pressSet&&releaseSet?"press and release":pressSet?"press":"release",
                         pre?([&]{static char b[16];std::snprintf(b,sizeof(b),"0x%08X",U32(*pre,off));return b;}()):"?",
@@ -5868,7 +5871,7 @@ static int WatchThrowMode(int argc,char** argv){
         }
         ThrowLog("hold #%d %s: %d cook-timer candidate(s), %zu press/release-set field(s)%s.",h.id,bn,cookTotal,stateTotal,
             stateTotal>40?" (first 40 logged)":"");
-        h.samples.clear();h.samples.shrink_to_fit();h.pre=Snap{};h.prePrev=Snap{};h.post=Snap{};
+        h.samples.clear();h.samples.shrink_to_fit();h.pre=Snap{};h.prePrev=Snap{};h.release=Snap{};h.post=Snap{};
         int l=0,r=0;for(const auto& x:holds)if(x->grenade&&x->analyzed)++(x->button==0?l:r);
         if(l>=2&&r>=2)modeDiff(10,false);
     };
@@ -6299,7 +6302,9 @@ static int WatchThrowMode(int argc,char** argv){
         h.camUpOk=readCamera(h.camUp);h.gameUp=gameClock();
         Wardogs::Vector pp{};if(pawn&&reader.Position(pawn,pp))pawnPos=pp;
         h.pawnUp=pawnPos;
-        if(heldItem==h.item)if(const auto* s=snapNow(h.item))h.samples.push_back(*s);
+        // Button-up snapshot: kept out of the in-hold series (the game may
+        // already have acted on the release); used only for release-set fields.
+        if(heldItem==h.item)if(const auto* s=snapNow(h.item))h.release=*s;
         h.analyzeAt=now+0.2;pendingAnalysis.push_back(hi);
         ThrowLog("RELEASE hold #%d %s t=%.3f after %.3f s | camera %s loc %.1f,%.1f,%.1f pitch %.3f yaw %.3f roll %.3f fov %.1f | pawn %.1f,%.1f,%.1f | game %.4f",
             h.id,b.name,rel(now),now-h.down,h.camUpOk?"ok":"unread",h.camUp.location.x,h.camUp.location.y,h.camUp.location.z,
@@ -6449,7 +6454,26 @@ static int WatchThrowMode(int argc,char** argv){
                         const bool posOk=rootTransform(r.root,tr,off);
                         const double d=posOk?distFromPlayer(tr.translation):-1;
                         births.push_back({now,a,r.name,d,posOk?tr.translation:Wardogs::Vector{},r.buildable});
-                        if(r.grenade&&a!=heldItem){
+                        // A type whose name read missed stays "?" in TypeNames: near a
+                        // grenade hold (held, or up to 1 s after release) retry it, and
+                        // if it still has no name, track it anyway (probation drops
+                        // anything that does not fly away).
+                        bool unnamedCandidate=false;
+                        if(r.name=="?"&&r.type&&a!=heldItem&&posOk&&d>=0&&d<=40){
+                            const int link=linkHold(now);
+                            const Hold* h=link>=0?holds[std::size_t(link)].get():nullptr;
+                            if(h&&(h->up==0||now-h->up<=1.0)){
+                                if(names.Retry(r.type)){
+                                    r.name=typeName(r.type);r.grenade=GrenadeLikeType(r.name);r.buildable=BuildableLike(r.name);
+                                    ThrowLog("type-name retried near hold #%d: 0x%llX now '%s'%s",h->id,ull(a),r.name.c_str(),r.grenade?" [grenade-type]":"");
+                                    births.back().name=r.name;births.back().buildable=r.buildable;
+                                }else{
+                                    unnamedCandidate=true;
+                                    ThrowLog("unnamed actor 0x%llX (type 0x%llX, name read failed twice) born %.1f m from you near hold #%d: tracking it as a possible throw",ull(a),ull(r.type),d,h->id);
+                                }
+                            }
+                        }
+                        if((r.grenade||unnamedCandidate)&&a!=heldItem){
                             const int link=linkHold(now);
                             Wardogs::Camera cam{};
                             const double dc=posOk&&readCamera(cam)?(tr.translation-cam.location).Length()/100.:d;
