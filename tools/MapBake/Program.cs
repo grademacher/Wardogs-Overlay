@@ -11,6 +11,8 @@ internal static class Program
     {
         var opts = ParseArgs(args);
         var cmd = args.Length > 0 ? args[0] : "";
+        if (cmd == "usmapcheck")
+            return UsmapCheck.Run(opts);
         if (cmd != "spike" && cmd != "testkey")
         {
             Console.WriteLine("usage: MapBake <command> --game <installDir> [--ue GAME_UE5_x]   (default UE: GAME_UE5_7)");
@@ -21,6 +23,7 @@ internal static class Program
             Console.WriteLine("          --script <regex>       native class names from the global container");
             Console.WriteLine("          --world W --cell n|path [--aes hex --oodle dll --usmap file]   cell dump (gated)");
             Console.WriteLine("  testkey --keys <file> [--oodle <dll>]   try each candidate key against the containers");
+            Console.WriteLine("  usmapcheck --usmap <file> [--show A,B]  parse a .usmap with CUE4Parse (no --game needed)");
             return 2;
         }
         if (!opts.TryGetValue("game", out var game))

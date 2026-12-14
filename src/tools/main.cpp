@@ -26,6 +26,7 @@
 #include "tools/Dumper.h"
 #include "tools/Anchors.h"
 #include "tools/PakKey.h"
+#include "tools/Usmap.h"
 #include "core/ActorArray.h"
 #include "core/VehicleSurvey.h"
 #include "overlay/MotionReader.h"
@@ -7592,6 +7593,145 @@ static int FindPakKeyMode(int argc,char** argv){
         all.size(),outPath.c_str(),outPath.c_str());
     return all.empty()?1:0;
 }
+// --dump-usmap [--out=<file>] [--objects=0x<rva>]: walk GUObjectArray over DMA
+// (read-only), collect every UStruct (classes and script structs, not
+// functions) and UEnum, read their own FProperty chains and type trees, and
+// write a CUE4Parse .usmap (Usmap.h) for MapBake. Default out
+// bin\mappings.usmap. Also logs the build identity (for the bake manifest),
+// the detected UEnum::Names offset, counts of unknown property types and
+// broken links, and a few known structs/enums for a spot check. A struct whose
+// links don't validate keeps its other properties; the counts say how many.
+static int DumpUsmapMode(int argc,char** argv){
+    std::string outPath="bin\\mappings.usmap";
+    std::uint64_t objectsRva=MapDiagnostic::ObjectsRva;
+    for(int i=2;i<argc;++i){
+        const std::string_view arg(argv[i]);
+        if(arg.starts_with("--out="))outPath=std::string(arg.substr(6));
+        else if(arg.starts_with("--objects=")){
+            const std::string value(arg.substr(10));char* end=nullptr;
+            const auto parsed=std::strtoull(value.c_str(),&end,16);
+            if(end&&*end=='\0')objectsRva=parsed;
+        }
+    }
+    SetConsoleCtrlHandler(ConsoleControl,TRUE);
+    Dma::vmm=OpenDma();
+    if(!Dma::vmm)return 1;
+    struct CloseVmm {~CloseVmm(){CloseToolDma();}} close;
+    std::uint64_t base{};
+    for(int tries=0;running&&tries<300&&!base;++tries){
+        DWORD pid{};
+        if(!(tries%25))VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1);
+        if(VMMDLL_PidGetFromName(Dma::vmm,const_cast<char*>(Wardogs::ProcessName),&pid)){
+            base=VMMDLL_ProcessGetModuleBaseU(Dma::vmm,pid,Wardogs::ProcessName);
+            if(base)Dma::pid=pid;
+        }
+        if(!base){if(!tries)Log("Waiting for %s ...",Wardogs::ProcessName);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));}
+    }
+    if(!base){Log("ERROR: game process not found within 60 seconds.");return 1;}
+    Log("Game found: PID %lu, module 0x%llX",Dma::pid,static_cast<unsigned long long>(base));
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
+        [&](const auto& ranges){memory.Prefetch(ranges);});
+    {std::vector<std::string> build;ThrowWatch::LogBuildIdentity(reader,base,build);}
+    Wardogs::Dump::Reflection reflection(base,reader,[&](const auto& ranges){memory.Prefetch(ranges);});
+    const auto anchors=reflection.Verify(objectsRva);
+    if(!anchors.Ok()){
+        Log("FAIL: object table or name pool unusable (header %d, walk %d, names %d). Try --objects=0x... first.",
+            anchors.header,anchors.walk,anchors.names);
+        return 1;
+    }
+    // Names: our own unbounded cache (Reader's clears at 16k entries, and a
+    // full dump touches far more).
+    std::unordered_map<std::uint32_t,std::string> names;
+    auto name=[&](std::uint32_t id)->std::string{
+        if(auto it=names.find(id);it!=names.end())return it->second;
+        auto n=reader.Name(id);
+        if(!n.empty())names.emplace(id,n);
+        return n;
+    };
+    // Pass 1: classify every object by its class's name.
+    std::unordered_map<std::uint64_t,std::string> classNames;
+    std::vector<std::uint64_t> structs,enums;
+    double last=Seconds();const double start=last;
+    int scanned=0;
+    reflection.ForEachObject([&](std::uint64_t object,std::uint64_t klass,std::uint32_t){
+        ++scanned;
+        auto it=classNames.find(klass);
+        if(it==classNames.end()){
+            std::uint32_t id{};
+            it=classNames.emplace(klass,reader.Read(klass+Wardogs::Usmap::Layout::ObjectName,id)?name(id):std::string{}).first;
+        }
+        if(Wardogs::Usmap::IsStructClass(it->second))structs.push_back(object);
+        else if(Wardogs::Usmap::IsEnumClass(it->second))enums.push_back(object);
+    },[&](int percent){if(Seconds()-last>=2){Log("Scanning objects: %d%%",percent);last=Seconds();}});
+    Log("Scanned %d objects in %.1f s: %zu structs/classes, %zu enums.",scanned,Seconds()-start,structs.size(),enums.size());
+    if(structs.empty()){Log("FAIL: no struct objects found.");return 1;}
+    memory.Clear();
+
+    Wardogs::Usmap::UsmapWalker walker([&](std::uint64_t a,void* d,std::size_t n){return memory.Read(a,d,n);},name);
+    {
+        std::vector<std::uint64_t> sample;
+        for(std::size_t i=0;i<enums.size()&&sample.size()<200;i+=std::max<std::size_t>(1,enums.size()/200))sample.push_back(enums[i]);
+        const auto offset=walker.DetectEnumNames(sample);
+        if(offset)Log("UEnum::Names detected at +0x%llX (sampled %zu enums).",static_cast<unsigned long long>(offset),sample.size());
+        else Log("WARN: UEnum::Names not found at any candidate offset; enums will be empty and enum values unreadable.");
+    }
+    std::vector<Wardogs::Usmap::Enum> outEnums;
+    int enumFails=0;
+    for(const auto e:enums){
+        if(!running)break;
+        if(auto got=walker.ReadEnum(e))outEnums.push_back(std::move(*got));else ++enumFails;
+    }
+    Log("Enums: %zu read, %d unreadable.",outEnums.size(),enumFails);
+    std::vector<Wardogs::Usmap::Struct> outStructs;
+    int structFails=0;
+    last=Seconds();
+    for(std::size_t i=0;i<structs.size()&&running;++i){
+        if(auto got=walker.ReadStruct(structs[i]))outStructs.push_back(std::move(*got));else ++structFails;
+        if(Seconds()-last>=2){Log("Structs: %zu/%zu (%d properties so far)",i+1,structs.size(),walker.stats.properties);last=Seconds();}
+        if(!(i%4000))memory.Clear(); // bound the page cache; names stay cached
+    }
+    if(!running){Log("Interrupted; nothing written.");return 1;}
+    Log("Structs: %zu read, %d unnamed; %d properties, %d broken links, %d truncated chains, %.1f s total.",
+        outStructs.size(),structFails,walker.stats.properties,walker.stats.badLinks,walker.stats.truncatedChains,Seconds()-start);
+    for(const auto& [type,count]:walker.stats.unknownTypes)Log("  unknown property type %-36s x%d",type.c_str(),count);
+
+    // Spot checks against well-known engine types.
+    auto typeText=[](const Wardogs::Usmap::PropType& t){
+        std::string s=std::to_string(int(t.type));
+        if(!t.structName.empty())s+=" "+t.structName;
+        if(!t.enumName.empty())s+=" "+t.enumName;
+        for(const auto& in:t.inner)s+=" <"+std::to_string(int(in.type))+(in.structName.empty()?"":" "+in.structName)+">";
+        return s;
+    };
+    for(const char* want:{"Vector","Transform","StaticMeshComponent","BodyInstance"}){
+        const auto it=std::find_if(outStructs.begin(),outStructs.end(),[&](const auto& s){return s.name==want;});
+        if(it==outStructs.end()){Log("  check %-20s not found",want);continue;}
+        std::string props;
+        for(std::size_t k=0;k<it->properties.size()&&k<8;++k)
+            props+=(k?", ":"")+it->properties[k].name+"["+typeText(it->properties[k].type)+"]";
+        Log("  check %-20s super '%s', %zu own props: %s%s",want,it->super.c_str(),it->properties.size(),props.c_str(),
+            it->properties.size()>8?", ...":"");
+    }
+    for(const char* want:{"ECollisionChannel","ECollisionEnabled"}){
+        const auto it=std::find_if(outEnums.begin(),outEnums.end(),[&](const auto& e){return e.name==want;});
+        if(it==outEnums.end()){Log("  check %-20s not found",want);continue;}
+        std::string entries;
+        for(std::size_t k=0;k<it->entries.size()&&k<5;++k)
+            entries+=(k?", ":"")+it->entries[k].first+"="+std::to_string(it->entries[k].second);
+        Log("  check %-20s %zu entries: %s",want,it->entries.size(),entries.c_str());
+    }
+
+    const auto bytes=Wardogs::Usmap::WriteUsmap(outEnums,outStructs);
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(outPath).parent_path(),ec);
+    std::ofstream out(outPath,std::ios::binary|std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(bytes.data()),std::streamsize(bytes.size()));
+    if(!out){Log("ERROR: cannot write %s.",outPath.c_str());return 1;}
+    Log("Wrote %s (%.2f MB). Check it with: MapBake usmapcheck --usmap %s",outPath.c_str(),bytes.size()/1048576.0,outPath.c_str());
+    return 0;
+}
 static int Usage(){
     Log("Wardogs Tools: console-only diagnostic and investigative utilities.");
     Log("Usage: WardogsTools.exe <mode> [options]");
@@ -7641,6 +7781,7 @@ static int Usage(){
         "--scan-module      find byte pattern in a module: <module.sys> <hexpattern>",
         "--scan-ripref      find RIP-relative refs to an address: <module.sys> 0xTARGET [--range=N]",
         "--find-pak-key     scan the game image for the pak AES key callback [--out=<file>]",
+        "--dump-usmap       write a CUE4Parse .usmap from live reflection [--out=<file>] [--objects=0x<rva>]",
         "--find-squad        resolve squad membership [--squadmate=name]",
         "--find-actors       standalone level actor array discovery",
         "--watch-projectiles grenade/mortar motion discovery [--seconds=N] [--classes: name every moving projectile, type histogram, shell target/velocity fields] [--track=<name,...>: follow named types from the moment they appear]",
@@ -7710,6 +7851,7 @@ int main(int argc,char** argv){
     if(argc>1&&std::string_view(argv[1])=="--scan-module") return ScanModuleMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--scan-ripref") return ScanRiprefMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--find-pak-key") return FindPakKeyMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--dump-usmap") return DumpUsmapMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--find-squad") return FindSquadMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--find-actors") return FindActorsMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--watch-projectiles") return WatchProjectilesMode(argc,argv);

@@ -17,6 +17,7 @@
 #include "ThrowArcChecks.h"
 #include "MapDataChecks.h"
 #include "PakKeyChecks.h"
+#include "UsmapChecks.h"
 
 using namespace Wardogs;
 static void Require(bool ok,const char* message){if(!ok)throw std::runtime_error(message);}
@@ -90,6 +91,7 @@ int main(){
         OptimizationTests::ThrowArcTests::ThrowArcChecks();
         OptimizationTests::MapDataTests::MapDataChecks();
         OptimizationTests::PakKeyTests::PakKeyChecks();
+        OptimizationTests::UsmapTests::UsmapChecks();
         std::cout<<"PASS: all checks\n";
         return 0;
     }catch(const std::exception& e){std::cerr<<"FAIL: "<<e.what()<<"\n";return 1;}
