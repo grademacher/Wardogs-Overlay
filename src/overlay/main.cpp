@@ -32,6 +32,8 @@
 #include "overlay/WorldJumps.h"
 #include "overlay/StepFill.h"
 #include "overlay/ThrowArc.h"
+#include "overlay/ThrowArcScene.h"
+#include "overlay/MapData.h"
 #include "overlay/Smoothing.h"
 #include <cfloat>
 #include "overlay/MapOverlay.h"
@@ -42,9 +44,9 @@
 #include "imgui_impl_dx11.h"
 #include "FuserColors.h"
 using Microsoft::WRL::ComPtr;
-enum ColorSlot {BoxColor,BoneColor,DistanceColor,NameColor,IndicatorColor,DownedColor,HealthHigh,HealthMid,HealthLow,OutlineColor,ValueColor,WeaponOther,WeaponSMG,WeaponPistol,WeaponSniper,WeaponMarksman,WeaponAssault,WeaponLMG,WeaponShotgun,WeaponLauncher,MapLonestar,MapValkyra,MapManticore,MapUnknown,SnaplineColor,GrenadeColor,SquadColor,MortarColor,MineColor,VehicleColor,ColorCount};
-static const char* colorLabels[ColorCount]={"Box","Skeleton","Distance","Player names","Indicator","Downed players","Health - high","Health - medium","Health - low","Outline","Player value","Weapon - Other","Weapon - SMG","Weapon - Pistol","Weapon - Sniper","Weapon - Marksman","Weapon - Assault","Weapon - LMG","Weapon - Shotgun","Weapon - Launcher","Map - Lonestar","Map - Valkyra","Map - Manticore","Map - Unknown","Snaplines","Grenades","Squad","Mortars","Mines","Vehicles"};
-static const wchar_t* colorKeys[ColorCount]={L"Box",L"Skeleton",L"Distance",L"Names",L"Indicator",L"Downed",L"HealthHigh",L"HealthMid",L"HealthLow",L"Outline",L"PlayerValue",L"WeaponOther",L"WeaponSMG",L"WeaponPistol",L"WeaponSniper",L"WeaponMarksman",L"WeaponAssault",L"WeaponLMG",L"WeaponShotgun",L"WeaponLauncher",L"MapLonestar",L"MapValkyra",L"MapManticore",L"MapUnknown",L"Snaplines",L"Grenades",L"Squad",L"Mortars",L"Mines",L"Vehicles"};
+enum ColorSlot {BoxColor,BoneColor,DistanceColor,NameColor,IndicatorColor,DownedColor,HealthHigh,HealthMid,HealthLow,OutlineColor,ValueColor,WeaponOther,WeaponSMG,WeaponPistol,WeaponSniper,WeaponMarksman,WeaponAssault,WeaponLMG,WeaponShotgun,WeaponLauncher,MapLonestar,MapValkyra,MapManticore,MapUnknown,SnaplineColor,GrenadeColor,SquadColor,MortarColor,MineColor,VehicleColor,GrenadePathColor,ColorCount};
+static const char* colorLabels[ColorCount]={"Box","Skeleton","Distance","Player names","Indicator","Downed players","Health - high","Health - medium","Health - low","Outline","Player value","Weapon - Other","Weapon - SMG","Weapon - Pistol","Weapon - Sniper","Weapon - Marksman","Weapon - Assault","Weapon - LMG","Weapon - Shotgun","Weapon - Launcher","Map - Lonestar","Map - Valkyra","Map - Manticore","Map - Unknown","Snaplines","Grenades","Squad","Mortars","Mines","Vehicles","Grenade path"};
+static const wchar_t* colorKeys[ColorCount]={L"Box",L"Skeleton",L"Distance",L"Names",L"Indicator",L"Downed",L"HealthHigh",L"HealthMid",L"HealthLow",L"Outline",L"PlayerValue",L"WeaponOther",L"WeaponSMG",L"WeaponPistol",L"WeaponSniper",L"WeaponMarksman",L"WeaponAssault",L"WeaponLMG",L"WeaponShotgun",L"WeaponLauncher",L"MapLonestar",L"MapValkyra",L"MapManticore",L"MapUnknown",L"Snaplines",L"Grenades",L"Squad",L"Mortars",L"Mines",L"Vehicles",L"GrenadePath"};
 struct Settings {
     bool esp=true,box=true,skeleton=true,distance=true,team=true,downed=false,indicator=true,health=true,healthHideFull=false,grenades=true,grenadeRadar=true,visibilityTint=true,mortars=true,mines=true;
     bool names=true,weapon=false,playerValue=false,blackBackground=true,map=false,compactLabels=false;
@@ -54,7 +56,7 @@ struct Settings {
     bool compass=true,squadPanel=true,squadEsp=true,squadRadar=true,radarDownedLock=true;
     bool smoothing=true; // light smoothing of drawn players (Smoothing.h)
     bool stepFill=true; // fill held positions between the game's updates (StepFill.h)
-    bool grenadePath=true; // grenade throw path preview: polls the held item (ini and menu: plan Task 8)
+    bool grenadePath=true; // grenade throw path preview: polls the held item, draws the arc while a frag is in hand
     int radarRange=200,radarSize=240,radarX=0,radarY=0,radarBlipBorder=2;
     int squadX=0,squadY=30;
     int range=1000,indicatorRange=300,mapRange=1000,snaplineFreeZone=200;
@@ -69,7 +71,7 @@ struct Settings {
         {.39f,.86f,1,1},{.39f,.86f,1,1},{1,1,1,1},{1,1,1,1},{.39f,.86f,1,1},{1,.72f,.25f,1},
         {.2f,.9f,.25f,1},{1,.85f,.1f,1},{1,.15f,.15f,1},FuserColors::Outline,
         {.35f,1,.55f,1},{1,1,1,1},{.25f,.85f,1,1},{1,.85f,.35f,1},{1,.35f,.5f,1},{.8f,.55f,1,1},{.4f,1,.5f,1},{1,.6f,.2f,1},{.9f,.5f,.8f,1},{1,.3f,.2f,1}, {.15f,.6f,1,1},{1,.2f,.2f,1},{.15f,.9f,.3f,1},{.7f,.7f,.7f,1},{.39f,.86f,1.f,.75f},{1,.55f,.15f,1},
-        {.25f,1,.55f,1},{1,.19f,.19f,1},{1,.85f,.2f,1},{.75f,.55f,1,1}
+        {.25f,1,.55f,1},{1,.19f,.19f,1},{1,.85f,.2f,1},{.75f,.55f,1,1},{1,.4392157f,.8784314f,1} // grenade path: FFE070FF in the ini
     }};
 };
 static Settings settings;
@@ -80,6 +82,11 @@ static Wardogs::DrawPolicy MakePolicy(const Settings& s){
     p.showDowned=s.downed;p.healthBars=s.esp&&s.health;p.squadPanel=s.squadPanel;p.espDrawn=s.esp;return p;
 }
 static std::filesystem::path configPath;
+static std::wstring gameInstallDir; // ini GameInstallDir (SettingsFile)
+// Baked map data for the throw arc (MapData.h), from the mapdata folder next
+// to the exe. Created in main before any thread starts; its loader thread runs
+// with the game connected. The self-test draws over arcTestTiles instead.
+static std::unique_ptr<Wardogs::MapData> mapData;
 static std::mutex stateMutex;
 static std::atomic<bool> rescan{false},processReady{false};
 // One motion read per displayed frame: the render loop triggers it, the motion
@@ -114,7 +121,7 @@ static void SettingsFile(bool save) {
     boolean(L"MMap",settings.map);boolean(L"BlackBackground",settings.blackBackground);boolean(L"Enabled",settings.esp);boolean(L"Box",settings.box);boolean(L"Skeleton",settings.skeleton);
     boolean(L"Distance",settings.distance);boolean(L"TeamCheck",settings.team);boolean(L"ShowDowned",settings.downed);
     boolean(L"Indicator",settings.indicator);boolean(L"HealthBar",settings.health);boolean(L"HealthBarHideFull",settings.healthHideFull);boolean(L"PlayerNames",settings.names);boolean(L"CurrentWeapon",settings.weapon);boolean(L"WeaponTypeLabels",settings.weaponTypeLabels);boolean(L"PlayerValue",settings.playerValue);boolean(L"VisibilityTint",settings.visibilityTint);
-    boolean(L"Grenades",settings.grenades);boolean(L"GrenadeRadar",settings.grenadeRadar);boolean(L"Mortars",settings.mortars);boolean(L"Mines",settings.mines);
+    boolean(L"Grenades",settings.grenades);boolean(L"GrenadePath",settings.grenadePath);boolean(L"GrenadeRadar",settings.grenadeRadar);boolean(L"Mortars",settings.mortars);boolean(L"Mines",settings.mines);
     boolean(L"Vehicles",settings.vehicles);boolean(L"VehiclesEmpty",settings.vehiclesEmpty);boolean(L"VehicleLabels",settings.vehicleLabels);boolean(L"VehicleRadar",settings.vehicleRadar);boolean(L"VehiclesHideFriendly",settings.vehiclesHideFriendly);
     boolean(L"Radar",settings.radar);boolean(L"RadarDowned",settings.radarDowned);boolean(L"CompactLabels",settings.compactLabels);boolean(L"Snaplines",settings.snaplines);
     boolean(L"SkeletonArms",settings.skeletonArms);boolean(L"SkeletonHands",settings.skeletonHands);boolean(L"SkeletonFeet",settings.skeletonFeet);boolean(L"SkeletonHead",settings.skeletonHead);
@@ -144,10 +151,15 @@ static void SettingsFile(bool save) {
     number(L"GrenadeRadius",settings.grenadeRadius,10,100);number(L"MortarRadius",settings.mortarRadius,10,150);number(L"MineRadius",settings.mineRadius,10,100);
     number(L"GrenadePointer",settings.grenadePointer,0,20);
     number(L"VehicleRange",settings.vehicleRange,10,1000);
+    // The game's install folder, to tell when the baked map data is older than
+    // the game files (empty: no check). Not part of Settings: read at startup.
+    if(save)WritePrivateProfileStringW(L"ESP",L"GameInstallDir",gameInstallDir.c_str(),configPath.c_str());
+    else{wchar_t dir[MAX_PATH]{};GetPrivateProfileStringW(L"ESP",L"GameInstallDir",gameInstallDir.c_str(),dir,MAX_PATH,configPath.c_str());gameInstallDir=dir;}
 }
 static void Discover(std::uint64_t base,std::stop_token stop) {
     Dma::transferThreadName="discovery";
     double lastWeaponReport=Seconds(),lastMissReport=Seconds();
+    std::uint64_t namedWorld=0; // world whose name went to the map data
     Dma::FrameMemory memory;
     Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},[&](const auto& ranges){memory.Prefetch(ranges);});
     while(running&&!stop.stop_requested()){
@@ -185,6 +197,14 @@ static void Discover(std::uint64_t base,std::stop_token stop) {
                 Log("Skeleton setups with no pose (per roster scan and player, what each bone array showed):%s",text.c_str());
             }
             reader.skeletonMisses.clear();
+        }
+        // The map data folder is named after the world (its object name, e.g.
+        // NorthAmerica), read once per world change. An unread name is
+        // retried on the next pass; MapData never uses another world's data.
+        if(valid&&mapData&&opts.grenadePath&&frame.world!=namedWorld){
+            std::uint32_t id{};
+            const auto name=reader.Read(frame.world+0x18,id)&&id?reader.Name(id):std::string{};
+            if(!name.empty()){namedWorld=frame.world;mapData->SetWorld(name,"");Log("Map data: world '%s'",name.c_str());}
         }
         Status(frame.status);
         {
@@ -247,8 +267,27 @@ static int radarFarBlips=0; // self-test: frames the radar drew the test frame's
 static std::atomic<bool> radarDumpRequested{false};
 // Grenade in hand for the throw path preview (KeyWorker's 60 ms poll).
 static Wardogs::ThrowArc::ThrowState throwState;
-[[maybe_unused]] static Wardogs::ThrowArc::ThrowState GetThrowState(){ // read by the arc draw (plan Task 8)
-    std::lock_guard lock(stateMutex);return throwState;}
+static Wardogs::ThrowArc::ThrowState GetThrowState(){std::lock_guard lock(stateMutex);return throwState;}
+static std::shared_ptr<const Wardogs::MapTiles::TileSet> arcTestTiles;
+static std::shared_ptr<const Wardogs::MapTiles::TileSet> ArcTiles(){
+    if(arcTestTiles)return arcTestTiles;
+    if(mapData)return mapData->Snapshot();
+    static const auto none=std::make_shared<const Wardogs::MapTiles::TileSet>();return none;
+}
+static int arcsDrawn=0,arcMarkers=0; // self-test: frames that drew the arc and its end marker
+// Every 250 ms with the preview on: load and drop tiles around the player
+// (from the discovery frame) and stamp buildables. File reads only, no DMA.
+static void MapDataWorker(std::stop_token stop){
+    while(running&&!stop.stop_requested()){
+        if(mapData&&GetSettings().grenadePath){
+            Wardogs::Vector at{};bool have=false;
+            {std::lock_guard lock(stateMutex);if(discovery&&discovery->valid&&discovery->local.position.Valid()){at=discovery->local.position;have=true;}}
+            if(have)mapData->SetCenter(at);
+            mapData->Pump();
+        }
+        Pause(std::chrono::milliseconds(250));
+    }
+}
 // The target-PC key-state array (win32kbase), seen through the game process
 // or a same-session csrss; 0 when not found (the ESP toggle key is then off).
 static DWORD FindKeyStateView(DWORD gamePid,std::uint64_t& modBase){
@@ -368,6 +407,9 @@ static void Worker() {
         });
         std::jthread projectileThread([base](std::stop_token stop){
             try{ProjectileWorker(base,stop);}catch(const std::exception& e){Log("Projectile reader stopped: %s",e.what());}
+        });
+        std::jthread mapDataThread([](std::stop_token stop){
+            try{MapDataWorker(stop);}catch(const std::exception& e){Log("Map data loader stopped: %s",e.what());}
         });
         std::jthread keyThread([pid,base](std::stop_token stop){
             try{KeyWorker(pid,base,stop);}catch(const std::exception& e){Log("Hotkey reader stopped: %s",e.what());}
@@ -942,6 +984,52 @@ static void ClearLabel(ImDrawList* draw,ImVec2 centerTop,const char* text,ImU32 
     for(auto offset:offsets)draw->AddText(font,size,{origin.x+offset.x,origin.y+offset.y},outline,text);
     draw->AddText(font,size,origin,foreground,text);
 }
+// Grenade path preview: while a frag is in hand, the throw arc from the
+// camera to where it ends. End marker: filled dot = hits map data, hollow ring
+// = lands at your feet height over unloaded map data, ring with 4 ticks = the
+// fuse ends it in the air, none = still flying at the time limit.
+static void DrawThrowArc(ImDrawList* draw,const Wardogs::ProjectionContext& projection,const Wardogs::Frame& frame,const Settings& opts,float scale,float width,float height){
+    namespace TA=Wardogs::ThrowArc;
+    static TA::OwnerVelocity ownerVelocity; // render thread only
+    const auto state=GetThrowState();
+    if(!TA::ShouldDrawArc(state,Seconds(),opts.grenadePath)){ownerVelocity.Clear();return;}
+    const bool feet=frame.local.position.Valid();
+    const auto velocity=ownerVelocity.Update(frame.local.position,frame.captureTime>0?frame.captureTime:Seconds());
+    const auto tiles=ArcTiles();
+    const auto arc=TA::ComputeArc(frame.camera,TA::ParamsFor(state.mode,frame.camera.rotation.x,velocity),*tiles,
+        feet?frame.local.position.z-Wardogs::Offsets::PlayerFeetDrop:-1e9,state.fuseLeft);
+    if(arc.points.size()<2)return;
+    const auto color=PackedColor(opts.colors[GrenadePathColor]),outline=PackedColor(opts.colors[OutlineColor]);
+    // Points behind the camera, or projected absurdly far off screen, split the line.
+    const float limit=4*std::max(width,height);
+    std::vector<ImVec2> run;run.reserve(arc.points.size());bool drew=false;
+    auto flush=[&]{
+        if(run.size()>=2){
+            draw->AddPolyline(run.data(),int(run.size()),outline,ImDrawFlags_None,5.f*scale);
+            draw->AddPolyline(run.data(),int(run.size()),color,ImDrawFlags_None,2.5f*scale);
+            drew=true;
+        }
+        run.clear();};
+    for(const auto& p:arc.points){
+        ImVec2 s;
+        if(Project(projection,p,s)&&std::fabs(s.x)<limit&&std::fabs(s.y)<limit)run.push_back(s);else flush();
+    }
+    flush();
+    if(drew)++arcsDrawn;
+    ImVec2 c;
+    if(arc.how==TA::ArcEnd::TimeLimit||!Project(projection,arc.end,c)||c.x<-30||c.x>width+30||c.y<-30||c.y>height+30)return;
+    const float r=7.f*scale; // as the grenade dot
+    if(arc.how==TA::ArcEnd::Hit){draw->AddCircleFilled(c,r,outline,24);draw->AddCircleFilled(c,r-2.f*scale,color,24);}
+    else{
+        draw->AddCircle(c,r,outline,24,4.5f*scale);draw->AddCircle(c,r,color,24,2.f*scale);
+        if(arc.how==TA::ArcEnd::Fuse)for(int k=0;k<4;++k){
+            const float a=(45.f+90.f*k)*3.14159265f/180.f,dx=std::cos(a),dy=std::sin(a);
+            const ImVec2 in{c.x+dx*(r+2.f*scale),c.y+dy*(r+2.f*scale)},out{c.x+dx*(r+8.f*scale),c.y+dy*(r+8.f*scale)};
+            draw->AddLine(in,out,outline,4.5f*scale);draw->AddLine(in,out,color,2.f*scale);
+        }
+    }
+    ++arcMarkers;
+}
 static bool DrawMap(const Wardogs::Frame& frame,const Settings& opts,float width,float height){
     if(!opts.map)return false;
     Wardogs::MapOverlay::View map;
@@ -1303,6 +1391,7 @@ static void Draw(const Wardogs::Frame& frame,const Settings& opts,float width,fl
         const std::string label=Wardogs::MortarLabel(impact.secondsLeft,std::hypot(d.x,d.y)/100.);
         ClearLabel(draw,{float(x),float(y)-labelSize-6.f*scale},label.c_str(),mortar,outline,labelSize,compact);
      }}
+    DrawThrowArc(draw,projection,frame,opts,scale,width,height);
     recentLabelPlayers=labelPlayers;
 }
 // Radar position is a percentage of the free screen area (0/0 = top-left,
@@ -1583,6 +1672,25 @@ static bool Menu(const std::string& message,double readMs,double ageMs){
         changed|=ImGui::SliderInt("Off-screen pointer",&edit.grenadePointer,0,20,edit.grenadePointer?"%d m":"off",ImGuiSliderFlags_AlwaysClamp);
         if(ImGui::IsItemHovered())ImGui::SetTooltip("Arrow around the crosshair toward a grenade this close that is out of view.");
         ImGui::Unindent(16);}
+    changed|=ImGui::Checkbox("Grenade path preview",&edit.grenadePath);
+    if(ImGui::IsItemHovered())ImGui::SetTooltip("While you hold a frag grenade: its throw path and where it lands.\nFilled dot: hits the map. Ring: lands at your feet height (no map data there).\nRing with ticks: bursts in the air.");
+    if(edit.grenadePath){ImGui::Indent(16);
+        using State=Wardogs::MapStatus::State;
+        const auto st=mapData?mapData->Status():Wardogs::MapStatus{};
+        switch(st.state){
+        case State::Ready:
+            // No build id is read from the game, so the bake's own date stands in.
+            if(!st.baked.empty())ImGui::TextDisabled("map data for %s, baked %s",st.world.c_str(),st.baked.substr(0,10).c_str());
+            break;
+        case State::NoWorld:ImGui::TextDisabled("map not recognized");break;
+        case State::NoBake:ImGui::TextDisabled("no map data for %s: run bake.ps1",st.world.empty()?"this map":st.world.c_str());break;
+        case State::Stale:ImGui::TextDisabled("map data out of date: run bake.ps1");break;
+        case State::UnknownBuildable:ImGui::TextDisabled("unknown structure %s ignored",st.detail.substr(st.detail.rfind(' ')+1).c_str());break;
+        }
+        if(!st.detail.empty()&&ImGui::IsItemHovered())ImGui::SetTooltip("%s",st.detail.c_str());
+        if(st.state!=State::Ready&&st.state!=State::UnknownBuildable)ImGui::TextDisabled("without map data the path ends at your feet height");
+        if(!GetThrowState().holdKnown)ImGui::TextDisabled("throw mode unknown: assuming overhand");
+        ImGui::Unindent(16);}
     changed|=ImGui::Checkbox("Mortar warning",&edit.mortars);
     if(edit.mortars){ImGui::Indent(16);changed|=ImGui::SliderInt("Mortar radius",&edit.mortarRadius,10,150,"%d m",ImGuiSliderFlags_AlwaysClamp);ImGui::Unindent(16);}
     changed|=ImGui::Checkbox("Mine warning",&edit.mines);
@@ -1773,6 +1881,12 @@ int main(int argc,char** argv){
     if(radarTest){settings.esp=false;menu=false;}
     configPath=std::filesystem::path(exe).parent_path()/(exeStem.wstring()+L".ini");
     if(!test){SettingsFile(false);Log("Settings loaded. Connecting DMA and game before creating the overlay...");}
+    if(!test){
+        const auto root=std::filesystem::path(exe).parent_path()/L"mapdata";
+        mapData=std::make_unique<Wardogs::MapData>(root);
+        if(!gameInstallDir.empty())mapData->SetInstallDir(gameInstallDir);
+        Log("Map data folder: %s (game files check: %s)",root.string().c_str(),gameInstallDir.empty()?"off, GameInstallDir not set":"on");
+    }
     std::thread worker;
     if(!test){
         worker=std::thread([]{try{Worker();}catch(const std::exception& e){Log("ERROR: reader stopped: %s",e.what());running=false;}});
@@ -1832,6 +1946,11 @@ int main(int argc,char** argv){
          for(int shift:{0,8,16})if((int((px>>shift)&0xFF)*a+254)/255<FuserColors::MinChannel){fuserOk=false;Log("Fuser: legacy outline still near-black (%08X)",px);break;}}
         Log("%s: fuser-safe palette (brightest channel >= %d over the black backdrop)",fuserOk?"PASS":"FAIL",FuserColors::MinChannel);
         captureOk=captureOk&&fuserOk;
+        // Grenade path: a synthetic map, and each lane's throw ends as expected.
+        arcTestTiles=Wardogs::ThrowArc::Scene::Build();
+        {const auto why=Wardogs::ThrowArc::Scene::SceneChecks(*arcTestTiles);
+         Log("%s: grenade path ends on the synthetic map (ground, wall, window, roof, structure, fuse, no data)%s%s",why.empty()?"PASS":"FAIL",why.empty()?"":": ",why.c_str());
+         captureOk=captureOk&&why.empty();}
         // Synthetic reader: answers each render trigger with TestFrame through
         // the read channel, like the motion worker does with game reads.
         worker=std::thread([testStart]{
@@ -1908,6 +2027,7 @@ int main(int argc,char** argv){
         ImGui_ImplDX11_NewFrame();ImGui_ImplWin32_NewFrame();ImGui::NewFrame();
         std::string message;{std::lock_guard lock(stateMutex);message=status;}
         auto renderSettings=GetSettings();
+        if(test){std::lock_guard lock(stateMutex);throwState={true,Wardogs::ThrowArc::ThrowMode::None,false,-1.f,Seconds()};} // a frag in hand
         if(test){renderSettings.radar=true;renderSettings.vehicles=renderSettings.vehicleLabels=renderSettings.vehicleRadar=renderSettings.vehiclesEmpty=renderSettings.vehiclesHideFriendly=true;renderSettings.weapon=true;} // the test frame's vehicles
         Wardogs::Published published;
         {
@@ -1968,6 +2088,7 @@ int main(int argc,char** argv){
         // Seated players keep their weapon label (live 2026-12-13): the test
         // frame's gunner and passenger draw theirs.
         if(test&&frames==59){const bool seated=seatedWeaponLabels>0;Log("%s: seated weapon labels drawn (%d)",seated?"PASS":"FAIL",seatedWeaponLabels);captureOk=captureOk&&seated;}
+        if(test&&frames==59){const bool arc=arcsDrawn>0&&arcMarkers>0;Log("%s: grenade path drawn with its end marker (%d frames, %d markers)",arc?"PASS":"FAIL",arcsDrawn,arcMarkers);captureOk=captureOk&&arc;}
         if(test&&frames==59){const bool farDrawn=radarFarBlips>0;Log("%s: radar far vehicle blips drawn (%d)",farDrawn?"PASS":"FAIL",radarFarBlips);captureOk=captureOk&&farDrawn;}
         if(test&&frames==59)captureOk=CapturePng(std::filesystem::temp_directory_path()/L"WardogsLite-self-test.png",blackBackground)&&captureOk;
         stageStart=Clock::now();

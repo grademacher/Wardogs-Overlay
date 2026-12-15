@@ -98,6 +98,7 @@ inline void BuildableStampBlocks(){
     TempDir d;WriteGrid(d.p,"Alpha",0,1);WriteManifest(d.p,"Alpha","");WriteBox(d.p,"Box");
     MapData m(d.p);m.SetWorld("Alpha","");m.SetCenter({500,500,0});m.SetBuildables({Box(7)});m.Pump();
     Expect(m.Status().state==MapStatus::State::Ready,"known buildable should keep Ready");
+    Expect(m.Status().world=="Alpha"&&m.Status().baked=="2026-12-01T00:00:00Z","status should name the world and the bake time");
     auto s=m.Snapshot();using Hit=TileSet::Hit;
     Expect(s->Probe({500,500,50})==Hit::Solid,"center of the box should be solid");
     Expect(s->Probe(Rot30(45,45,50))==Hit::Solid,"rotated corner region should be solid");

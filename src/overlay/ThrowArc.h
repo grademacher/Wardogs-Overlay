@@ -55,6 +55,31 @@ inline ArcParams ParamsFor(ThrowMode mode,double eyePitchDeg,Vector pawnVelocity
     if(pawnVelocity.Valid())prm.ownerVelocity=pawnVelocity*m.ownerInfluence;
     return prm;
 }
+// The local player's velocity for the throw, from positions over the last
+// 0.1-0.3 s: the game moves the player less often than the overlay draws, so
+// one frame's step is noisy. A gap, a bad sample or a jump faster than
+// MaxCmS (a respawn or teleport) starts over at zero.
+struct OwnerVelocity{
+    static constexpr double Window=.3,MinSpan=.1,Gap=.25,MaxCmS=3000;
+    struct Sample{Vector p;double t;};
+    std::vector<Sample> samples;
+    void Clear(){samples.clear();}
+    Vector Update(Vector p,double t){
+        if(!p.Valid(1e8)||!std::isfinite(t)){Clear();return {};}
+        if(!samples.empty()){
+            const auto& last=samples.back();
+            if(t<last.t||t-last.t>Gap||(p-last.p).Length()>MaxCmS*std::max(t-last.t,1/60.))Clear();
+            else if(t==last.t)samples.pop_back(); // the same read drawn again
+        }
+        samples.push_back({p,t});
+        std::size_t drop=0;while(drop+1<samples.size()&&t-samples[drop].t>Window)++drop;
+        samples.erase(samples.begin(),samples.begin()+std::ptrdiff_t(drop));
+        const double span=t-samples.front().t;
+        if(span<MinSpan)return {};
+        const Vector v=(p-samples.front().p)*(1/span);
+        return v.Length()<=MaxCmS?v:Vector{};
+    }
+};
 enum class ArcEnd{Hit,Fallback,Fuse,TimeLimit};
 struct Arc{std::vector<Vector> points;Vector end{};ArcEnd how=ArcEnd::TimeLimit;};
 

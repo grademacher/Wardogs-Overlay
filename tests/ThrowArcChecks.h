@@ -1,6 +1,7 @@
 #pragma once
 // Throw arc: integration against map tiles, fuse, ground fallback, degenerate aims.
 #include "../src/overlay/ThrowArc.h"
+#include "../src/overlay/ThrowArcScene.h"
 #include <chrono>
 #include <string>
 #include <iostream>
@@ -130,6 +131,22 @@ inline void ArcDampingMatchesClosedForm(){
     const double want=V*(1-std::exp(-.02))/.02;
     Expect(a.how==ArcEnd::Fuse&&Near(a.end.x,want,1),"damped flight distance at 1 s");
 }
+inline void OwnerVelocityFromPositions(){
+    OwnerVelocity e;Vector v{};
+    // 440 cm/s along x, moved every 2nd frame (the game updates slower than the overlay draws)
+    for(int f=0;f<=30;f++){const double t=f/60.;const int step=f/2*2;v=e.Update({440.*step/60.,0,0},t);}
+    Expect(Near(v.x,440,40)&&Near(v.y,0,1e-9),"steady walk should give about 440 cm/s");
+    Expect(e.Update({440.*30/60.+5000,0,0},31/60.).Length()==0,"a teleport should start over at zero");
+    OwnerVelocity f;f.Update({0,0,0},1);
+    Expect(f.Update({100,0,0},1.05).Length()==0,"under 0.1 s of history gives no velocity");
+    Expect(f.Update({200,0,0},1.6).Length()==0,"a gap should start over");
+    Expect(f.Update({0,0,0},std::numeric_limits<double>::quiet_NaN()).Length()==0,"NaN time gives zero");
+}
+inline void SyntheticSceneEnds(){
+    const auto set=Scene::Build();
+    const auto why=Scene::SceneChecks(*set);
+    if(!why.empty())throw std::runtime_error("self-test scene: "+why);
+}
 inline void ArcBenchmark(){
     TileSet ts;for(int i=0;i<3;i++)for(int j=0;j<3;j++)ts.Add(FlatTile(i,j,0,true));
     double sink=0;const int N=10000;
@@ -176,7 +193,7 @@ inline void HeldGrenadePollRetriesEmptyName(){
 inline void ThrowArcChecks(){
     HeldGrenadePollDecodesOnChange();HeldGrenadePollFailureHidesArc();HeldGrenadePollRetriesEmptyName();
     ArcFlatGround();ArcHitsWall();ArcThroughWindow();ArcLandsOnRoof();ArcFuseEndsInAir();ArcFallsBackOnMissingTile();ArcVerticalAndNoHit();ArcDrag();
-    ParamsForMatchesGameCurves();ArcInheritsPlayerVelocity();ArcDampingMatchesClosedForm();ArcBenchmark();
+    ParamsForMatchesGameCurves();ArcInheritsPlayerVelocity();ArcDampingMatchesClosedForm();OwnerVelocityFromPositions();SyntheticSceneEnds();ArcBenchmark();
     std::cout<<"PASS: throw arc checks\n";
 }
 }

@@ -16,14 +16,15 @@
 #include <vector>
 
 namespace Wardogs {
-struct MapStatus{enum class State{Ready,NoWorld,NoBake,Stale,UnknownBuildable} state=State::NoWorld;std::string detail;};
+// world: the live world name; baked: the bake time from the manifest ("YYYY-MM-DDTHH:MM:SS" UTC), once read.
+struct MapStatus{enum class State{Ready,NoWorld,NoBake,Stale,UnknownBuildable} state=State::NoWorld;std::string detail,world,baked;};
 struct PlacedBuildable{std::uint64_t actor{};std::string type;Transform transform{};};
 
 namespace MapDataDetail{
 namespace fs=std::filesystem;
 constexpr double LoadRadiusCm=15000;
 struct Source{std::string path;std::uintmax_t size{};std::string mtime;};
-struct Manifest{std::string world,buildId;std::vector<Source> sources;};
+struct Manifest{std::string world,buildId,baked;std::vector<Source> sources;};
 
 // "YYYY-MM-DDTHH:MM:SS" (UTC, whole seconds) from a file time.
 inline std::string IsoSeconds(fs::file_time_type t){
@@ -77,6 +78,7 @@ inline bool ParseManifest(const std::string& text,Manifest& m){
     Json j{text};const std::size_t end=text.size();
     if(j.Skip(0)>=end||text[j.Skip(0)]!='{')return false;
     if(!j.StrKey("world",0,end,m.world)||m.world.empty())return false;
+    if(!j.StrKey("bakedUtc",0,end,m.baked))m.baked.clear(); // optional
     const std::size_t bi=j.Find("buildId",0,end);
     if(bi==std::string::npos)return false;
     if(text.compare(bi,4,"null")==0)m.buildId.clear();
@@ -172,13 +174,14 @@ private:
     void Publish(std::shared_ptr<const MapTiles::TileSet> s,MapStatus st){std::lock_guard g(m_);snap_=std::move(s);status_=std::move(st);}
     void Validate(const std::string& world,const std::string& liveBuild,const std::filesystem::path& install){
         using namespace MapDataDetail;using State=MapStatus::State;
-        ready_=false;worldStatus_={};
+        ready_=false;worldStatus_={};worldStatus_.world=world;
         auto fail=[&](State s,std::string d){worldStatus_.state=s;worldStatus_.detail=std::move(d);};
         if(world.empty()){fail(State::NoWorld,"world name unknown");return;}
         if(!SafeName(world)){fail(State::NoBake,"no map data for world '"+world+"'");return;}
         std::vector<std::uint8_t> bytes;Manifest man;
         if(!ReadAll(root_/world/"manifest.json",bytes)||!ParseManifest(std::string(bytes.begin(),bytes.end()),man)||man.world!=world){
             fail(State::NoBake,"no map data for world '"+world+"'");return;}
+        worldStatus_.baked=man.baked;
         if(!liveBuild.empty()&&!man.buildId.empty()&&liveBuild!=man.buildId){
             fail(State::Stale,"map data baked for build "+man.buildId+", game is build "+liveBuild);return;}
         if(!install.empty()){
