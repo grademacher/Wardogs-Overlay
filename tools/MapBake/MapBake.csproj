@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
@@ -11,6 +11,10 @@
     <!-- 1.2.2.202612 is the newest CUE4Parse NuGet; it defines EGame.GAME_UE5_7
          (the game is UE 5.7.4) and targets net10.0 only. Pinned exactly. -->
     <PackageReference Include="CUE4Parse" Version="1.2.2.202612" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="MapBake.Tests" />
   </ItemGroup>
 
 </Project>

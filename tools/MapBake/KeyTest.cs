@@ -27,14 +27,18 @@ internal static class KeyTest
             else Console.WriteLine($"WARN: --oodle path not found: {oodle} (the key test does not need it)");
         }
 
+        // Stream the file and de-duplicate with a hash set: the scanner can
+        // emit millions of candidates, so ReadAllLines + List.Contains (O(n^2))
+        // would not finish.
         var candidates = new List<string>();
-        foreach (var raw in File.ReadAllLines(keysFile))
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var raw in File.ReadLines(keysFile))
         {
             var tok = raw.Trim().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
             if (tok.Length == 0) continue;
             var hex = tok[0];
             if (!hex.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) hex = "0x" + hex;
-            if (hex.Length == 66 && !candidates.Contains(hex, StringComparer.OrdinalIgnoreCase)) candidates.Add(hex);
+            if (hex.Length == 66 && seen.Add(hex)) candidates.Add(hex);
         }
         Console.WriteLine($"Loaded {candidates.Count} distinct candidate key(s) from {keysFile}");
         if (candidates.Count == 0) return 2;

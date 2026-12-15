@@ -28,3 +28,11 @@ bin/WardogsLite-trace.csv
 
 # Oodle DLL built locally by tools/Oodle/build-oodle.ps1 (from the UE SDK; never committed)
 /tools/Oodle/bin/
+# MapBake inputs/artifacts kept out of version control (build-specific, large, or secret)
+/bin/pak-aes-key.txt
+/bin/pak-key-candidates.txt
+/bin/mappings.usmap
+/tools/MapBake.Tests/bin/
+/tools/MapBake.Tests/obj/
+# Baked map collision tiles (from the installed game's files; re-bake with bake.ps1)
+/bin/mapdata/

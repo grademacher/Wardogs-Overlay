@@ -1,5 +1,5 @@
-﻿// MapBake: feasibility spike commands for reading Wardogs' installed packages.
-// Spike only. Reads the game install folder; never writes to it.
+// MapBake: reads Wardogs' installed packages and bakes the overlay's collision
+// tiles. Reads the game install folder; never writes to it.
 using System.Text;
 using CUE4Parse.UE4.Versions;
 
@@ -15,7 +15,14 @@ internal static class Program
             return UsmapCheck.Run(opts);
         if (cmd == "oodlecheck")
             return OodleCheck.Run(opts);
-        if (cmd != "spike" && cmd != "testkey")
+        if (cmd == "api")
+            return ApiLookup.Run(opts);
+        if (cmd == "selfcheck")
+            return SelfCheck.Run();
+        if (cmd == "export")
+            return Export.Run(opts);
+        string[] keyed = { "list", "tree", "survey", "dump", "cat", "terrain", "census", "cooked", "ground", "bake" };
+        if (cmd != "spike" && cmd != "testkey" && !keyed.Contains(cmd))
         {
             Console.WriteLine("usage: MapBake <command> --game <installDir> [--ue GAME_UE5_x]   (default UE: GAME_UE5_7)");
             Console.WriteLine("  spike   (no option)            containers, encryption, world/tile package-id probes");
@@ -24,9 +31,24 @@ internal static class Program
             Console.WriteLine("          --probe <pat;pat>      package-id probe; {x}/{y} expand over --range N");
             Console.WriteLine("          --script <regex>       native class names from the global container");
             Console.WriteLine("          --world W --cell n|path [--aes hex --oodle dll --usmap file]   cell dump (gated)");
+            Console.WriteLine("  The commands below read packages and need --aes <hex or key file> --oodle <dll> --usmap <file>");
+            Console.WriteLine("  (add --log to print the parsing library's warnings):");
+            Console.WriteLine("  list    --re <regex> [--max N]                     asset paths matching a pattern");
+            Console.WriteLine("  tree    --under <path> [--depth N]                 file counts per folder");
+            Console.WriteLine("  cat     --file <path> [--grep <regex>]             print a text file from the containers");
+            Console.WriteLine("  survey  --world W [--sample N|--all] [--packages <regex>]   export classes and mesh refs");
+            Console.WriteLine("  dump    --package <path|cell n> [--types re] [--names re] [--brief]   exports as JSON");
+            Console.WriteLine("  terrain --package <path|cell n> [--world W]        decode Landscape / Gaea heights, with checks");
+            Console.WriteLine("  cooked  --package <path> [--out <prefix>]          a mesh's cooked physics data");
+            Console.WriteLine("  census  --world W [--sample N|--all] [--exact \"tx,ty;...\"]   what blocks a grenade, and tile sizes");
+            Console.WriteLine("  ground  --world W [--sample N]                     compare the ground surfaces of a world");
+            Console.WriteLine("  bake    [--world W] [--fine-cm 25|50] [--out dir] [--tiles \"tx,ty;...\"]   write the overlay's collision tiles");
+            Console.WriteLine("  export  --world W --center x,y --radius m --png <file> [--in dir]   top-down image of baked tiles (no --game needed)");
             Console.WriteLine("  testkey --keys <file> [--oodle <dll>]   try each candidate key against the containers");
             Console.WriteLine("  usmapcheck --usmap <file> [--show A,B]  parse a .usmap with CUE4Parse (no --game needed)");
             Console.WriteLine("  oodlecheck --oodle <dll>               round-trip buffers through an Oodle DLL (no --game needed)");
+            Console.WriteLine("  selfcheck                              geometry helpers against hand-worked values (no --game needed)");
+            Console.WriteLine("  api --type <regex> [--members <regex>]  public members of CUE4Parse types (development aid)");
             return 2;
         }
         if (!opts.TryGetValue("game", out var game))
@@ -37,6 +59,24 @@ internal static class Program
         var verMain = Enum.Parse<EGame>(opts.GetValueOrDefault("ue", "GAME_UE5_7"));
         if (cmd == "testkey")
             return KeyTest.Run(game, verMain, opts);
+        if (keyed.Contains(cmd))
+        {
+            var files = GameFiles.Open(game, verMain, opts);
+            if (files == null) return 3;
+            return cmd switch
+            {
+                "list" => Survey.List(files, opts),
+                "tree" => Survey.Tree(files, opts),
+                "survey" => Survey.Run(files, opts),
+                "cat" => Survey.Cat(files, opts),
+                "terrain" => Terrain.Run(files, opts),
+                "census" => Census.Run(files, opts),
+                "cooked" => CookedDump.Run(files, opts),
+                "ground" => Ground.Run(files, opts),
+                "bake" => Bake.Run(files, opts),
+                _ => Survey.Dump(files, opts),
+            };
+        }
         var paks = Path.Combine(game, "Wardogs", "Content", "Paks");
         if (opts.ContainsKey("toc"))
         {
