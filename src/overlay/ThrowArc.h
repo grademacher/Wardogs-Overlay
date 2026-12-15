@@ -87,15 +87,28 @@ namespace Detail{
 constexpr double SubStep=.002,StepCm=25,BisectCm=2,Rad=3.14159265358979323846/180.;
 }
 
-inline Arc ComputeArc(const Camera& cam,const ArcParams& prm,const MapTiles::TileSet& tiles,double groundZ,float fuseLeft,double maxSeconds=6.0){
-    using namespace Detail;using Hit=MapTiles::TileSet::Hit;
-    Arc arc;
+// Where the grenade leaves and how fast: origin and launch velocity in world space.
+inline void Launch(const Camera& cam,const ArcParams& prm,Vector& p,Vector& v){
+    using Detail::Rad;
     const double pitch=cam.rotation.x*Rad,yaw=cam.rotation.y*Rad,launch=(cam.rotation.x+prm.pitchOffsetDeg)*Rad;
     const Vector fwd{std::cos(pitch)*std::cos(yaw),std::cos(pitch)*std::sin(yaw),std::sin(pitch)};
     const Vector right{-std::sin(yaw),std::cos(yaw),0};
     const Vector up{-std::sin(pitch)*std::cos(yaw),-std::sin(pitch)*std::sin(yaw),std::cos(pitch)};
-    Vector p=cam.location+fwd*prm.originCam.x+right*prm.originCam.y+up*prm.originCam.z;
-    Vector v=Vector{std::cos(launch)*std::cos(yaw),std::cos(launch)*std::sin(yaw),std::sin(launch)}*prm.speed+prm.ownerVelocity;
+    p=cam.location+fwd*prm.originCam.x+right*prm.originCam.y+up*prm.originCam.z;
+    v=Vector{std::cos(launch)*std::cos(yaw),std::cos(launch)*std::sin(yaw),std::sin(launch)}*prm.speed+prm.ownerVelocity;
+}
+// One integration step, as ComputeArc moves the grenade.
+inline void FlightStep(const ArcParams& prm,Vector& p,Vector& v,double dt){
+    const double sp=v.Length();
+    v={v.x-prm.drag*sp*v.x*dt,v.y-prm.drag*sp*v.y*dt,v.z-(prm.gravity+prm.drag*sp*v.z)*dt};
+    if(prm.damping>0)v=v*std::max(0.,1-prm.damping*dt);
+    p=p+v*dt;
+}
+
+inline Arc ComputeArc(const Camera& cam,const ArcParams& prm,const MapTiles::TileSet& tiles,double groundZ,float fuseLeft,double maxSeconds=6.0){
+    using namespace Detail;using Hit=MapTiles::TileSet::Hit;
+    Arc arc;
+    Vector p,v;Launch(cam,prm,p,v);
     if(!p.Valid()||!v.Valid()||!std::isfinite(prm.gravity)||!std::isfinite(prm.drag)||!std::isfinite(prm.damping)||!std::isfinite(maxSeconds))return arc;
     double tEnd=std::max(maxSeconds,0.);ArcEnd natural=ArcEnd::TimeLimit;
     if(fuseLeft>=0&&double(fuseLeft)<=tEnd){tEnd=fuseLeft;natural=ArcEnd::Fuse;}
@@ -108,10 +121,7 @@ inline Arc ComputeArc(const Camera& cam,const ArcParams& prm,const MapTiles::Til
         arc.points.push_back(end);arc.end=end;arc.how=how;return arc;};
     while(t<tEnd){
         const double dt=std::min(SubStep,tEnd-t);
-        const double sp=v.Length();
-        v={v.x-prm.drag*sp*v.x*dt,v.y-prm.drag*sp*v.y*dt,v.z-(prm.gravity+prm.drag*sp*v.z)*dt};
-        if(prm.damping>0)v=v*std::max(0.,1-prm.damping*dt);
-        p=p+v*dt;t+=dt;
+        FlightStep(prm,p,v,dt);t+=dt;
         if(!p.Valid())return finish(last,ArcEnd::TimeLimit);
         const bool final=tEnd-t<=1e-12;
         if(!final&&(p-last).Length()<StepCm)continue;

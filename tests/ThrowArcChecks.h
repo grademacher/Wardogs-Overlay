@@ -2,6 +2,7 @@
 // Throw arc: integration against map tiles, fuse, ground fallback, degenerate aims.
 #include "../src/overlay/ThrowArc.h"
 #include "../src/overlay/ThrowArcScene.h"
+#include "../src/overlay/ThrowRecorder.h"
 #include <chrono>
 #include <string>
 #include <iostream>
@@ -147,6 +148,66 @@ inline void SyntheticSceneEnds(){
     const auto why=Scene::SceneChecks(*set);
     if(!why.empty())throw std::runtime_error("self-test scene: "+why);
 }
+// A throw as the overlay sees it: aim at 60 Hz for 1 s (walking at `walk`),
+// release at t=1, the grenade first seen `late` s later, then read every
+// game tick (1/60 s) up to a tick late; one bounce on flat ground at z=0,
+// then it rests. Returns what the recorder reports.
+inline std::vector<ThrowReport> SimulateThrow(ThrowRecorder& rec,ThrowMode mode,double pitch,double late,Vector walk={},Vector seenOffset={}){
+    TileSet ts;ts.Add(FlatTile(0,0));
+    const Vector start{100,3200,200};const double tick=1/60.;
+    auto camAt=[&](double t){return Cam(pitch,0,start+walk*t);};
+    std::vector<ThrowReport> out;
+    unsigned lcg=12345;auto jitter=[&]{lcg=lcg*1103515245u+12345u;return tick*double((lcg>>8)&0xFFFF)/65536.;};
+    for(int f=0;f<60;f++){const double t=f*tick;rec.Aim(t+jitter(),camAt(t),walk,0);(void)rec.Observe(t,{},ts);}
+    // Truth: the overlay's own flight model, then a bounce and a rest.
+    Vector p,v;Launch(camAt(1),ParamsFor(mode,pitch,walk),p,v);
+    const auto prm=ParamsFor(mode,pitch,walk);
+    std::vector<Vector> ticks;bool bounced=false;
+    for(int i=0;i<int(7/tick);i++){
+        for(int k=0;k<8;k++){
+            FlightStep(prm,p,v,tick/8);
+            if(p.z<=0){if(!bounced){bounced=true;p.z=0;v={v.x*.4,v.y*.4,-v.z*.3};}else{p.z=0;v={};}}
+        }
+        ticks.push_back(p);
+    }
+    for(std::size_t i=0;i<ticks.size()&&out.empty();i++){
+        const double t=1+(i+1)*tick;
+        std::vector<ActiveProjectile> g;
+        if(t>=1+late)g.push_back({0x77,ProjectileKind::Grenade,ticks[i]+seenOffset,"B_FragGrenade_C"});
+        out=rec.Observe(t+jitter(),g,ts);
+    }
+    return out;
+}
+inline void RecorderMatchesOverhand(){
+    ThrowRecorder rec;const auto r=SimulateThrow(rec,ThrowMode::Overhand,20,.25);
+    if(r.size()!=1||!r[0].analysed){std::string m="overhand throw should be reported and analysed: "+std::to_string(r.size())+" reports";for(const auto& x:r)for(const auto& l:x.Lines())m+=" | "+l;throw std::runtime_error(m);}
+    const auto& t=r[0];
+    Expect(t.mode==ThrowMode::Overhand&&t.rmsOver<10&&t.rmsUnder>t.rmsOver*3,"overhand should fit overhand, clearly better than underhand");
+    Expect(t.bounced&&t.missH<40&&std::fabs(t.missZ)<15,"drawn landing should match the first bounce");
+    Expect(std::fabs(t.speed/t.speedPredicted-1)<.03&&std::fabs(t.pitch-t.pitchPredicted)<1.5,"fitted launch speed and pitch should match");
+    Expect(t.startOff<15&&std::fabs(t.gravity-980)<980*.1,"start point and gravity should match");
+    Expect(t.rested&&t.Lines().size()>=5,"rest and log lines");
+}
+inline void RecorderMatchesUnderhandAndWalking(){
+    ThrowRecorder a;const auto u=SimulateThrow(a,ThrowMode::Underhand,-20,.15);
+    if(!(u.size()==1&&u[0].analysed&&u[0].mode==ThrowMode::Underhand&&u[0].missFittedH<40)){
+        std::string m="underhand throw should fit underhand and its prediction: "+std::to_string(u.size())+" reports";for(const auto& x:u)for(const auto& l:x.Lines())m+=" | "+l;throw std::runtime_error(m);}
+    ThrowRecorder b;const auto w=SimulateThrow(b,ThrowMode::Overhand,10,.2,{440,0,0});
+    Expect(w.size()==1&&w[0].analysed&&w[0].rmsOver<10&&w[0].missH<40,"walking throw should fit with the inherited velocity");
+}
+inline void RecorderIgnoresOtherGrenades(){
+    ThrowRecorder rec;const auto r=SimulateThrow(rec,ThrowMode::Overhand,20,.2,{},{3000,0,0}); // first seen 30 m off
+    Expect(r.empty()&&rec.Count()==0,"a grenade far from your throw should not be followed");
+    ThrowRecorder stale;TileSet ts;stale.Aim(0,Cam(),{},0);
+    Expect(stale.Observe(2,{{0x5,ProjectileKind::Grenade,{150,3200,200},nullptr}},ts).empty()&&stale.Observe(10,{},ts).empty()&&stale.Count()==0,"a grenade long after the last aim should not be followed");
+}
+inline void SurfaceUnderFeet(){
+    auto t=FlatTile(0,0,0,true);Fill(*t,1000,1100,{{145,150}}); // a floor 290..300 cm over the columns x 1000-1100
+    TileSet ts;ts.Add(t);double z=0;
+    Expect(SurfaceBelow(ts,{500,3200,0},z)&&std::fabs(z)<=2,"ground under the feet");
+    Expect(SurfaceBelow(ts,{1050,3200,300},z)&&std::fabs(z-300)<=2,"upper floor under the feet");
+    Expect(!SurfaceBelow(ts,{-500,3200,0},z),"no data: no surface");
+}
 inline void ArcBenchmark(){
     TileSet ts;for(int i=0;i<3;i++)for(int j=0;j<3;j++)ts.Add(FlatTile(i,j,0,true));
     double sink=0;const int N=10000;
@@ -193,7 +254,7 @@ inline void HeldGrenadePollRetriesEmptyName(){
 inline void ThrowArcChecks(){
     HeldGrenadePollDecodesOnChange();HeldGrenadePollFailureHidesArc();HeldGrenadePollRetriesEmptyName();
     ArcFlatGround();ArcHitsWall();ArcThroughWindow();ArcLandsOnRoof();ArcFuseEndsInAir();ArcFallsBackOnMissingTile();ArcVerticalAndNoHit();ArcDrag();
-    ParamsForMatchesGameCurves();ArcInheritsPlayerVelocity();ArcDampingMatchesClosedForm();OwnerVelocityFromPositions();SyntheticSceneEnds();ArcBenchmark();
+    ParamsForMatchesGameCurves();ArcInheritsPlayerVelocity();ArcDampingMatchesClosedForm();OwnerVelocityFromPositions();SyntheticSceneEnds();RecorderMatchesOverhand();RecorderMatchesUnderhandAndWalking();RecorderIgnoresOtherGrenades();SurfaceUnderFeet();ArcBenchmark();
     std::cout<<"PASS: throw arc checks\n";
 }
 }

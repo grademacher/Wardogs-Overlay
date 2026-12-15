@@ -33,6 +33,7 @@
 #include "overlay/StepFill.h"
 #include "overlay/ThrowArc.h"
 #include "overlay/ThrowArcScene.h"
+#include "overlay/ThrowRecorder.h"
 #include "overlay/MapData.h"
 #include "overlay/Smoothing.h"
 #include <cfloat>
@@ -984,6 +985,33 @@ static void ClearLabel(ImDrawList* draw,ImVec2 centerTop,const char* text,ImU32 
     for(auto offset:offsets)draw->AddText(font,size,{origin.x+offset.x,origin.y+offset.y},outline,text);
     draw->AddText(font,size,origin,foreground,text);
 }
+// Live check of the preview (plan Task 9): each of your throws is followed
+// from the grenade positions the frame already has and logged against the
+// arc drawn at release (ThrowRecorder.h); every 10 s, the baked surface under
+// your feet against your feet height. Render thread only, no reads.
+static Wardogs::ThrowArc::ThrowRecorder throwRecorder; // render thread only
+static void LogThrows(const Wardogs::Frame& frame,const Settings& opts,double t){
+    namespace TA=Wardogs::ThrowArc;
+    auto& recorder=throwRecorder;static double lastGround=0;
+    if(!opts.grenadePath)return;
+    const bool grenade=std::any_of(frame.projectiles.begin(),frame.projectiles.end(),[](const auto& p){return p.kind==Wardogs::ProjectileKind::Grenade;});
+    if(grenade||recorder.Busy()){
+        const auto tiles=ArcTiles();
+        for(const auto& report:recorder.Observe(t,frame.projectiles,*tiles)){
+            const auto st=mapData?mapData->Status():Wardogs::MapStatus{};
+            static const char* states[]={"ready","map not recognized","no map data","map data out of date","unknown structure"};
+            Log("Throw %d: map '%s' (%s)",report.n,st.world.c_str(),states[int(st.state)]);
+            for(const auto& line:report.Lines())Log("%s",line.c_str());
+        }
+    }
+    if(mapData&&frame.local.position.Valid()&&Seconds()-lastGround>=10){
+        lastGround=Seconds();
+        const Wardogs::Vector feet{frame.local.position.x,frame.local.position.y,frame.local.position.z-Wardogs::Offsets::PlayerFeetDrop};
+        const auto tiles=ArcTiles();double z{};
+        if(tiles->Size()&&TA::SurfaceBelow(*tiles,feet,z))
+            Log("Ground: baked surface %+.0f cm from your feet height at (%.0f, %.0f, %.0f)",z-feet.z,feet.x,feet.y,feet.z);
+    }
+}
 // Grenade path preview: while a frag is in hand, the throw arc from the
 // camera to where it ends. End marker: filled dot = hits map data, hollow ring
 // = lands at your feet height over unloaded map data, ring with 4 ticks = the
@@ -991,13 +1019,16 @@ static void ClearLabel(ImDrawList* draw,ImVec2 centerTop,const char* text,ImU32 
 static void DrawThrowArc(ImDrawList* draw,const Wardogs::ProjectionContext& projection,const Wardogs::Frame& frame,const Settings& opts,float scale,float width,float height){
     namespace TA=Wardogs::ThrowArc;
     static TA::OwnerVelocity ownerVelocity; // render thread only
+    const double t=frame.captureTime>0?frame.captureTime:Seconds();
+    LogThrows(frame,opts,t);
     const auto state=GetThrowState();
     if(!TA::ShouldDrawArc(state,Seconds(),opts.grenadePath)){ownerVelocity.Clear();return;}
     const bool feet=frame.local.position.Valid();
-    const auto velocity=ownerVelocity.Update(frame.local.position,frame.captureTime>0?frame.captureTime:Seconds());
+    const auto velocity=ownerVelocity.Update(frame.local.position,t);
+    const double groundZ=feet?frame.local.position.z-Wardogs::Offsets::PlayerFeetDrop:-1e9;
+    throwRecorder.Aim(t,frame.camera,velocity,groundZ);
     const auto tiles=ArcTiles();
-    const auto arc=TA::ComputeArc(frame.camera,TA::ParamsFor(state.mode,frame.camera.rotation.x,velocity),*tiles,
-        feet?frame.local.position.z-Wardogs::Offsets::PlayerFeetDrop:-1e9,state.fuseLeft);
+    const auto arc=TA::ComputeArc(frame.camera,TA::ParamsFor(state.mode,frame.camera.rotation.x,velocity),*tiles,groundZ,state.fuseLeft);
     if(arc.points.size()<2)return;
     const auto color=PackedColor(opts.colors[GrenadePathColor]),outline=PackedColor(opts.colors[OutlineColor]);
     // Points behind the camera, or projected absurdly far off screen, split the line.
@@ -1690,6 +1721,7 @@ static bool Menu(const std::string& message,double readMs,double ageMs){
         if(!st.detail.empty()&&ImGui::IsItemHovered())ImGui::SetTooltip("%s",st.detail.c_str());
         if(st.state!=State::Ready&&st.state!=State::UnknownBuildable)ImGui::TextDisabled("without map data the path ends at your feet height");
         if(!GetThrowState().holdKnown)ImGui::TextDisabled("throw mode unknown: assuming overhand");
+        if(!edit.grenades)ImGui::TextDisabled("throw log off: it follows your grenade through the grenade warning");
         ImGui::Unindent(16);}
     changed|=ImGui::Checkbox("Mortar warning",&edit.mortars);
     if(edit.mortars){ImGui::Indent(16);changed|=ImGui::SliderInt("Mortar radius",&edit.mortarRadius,10,150,"%d m",ImGuiSliderFlags_AlwaysClamp);ImGui::Unindent(16);}
