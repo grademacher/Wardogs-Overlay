@@ -1,5 +1,6 @@
 #pragma once
 // Grenade throw arc: integrated from the camera and tested against baked map tiles.
+#include "core/Equipment.h"
 #include "core/MapTiles.h"
 #include "core/Reader.h"
 #include <algorithm>
@@ -16,6 +17,22 @@ inline bool ShouldDrawArc(const ThrowState& s,double now,bool enabled){
     if(!enabled||!s.grenadeInHand||now-s.stamp>0.3)return false;
     return !s.holdKnown||s.mode!=ThrowMode::None;
 }
+// Grenade in hand, from the local player's held item id polled every 60 ms.
+// The tag is decoded only when the id changes (an unresolved tag is retried).
+// Hold, throw mode and the cook timer are not visible over DMA (2026-12-13),
+// so the arc shows whenever a lethal grenade is held: holdKnown=false, no fuse.
+struct HeldGrenadePoll{
+    std::uint32_t lastId=0;bool lethal=false;
+    template<class NameFn> ThrowState Update(bool readOk,std::uint32_t id,double now,NameFn&& name){
+        ThrowState s;s.holdKnown=false;s.stamp=now;
+        if(!readOk||!id){lastId=0;lethal=false;return s;}
+        if(id!=lastId){
+            const std::string tag=name(id);
+            lethal=IsLethalGrenadeTag(tag);lastId=tag.empty()?0:id;
+        }
+        s.grenadeInHand=lethal;return s;
+    }
+};
 // speed cm/s; gravity cm/s^2; drag as in ShellTracker (a=-g*z-drag*|v|*v); originCam = (forward,right,up) offset in camera axes.
 struct ArcParams{double speed{},pitchOffsetDeg{},gravity{},drag{};Vector originCam{};};
 enum class ArcEnd{Hit,Fallback,Fuse,TimeLimit};

@@ -2,6 +2,7 @@
 // Throw arc: integration against map tiles, fuse, ground fallback, degenerate aims.
 #include "../src/overlay/ThrowArc.h"
 #include <chrono>
+#include <string>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -101,7 +102,42 @@ inline void ArcBenchmark(){
     std::cout<<"ThrowArc benchmark: mean "<<mean<<" us per arc (checksum "<<sink<<")\n";
     Expect(mean<50,"arc mean above 50 us");
 }
+// Grenade in hand from the 60 ms held-item poll: decoded once per id, hidden on any failed read.
+inline void HeldGrenadePollDecodesOnChange(){
+    HeldGrenadePoll poll;int calls=0;
+    auto name=[&](std::uint32_t id){calls++;return std::string(id==7?"Id.Item.M67Grenade":"Id.Item.M4A1");};
+    auto s=poll.Update(true,7,10.,name);
+    Expect(s.grenadeInHand&&!s.holdKnown&&s.fuseLeft<0&&s.stamp==10.,"frag in hand must publish grenadeInHand with hold unknown");
+    Expect(ShouldDrawArc(s,10.1,true),"hold unknown with a grenade in hand must draw");
+    poll.Update(true,7,10.06,name);poll.Update(true,7,10.12,name);
+    Expect(calls==1,"the tag must be decoded only when the held id changes");
+    s=poll.Update(true,9,10.18,name);
+    Expect(!s.grenadeInHand&&calls==2,"swapping to a rifle must hide the arc after one decode");
+    Expect(!ShouldDrawArc(s,10.2,true),"no arc without a grenade");
+}
+inline void HeldGrenadePollFailureHidesArc(){
+    HeldGrenadePoll poll;int calls=0;
+    auto name=[&](std::uint32_t){calls++;return std::string("Id.Item.M67Grenade");};
+    poll.Update(true,7,1.,name);
+    auto s=poll.Update(false,0,1.06,name);
+    Expect(!s.grenadeInHand,"a failed held-item read must hide the arc, not keep the last state");
+    s=poll.Update(true,0,1.12,name);
+    Expect(!s.grenadeInHand,"an empty hand must hide the arc");
+    s=poll.Update(true,7,1.18,name);
+    Expect(s.grenadeInHand&&calls==2,"the same grenade after a failed read must be decoded again");
+    Expect(!ShouldDrawArc(s,1.18+0.5,true),"a stale poll must not draw");
+    Expect(!ShouldDrawArc(s,1.2,false),"preview off must not draw");
+}
+inline void HeldGrenadePollRetriesEmptyName(){
+    HeldGrenadePoll poll;int calls=0;
+    auto name=[&](std::uint32_t){return ++calls<2?std::string():std::string("Id.Item.M67Grenade");};
+    auto s=poll.Update(true,7,1.,name);
+    Expect(!s.grenadeInHand,"an unresolved tag is not a grenade");
+    s=poll.Update(true,7,1.06,name);
+    Expect(s.grenadeInHand&&calls==2,"an unresolved tag must be retried on the next poll");
+}
 inline void ThrowArcChecks(){
+    HeldGrenadePollDecodesOnChange();HeldGrenadePollFailureHidesArc();HeldGrenadePollRetriesEmptyName();
     ArcFlatGround();ArcHitsWall();ArcThroughWindow();ArcLandsOnRoof();ArcFuseEndsInAir();ArcFallsBackOnMissingTile();ArcVerticalAndNoHit();ArcDrag();ArcBenchmark();
     std::cout<<"PASS: throw arc checks\n";
 }

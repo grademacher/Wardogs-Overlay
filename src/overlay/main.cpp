@@ -31,6 +31,7 @@
 #include "overlay/ScreenJumps.h"
 #include "overlay/WorldJumps.h"
 #include "overlay/StepFill.h"
+#include "overlay/ThrowArc.h"
 #include "overlay/Smoothing.h"
 #include <cfloat>
 #include "overlay/MapOverlay.h"
@@ -53,6 +54,7 @@ struct Settings {
     bool compass=true,squadPanel=true,squadEsp=true,squadRadar=true,radarDownedLock=true;
     bool smoothing=true; // light smoothing of drawn players (Smoothing.h)
     bool stepFill=true; // fill held positions between the game's updates (StepFill.h)
+    bool grenadePath=true; // grenade throw path preview: polls the held item (ini and menu: plan Task 8)
     int radarRange=200,radarSize=240,radarX=0,radarY=0,radarBlipBorder=2;
     int squadX=0,squadY=30;
     int range=1000,indicatorRange=300,mapRange=1000,snaplineFreeZone=200;
@@ -243,15 +245,20 @@ static int radarFarBlips=0; // self-test: frames the radar drew the test frame's
 // Set by either ESP toggle (F6 or the target-PC key); the render loop then
 // logs every player near you on the radar (see LogNearbyRadar).
 static std::atomic<bool> radarDumpRequested{false};
-static void KeyWorker(DWORD gamePid,std::stop_token stop){
-    Dma::transferThreadName="hotkey";
-    std::uint64_t modBase=0;
+// Grenade in hand for the throw path preview (KeyWorker's 60 ms poll).
+static Wardogs::ThrowArc::ThrowState throwState;
+[[maybe_unused]] static Wardogs::ThrowArc::ThrowState GetThrowState(){ // read by the arc draw (plan Task 8)
+    std::lock_guard lock(stateMutex);return throwState;}
+// The target-PC key-state array (win32kbase), seen through the game process
+// or a same-session csrss; 0 when not found (the ESP toggle key is then off).
+static DWORD FindKeyStateView(DWORD gamePid,std::uint64_t& modBase){
+    modBase=0;
     Dma::Transfer(true,[&]{
         VMMDLL_ConfigSet(Dma::vmm,VMMDLL_OPT_REFRESH_FREQ_MEDIUM,1);
         PVMMDLL_MAP_MODULEENTRY entry=nullptr;
         if(VMMDLL_Map_GetModuleFromNameU(Dma::vmm,4,const_cast<char*>("win32kbase.sys"),&entry,0)&&entry){modBase=entry->vaBase;VMMDLL_MemFree(entry);}
     });
-    if(!modBase){Log("Hotkey: win32kbase.sys not found; target-PC toggle disabled.");return;}
+    if(!modBase){Log("Hotkey: win32kbase.sys not found; target-PC toggle disabled.");return 0;}
     auto mapsModule=[&](DWORD p){
         std::array<std::uint8_t,2> mz{};DWORD got=0;
         return VMMDLL_MemReadEx(Dma::vmm,p,modBase,mz.data(),2,&got,0)&&got==2&&mz[0]=='M'&&mz[1]=='Z';};
@@ -276,13 +283,41 @@ static void KeyWorker(DWORD gamePid,std::stop_token stop){
             }
         });
     }
-    if(!keyPid){Log("Hotkey: no same-session win32kbase view found; target-PC toggle disabled.");return;}
-    const std::uint64_t array=modBase+0x24F8C0;
+    if(!keyPid){Log("Hotkey: no same-session win32kbase view found; target-PC toggle disabled.");return 0;}
     Log("Hotkey: watching target-PC key state via pid %lu (win32kbase 0x%llX).",keyPid,static_cast<unsigned long long>(modBase));
-    bool held=false;
+    return keyPid;
+}
+// Every 60 ms: the target-PC ESP toggle key, and the local player's held item
+// for the grenade path preview (pawn from the discovery frame; the tag is
+// decoded only when the held id changes). Nothing here runs in the 60 Hz loop.
+static void KeyWorker(DWORD gamePid,std::uint64_t base,std::stop_token stop){
+    Dma::transferThreadName="hotkey";
+    std::uint64_t modBase=0;
+    const DWORD keyPid=FindKeyStateView(gamePid,modBase);
+    const std::uint64_t array=modBase+0x24F8C0;
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},[&](const auto& r){memory.Prefetch(r);});
+    reader.nameMissHold=1; // an unresolved held-item tag is retried within a second
+    Wardogs::ThrowArc::HeldGrenadePoll grenadePoll;
+    bool held=false,polling=false;
     while(running&&!stop.stop_requested()){
-        const auto vk=GetSettings().espToggleKey;
-        if(vk>0){
+        const auto opts=GetSettings();
+        if(opts.grenadePath){
+            std::uint64_t pawn=0;
+            {std::lock_guard lock(stateMutex);if(discovery&&discovery->valid)pawn=discovery->local.pawn;}
+            memory.Clear();
+            std::uint32_t id=0;bool ok=false;
+            if(pawn){
+                namespace O=Wardogs::Offsets;
+                const auto inventory=reader.Ptr(pawn+O::PlayerInventory);
+                const auto item=inventory?reader.Ptr(inventory+O::InventoryHeldItem):0;
+                ok=item&&reader.Read(item+O::HeldItemId,id);
+            }
+            const auto state=grenadePoll.Update(ok,id,Seconds(),[&](std::uint32_t i){return reader.Name(i);});
+            std::lock_guard lock(stateMutex);throwState=state;polling=true;
+        }else if(polling){std::lock_guard lock(stateMutex);throwState={};polling=false;}
+        const auto vk=opts.espToggleKey;
+        if(keyPid&&vk>0){
             std::array<std::uint8_t,64> keys{};bool ok=false;
             Dma::Transfer(false,[&]{DWORD got=0;ok=VMMDLL_MemReadEx(Dma::vmm,keyPid,array,keys.data(),64,&got,VMMDLL_FLAG_NOCACHE)&&got==64;});
             if(ok){
@@ -334,8 +369,8 @@ static void Worker() {
         std::jthread projectileThread([base](std::stop_token stop){
             try{ProjectileWorker(base,stop);}catch(const std::exception& e){Log("Projectile reader stopped: %s",e.what());}
         });
-        std::jthread keyThread([pid](std::stop_token stop){
-            try{KeyWorker(pid,stop);}catch(const std::exception& e){Log("Hotkey reader stopped: %s",e.what());}
+        std::jthread keyThread([pid,base](std::stop_token stop){
+            try{KeyWorker(pid,base,stop);}catch(const std::exception& e){Log("Hotkey reader stopped: %s",e.what());}
         });
         std::jthread slow([base](std::stop_token stop){
             try{Discover(base,stop);}catch(const std::exception& e){Log("Discovery error: %s",e.what());running=false;}
