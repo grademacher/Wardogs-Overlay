@@ -3,6 +3,7 @@
 #include "core/Equipment.h"
 #include "core/MapTiles.h"
 #include "core/Reader.h"
+#include "overlay/ThrowTables.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -34,7 +35,26 @@ struct HeldGrenadePoll{
     }
 };
 // speed cm/s; gravity cm/s^2; drag as in ShellTracker (a=-g*z-drag*|v|*v); originCam = (forward,right,up) offset in camera axes.
-struct ArcParams{double speed{},pitchOffsetDeg{},gravity{},drag{};Vector originCam{};};
+// ownerVelocity (cm/s) is added to the launch velocity; damping (1/s) is the thrown body's linear damping (v*=1-damping*dt).
+struct ArcParams{double speed{},pitchOffsetDeg{},gravity{},drag{};Vector originCam{};Vector ownerVelocity{};double damping{};};
+
+// Launch parameters of a frag throw from the game's own throw settings (ThrowTables.h, written by
+// `MapBake throw`): the throw pitch and speed follow curves of the eye pitch, the player's velocity
+// is inherited, and the grenade leaves from an offset in eye axes. An unknown mode (None) is taken
+// as overhand, the primary throw.
+inline ArcParams ParamsFor(ThrowMode mode,double eyePitchDeg,Vector pawnVelocity={}){
+    const Tables::Mode& m=mode==ThrowMode::Underhand?Tables::Underhand:Tables::Overhand;
+    ArcParams prm;prm.gravity=Tables::Gravity;prm.damping=Tables::LinearDamping;prm.drag=0;
+    prm.originCam={m.spawn[0],m.spawn[1],m.spawn[2]};
+    double eye=std::isfinite(eyePitchDeg)?std::remainder(eyePitchDeg,360.):0;
+    eye=std::clamp(eye,-90.,90.);
+    const double at=eye+90;const int i=std::min(int(at),179);const double f=at-i;
+    const double pitch=m.pitch[i]+(m.pitch[i+1]-m.pitch[i])*f;
+    prm.speed=m.speed[i]+(m.speed[i+1]-m.speed[i])*f;
+    prm.pitchOffsetDeg=pitch-eye; // ComputeArc adds this to the camera pitch
+    if(pawnVelocity.Valid())prm.ownerVelocity=pawnVelocity*m.ownerInfluence;
+    return prm;
+}
 enum class ArcEnd{Hit,Fallback,Fuse,TimeLimit};
 struct Arc{std::vector<Vector> points;Vector end{};ArcEnd how=ArcEnd::TimeLimit;};
 
@@ -50,8 +70,8 @@ inline Arc ComputeArc(const Camera& cam,const ArcParams& prm,const MapTiles::Til
     const Vector right{-std::sin(yaw),std::cos(yaw),0};
     const Vector up{-std::sin(pitch)*std::cos(yaw),-std::sin(pitch)*std::sin(yaw),std::cos(pitch)};
     Vector p=cam.location+fwd*prm.originCam.x+right*prm.originCam.y+up*prm.originCam.z;
-    Vector v=Vector{std::cos(launch)*std::cos(yaw),std::cos(launch)*std::sin(yaw),std::sin(launch)}*prm.speed;
-    if(!p.Valid()||!v.Valid()||!std::isfinite(prm.gravity)||!std::isfinite(prm.drag)||!std::isfinite(maxSeconds))return arc;
+    Vector v=Vector{std::cos(launch)*std::cos(yaw),std::cos(launch)*std::sin(yaw),std::sin(launch)}*prm.speed+prm.ownerVelocity;
+    if(!p.Valid()||!v.Valid()||!std::isfinite(prm.gravity)||!std::isfinite(prm.drag)||!std::isfinite(prm.damping)||!std::isfinite(maxSeconds))return arc;
     double tEnd=std::max(maxSeconds,0.);ArcEnd natural=ArcEnd::TimeLimit;
     if(fuseLeft>=0&&double(fuseLeft)<=tEnd){tEnd=fuseLeft;natural=ArcEnd::Fuse;}
     std::vector<Vector> all;all.reserve(512);all.push_back(p);
@@ -65,6 +85,7 @@ inline Arc ComputeArc(const Camera& cam,const ArcParams& prm,const MapTiles::Til
         const double dt=std::min(SubStep,tEnd-t);
         const double sp=v.Length();
         v={v.x-prm.drag*sp*v.x*dt,v.y-prm.drag*sp*v.y*dt,v.z-(prm.gravity+prm.drag*sp*v.z)*dt};
+        if(prm.damping>0)v=v*std::max(0.,1-prm.damping*dt);
         p=p+v*dt;t+=dt;
         if(!p.Valid())return finish(last,ArcEnd::TimeLimit);
         const bool final=tEnd-t<=1e-12;

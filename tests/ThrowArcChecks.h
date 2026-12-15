@@ -93,6 +93,43 @@ inline void ArcDrag(){
     const auto a=ComputeArc(Cam(),p,ts,-1e9,-1),b=ComputeArc(Cam(),Plain(),ts,-1e9,-1);
     Expect(a.how==ArcEnd::Hit&&a.end.x<b.end.x*.95,"drag should shorten the throw");
 }
+// Frag throw parameters from the game's throw settings (ThrowTables.h): values at the curves' keys.
+inline bool Near(double a,double b,double tol=.01){return std::fabs(a-b)<=tol;}
+inline void ParamsForMatchesGameCurves(){
+    auto o=ParamsFor(ThrowMode::Overhand,0);
+    Expect(Near(o.speed,2200)&&Near(o.pitchOffsetDeg,5),"overhand at eye pitch 0: 2200 cm/s, 5 deg up");
+    Expect(Near(o.gravity,980)&&Near(o.damping,.02,1e-6)&&o.drag==0,"gravity 980, linear damping 0.02, no drag");
+    Expect(o.originCam.x==40&&o.originCam.y==0&&o.originCam.z==0,"overhand leaves 40 cm ahead of the eye");
+    Expect(Near(ParamsFor(ThrowMode::Overhand,45).speed,2750),"overhand at 45: 2750 cm/s");
+    Expect(Near(ParamsFor(ThrowMode::Overhand,15).pitchOffsetDeg,12.5),"overhand at 15: thrown at 27.5");
+    Expect(Near(ParamsFor(ThrowMode::Overhand,-90).pitchOffsetDeg,15),"overhand straight down: thrown at -75");
+    Expect(Near(ParamsFor(ThrowMode::Overhand,90).pitchOffsetDeg,0),"overhand straight up: clamped to 90");
+    const auto wrapped=ParamsFor(ThrowMode::Overhand,350),neg=ParamsFor(ThrowMode::Overhand,-10);
+    Expect(Near(wrapped.speed,neg.speed)&&Near(wrapped.pitchOffsetDeg,neg.pitchOffsetDeg),"pitch 350 is -10");
+    const auto none=ParamsFor(ThrowMode::None,20),over=ParamsFor(ThrowMode::Overhand,20);
+    Expect(none.speed==over.speed&&none.pitchOffsetDeg==over.pitchOffsetDeg,"an unknown mode is overhand");
+    auto u=ParamsFor(ThrowMode::Underhand,0);
+    Expect(Near(u.speed,1400)&&Near(u.pitchOffsetDeg,7.5)&&u.originCam.x==40&&u.originCam.z==-10,"underhand at 0: 1400 cm/s, 7.5 deg, 10 cm low");
+    Expect(Near(ParamsFor(ThrowMode::Underhand,-45).speed,1000)&&Near(ParamsFor(ThrowMode::Underhand,-90).speed,800),"underhand speed curve");
+    const auto bad=ParamsFor(ThrowMode::Overhand,std::numeric_limits<double>::quiet_NaN(),{std::numeric_limits<double>::quiet_NaN(),0,0});
+    Expect(std::isfinite(bad.speed)&&std::isfinite(bad.pitchOffsetDeg)&&bad.ownerVelocity.Valid(),"NaN input stays finite");
+    // the launch point is the eye plus the spawn offset in eye axes
+    TileSet ts;ts.Add(FlatTile(0,0));
+    const auto a=ComputeArc(Cam(0,0),o,ts,-1e9,-1);
+    Expect(!a.points.empty()&&Near(a.points.front().x,40,1e-6)&&Near(a.points.front().z,200,1e-6),"launch point 40 cm ahead");
+}
+inline void ArcInheritsPlayerVelocity(){
+    TileSet ts;ts.Add(FlatTile(0,0));
+    const auto still=ComputeArc(Cam(0,0),ParamsFor(ThrowMode::Overhand,0),ts,-1e9,-1);
+    const auto moving=ComputeArc(Cam(0,0),ParamsFor(ThrowMode::Overhand,0,{440,0,0}),ts,-1e9,-1);
+    Expect(still.how==ArcEnd::Hit&&moving.how==ArcEnd::Hit&&moving.end.x>still.end.x*1.1,"walking forward should carry the throw further");
+}
+inline void ArcDampingMatchesClosedForm(){
+    TileSet ts;auto p=Plain();p.gravity=0;p.damping=.02;
+    const auto a=ComputeArc(Cam(0,0),p,ts,-1e9,1.f);
+    const double want=V*(1-std::exp(-.02))/.02;
+    Expect(a.how==ArcEnd::Fuse&&Near(a.end.x,want,1),"damped flight distance at 1 s");
+}
 inline void ArcBenchmark(){
     TileSet ts;for(int i=0;i<3;i++)for(int j=0;j<3;j++)ts.Add(FlatTile(i,j,0,true));
     double sink=0;const int N=10000;
@@ -138,7 +175,8 @@ inline void HeldGrenadePollRetriesEmptyName(){
 }
 inline void ThrowArcChecks(){
     HeldGrenadePollDecodesOnChange();HeldGrenadePollFailureHidesArc();HeldGrenadePollRetriesEmptyName();
-    ArcFlatGround();ArcHitsWall();ArcThroughWindow();ArcLandsOnRoof();ArcFuseEndsInAir();ArcFallsBackOnMissingTile();ArcVerticalAndNoHit();ArcDrag();ArcBenchmark();
+    ArcFlatGround();ArcHitsWall();ArcThroughWindow();ArcLandsOnRoof();ArcFuseEndsInAir();ArcFallsBackOnMissingTile();ArcVerticalAndNoHit();ArcDrag();
+    ParamsForMatchesGameCurves();ArcInheritsPlayerVelocity();ArcDampingMatchesClosedForm();ArcBenchmark();
     std::cout<<"PASS: throw arc checks\n";
 }
 }

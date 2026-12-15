@@ -36,6 +36,7 @@ internal static class GameFiles
         if (opts.ContainsKey("log"))
             Serilog.Log.Logger = new Serilog.LoggerConfiguration().MinimumLevel.Warning().WriteTo.Sink(new ConsoleSink()).CreateLogger();
         var p = new DefaultFileProvider(game, SearchOption.AllDirectories, new VersionContainer(ver), StringComparer.OrdinalIgnoreCase);
+        p.ReadScriptData = opts.ContainsKey("script-data"); // decode Blueprint bytecode (dump only)
         p.Initialize();
         p.SubmitKey(new FGuid(), new FAesKey(aes));
         if (opts.TryGetValue("usmap", out var usmap) && File.Exists(usmap))

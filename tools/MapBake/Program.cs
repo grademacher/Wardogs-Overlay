@@ -21,7 +21,7 @@ internal static class Program
             return SelfCheck.Run();
         if (cmd == "export")
             return Export.Run(opts);
-        string[] keyed = { "list", "tree", "survey", "dump", "cat", "terrain", "census", "cooked", "ground", "bake" };
+        string[] keyed = { "list", "tree", "survey", "dump", "cat", "terrain", "census", "cooked", "ground", "bake", "throw" };
         if (cmd != "spike" && cmd != "testkey" && !keyed.Contains(cmd))
         {
             Console.WriteLine("usage: MapBake <command> --game <installDir> [--ue GAME_UE5_x]   (default UE: GAME_UE5_7)");
@@ -37,12 +37,13 @@ internal static class Program
             Console.WriteLine("  tree    --under <path> [--depth N]                 file counts per folder");
             Console.WriteLine("  cat     --file <path> [--grep <regex>]             print a text file from the containers");
             Console.WriteLine("  survey  --world W [--sample N|--all] [--packages <regex>]   export classes and mesh refs");
-            Console.WriteLine("  dump    --package <path|cell n> [--types re] [--names re] [--brief]   exports as JSON");
+            Console.WriteLine("  dump    --package <path|cell n> [--types re] [--names re] [--brief] [--script-data]   exports as JSON (Blueprint bytecode with --script-data)");
             Console.WriteLine("  terrain --package <path|cell n> [--world W]        decode Landscape / Gaea heights, with checks");
             Console.WriteLine("  cooked  --package <path> [--out <prefix>]          a mesh's cooked physics data");
             Console.WriteLine("  census  --world W [--sample N|--all] [--exact \"tx,ty;...\"]   what blocks a grenade, and tile sizes");
             Console.WriteLine("  ground  --world W [--sample N]                     compare the ground surfaces of a world");
             Console.WriteLine("  bake    [--world W] [--fine-cm 25|50] [--out dir] [--tiles \"tx,ty;...\"]   write the overlay's collision tiles");
+            Console.WriteLine("  throw   [--item <package>] [--out <header>]       grenade throw tables for the overlay (src/overlay/ThrowTables.h)");
             Console.WriteLine("  export  --world W --center x,y --radius m --png <file> [--in dir]   top-down image of baked tiles (no --game needed)");
             Console.WriteLine("  testkey --keys <file> [--oodle <dll>]   try each candidate key against the containers");
             Console.WriteLine("  usmapcheck --usmap <file> [--show A,B]  parse a .usmap with CUE4Parse (no --game needed)");
@@ -74,6 +75,7 @@ internal static class Program
                 "cooked" => CookedDump.Run(files, opts),
                 "ground" => Ground.Run(files, opts),
                 "bake" => Bake.Run(files, opts),
+                "throw" => Throw.Run(files, opts),
                 _ => Survey.Dump(files, opts),
             };
         }
