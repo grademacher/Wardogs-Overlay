@@ -86,6 +86,48 @@ internal static class Export
         return 0;
     }
 
+    // `MapBake probe --world W --at x,y [--cells N] [--in bin\mapdata]`: the solid
+    // spans (bottom to top, metres) of the fine columns within N cells of a point,
+    // to check a spot in the bake against the game (a window that should be open).
+    public static int Probe(Dictionary<string, string> opts)
+    {
+        string root = opts.GetValueOrDefault("in", Path.Combine("bin", "mapdata"));
+        string world = opts.GetValueOrDefault("world", "");
+        if (world == "" || !opts.TryGetValue("at", out var at))
+        {
+            Console.WriteLine("usage: MapBake probe --world W --at x,y [--cells N] [--in dir]   (x, y in metres)");
+            return 2;
+        }
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        var xy = at.Split(',');
+        double cx = double.Parse(xy[0], inv) * 100, cy = double.Parse(xy[1], inv) * 100;
+        int cells = int.Parse(opts.GetValueOrDefault("cells", "1"), inv);
+        var manifestPath = Path.Combine(root, world, "manifest.json");
+        int fineCm = File.Exists(manifestPath) ? Manifest.Parse(File.ReadAllText(manifestPath)).FineCm : 25;
+        int perTile = TileWriter.PerTile(fineCm);
+        var tiles = new Dictionary<(int, int), BakedTile?>();
+        for (int dy = cells; dy >= -cells; dy--)
+            for (int dx = -cells; dx <= cells; dx++)
+            {
+                double x = cx + dx * fineCm, y = cy + dy * fineCm;
+                int tx = (int)Math.Floor(x / BakedTile.TileCm), ty = (int)Math.Floor(y / BakedTile.TileCm);
+                if (!tiles.TryGetValue((tx, ty), out var t))
+                {
+                    var f = Path.Combine(root, world, "tiles", $"{tx}_{ty}.wgt");
+                    tiles[(tx, ty)] = t = File.Exists(f) ? TileWriter.Read(File.ReadAllBytes(f), fineCm) : null;
+                }
+                string head = $"({x / 100:F2}, {y / 100:F2})";
+                if (t == null) { Console.WriteLine($"{head}: tile not baked"); continue; }
+                int lx = (int)Math.Floor((x - tx * BakedTile.TileCm) / fineCm), ly = (int)Math.Floor((y - ty * BakedTile.TileCm) / fineCm);
+                double ground = TileWriter.TerrainZ(t, x, y);
+                string spans = t.Columns.TryGetValue(Math.Clamp(ly, 0, perTile - 1) * perTile + Math.Clamp(lx, 0, perTile - 1), out var sp)
+                    ? string.Join(" ", sp.Select(s => $"[{(t.BaseZ + s.Bottom * BakedTile.HeightUnitCm) / 100:F2}..{(t.BaseZ + s.Top * BakedTile.HeightUnitCm) / 100:F2}]"))
+                    : "none";
+                Console.WriteLine($"{head}: ground {ground / 100:F2} | solid {spans}");
+            }
+        return 0;
+    }
+
     private static void WritePng(string path, int w, int h, byte[] rgb)
     {
         using var fs = File.Create(path);

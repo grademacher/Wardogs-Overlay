@@ -21,6 +21,8 @@ internal static class Program
             return SelfCheck.Run();
         if (cmd == "export")
             return Export.Run(opts);
+        if (cmd == "probe")
+            return Export.Probe(opts);
         string[] keyed = { "list", "tree", "survey", "dump", "cat", "terrain", "census", "cooked", "ground", "bake", "throw" };
         if (cmd != "spike" && cmd != "testkey" && !keyed.Contains(cmd))
         {
@@ -45,6 +47,7 @@ internal static class Program
             Console.WriteLine("  bake    [--world W] [--fine-cm 25|50] [--out dir] [--tiles \"tx,ty;...\"]   write the overlay's collision tiles");
             Console.WriteLine("  throw   [--item <package>] [--out <header>]       grenade throw tables for the overlay (src/overlay/ThrowTables.h)");
             Console.WriteLine("  export  --world W --center x,y --radius m --png <file> [--in dir]   top-down image of baked tiles (no --game needed)");
+            Console.WriteLine("  probe   --world W --at x,y [--cells N] [--in dir]   solid spans of the fine columns around a point, in metres (no --game needed)");
             Console.WriteLine("  testkey --keys <file> [--oodle <dll>]   try each candidate key against the containers");
             Console.WriteLine("  usmapcheck --usmap <file> [--show A,B]  parse a .usmap with CUE4Parse (no --game needed)");
             Console.WriteLine("  oodlecheck --oodle <dll>               round-trip buffers through an Oodle DLL (no --game needed)");

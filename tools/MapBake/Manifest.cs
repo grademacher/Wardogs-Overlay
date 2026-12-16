@@ -9,7 +9,7 @@ namespace MapBake;
 // whose size or write time (UTC, whole seconds) differs marks the bake stale.
 internal sealed class Manifest
 {
-    public const string ToolVersion = "1";
+    public const string ToolVersion = "2"; // 2: smashable window glass left out
 
     public string World = "";
     public DateTime BakedUtc;

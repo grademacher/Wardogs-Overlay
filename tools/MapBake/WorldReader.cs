@@ -89,6 +89,11 @@ internal sealed class WorldReader
 
             if (owner.Contains("HLOD", StringComparison.OrdinalIgnoreCase)) { yield return Skipped("far-distance stand-in (HLOD)"); continue; }
             if (e is USplineMeshComponent) { yield return Skipped("spline mesh (bent along a curve, not handled)"); continue; }
+            // A smashable window's pane blocks by its collision settings, but a
+            // thrown grenade breaks it and flies on (seen live 2026-12-15); the
+            // frame around it belongs to the building mesh and stays.
+            if (e.Name == SmashableGlass && DerivesFrom(e.Outer, SmashableWindow))
+            { yield return Skipped("smashable window glass (a grenade breaks it)"); continue; }
             if (Props.Find(e, "StaticMesh") is not FPackageIndex { IsNull: false } meshRef || meshRef.ResolvedObject is not { } resolved)
             { yield return Skipped("no mesh assigned"); continue; }
 
@@ -121,6 +126,34 @@ internal sealed class WorldReader
                 instances.Add(world);
             yield return new Placement(e, owner, null, mesh, settings, verdict, instances);
         }
+    }
+
+    // WDSmashableWindow (native) and its glass component; Blueprints such as
+    // B_SmashableWindowMaster derive from it.
+    private const string SmashableWindow = "WDSmashableWindow", SmashableGlass = "WindowMesh";
+    private readonly Dictionary<string, bool> _derives = new();
+
+    // Whether an object's class is, or descends from, the named class: Blueprint
+    // classes are followed through their parent (SuperStruct) chain.
+    private bool DerivesFrom(ResolvedObject? obj, string className)
+    {
+        var cls = obj?.Class;
+        if (cls == null) return false;
+        string key = cls.GetPathName(true) + "|" + className;
+        if (_derives.TryGetValue(key, out var known)) return known;
+        bool found = false;
+        for (int guard = 0; cls != null && guard < 16; guard++)
+        {
+            if (cls.Name.Text == className) { found = true; break; }
+            var super = cls.Super;
+            if (super == null)
+            {
+                // An imported Blueprint class: load it to read its parent.
+                try { super = (cls.Load() as UStruct)?.SuperStruct?.ResolvedObject; } catch { super = null; }
+            }
+            cls = super;
+        }
+        return _derives[key] = found;
     }
 
     // Component-to-world: its own relative transform, then each attach parent's.
