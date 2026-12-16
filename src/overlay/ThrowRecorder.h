@@ -71,6 +71,9 @@ struct ThrowReport{
     double rmsOver=1e30,rmsUnder=1e30;ThrowMode mode=ThrowMode::Overhand;double releaseLag{};
     Arc drawn,fitted;           // the overhand arc drawn at release; the fitted mode's arc
     bool bounced=false;Vector contact{};double contactSpread{};bool rested=false;Vector rest{};
+    // Burst: the grenade stopped dead while still moving fast (an exploded
+    // grenade stays frozen where it burst until the game removes it).
+    bool burst=false;double burstAfter{},burstSpeed{},burstOffPath=-1;
     double missH{},missZ{},missFittedH{},missFittedZ{};
     double speed{},speedPredicted{},pitch{},pitchPredicted{},startOff{},extrapolated{};
     double flightSpan{},gravity{},damping{};
@@ -82,13 +85,18 @@ struct ThrowReport{
         if(!analysed){out.push_back("Throw "+std::to_string(n)+": not analysed: "+why);return out;}
         std::snprintf(b,sizeof b,"Throw %d: path fit overhand %.0f cm rms, underhand %.0f cm rms -> %s, released %.2f s before first seen%s",n,rmsOver,rmsUnder,
             mode==ThrowMode::Underhand?"underhand":"overhand",releaseLag,std::min(rmsOver,rmsUnder)>100?" (poor fit: not your throw, or the first part was missed)":"");out.push_back(b);
-        const std::string actual=bounced?"first bounce "+v(contact)+" +-"+std::to_string(int(std::lround(contactSpread)))+" cm":"no bounce seen, last "+v(contact);
-        std::snprintf(b,sizeof b,"Throw %d: drawn (overhand) %s at %s | actual %s | miss %.2f m horizontal, %+.0f cm height",n,end(drawn.how),v(drawn.end).c_str(),actual.c_str(),missH/100,missZ);out.push_back(b);
+        const std::string actual=bounced?"first bounce "+v(contact)+" +-"+std::to_string(int(std::lround(contactSpread)))+" cm":burst?"burst in the air at "+v(contact):"no bounce seen, last "+v(contact);
+        std::snprintf(b,sizeof b,"Throw %d: drawn (overhand) %s at %s | actual %s | %s %.2f m horizontal, %+.0f cm height",n,end(drawn.how),v(drawn.end).c_str(),actual.c_str(),
+            burst&&!bounced?"no landing to compare, end to burst":"miss",missH/100,missZ);out.push_back(b);
         if(mode==ThrowMode::Underhand){std::snprintf(b,sizeof b,"Throw %d: underhand prediction %s at %s | miss %.2f m horizontal, %+.0f cm height",n,end(fitted.how),v(fitted.end).c_str(),missFittedH/100,missFittedZ);out.push_back(b);}
         std::snprintf(b,sizeof b,"Throw %d: launch speed %.0f vs predicted %.0f cm/s (%+.1f%%), pitch %.1f vs %.1f deg, start point %.0f cm from predicted (fit extrapolated %.2f s back)",n,speed,speedPredicted,
             speedPredicted>0?(speed/speedPredicted-1)*100:0.,pitch,pitchPredicted,startOff,extrapolated);out.push_back(b);
         std::snprintf(b,sizeof b,"Throw %d: flight fit over %.2f s: gravity %.0f cm/s2, damping %.3f /s%s",n,flightSpan,gravity,damping,flightSpan<.3?" (too short to trust)":"");out.push_back(b);
-        if(rested){std::snprintf(b,sizeof b,"Throw %d: came to rest at %s",n,v(rest).c_str());out.push_back(b);}
+        if(burst){
+            std::snprintf(b,sizeof b,"Throw %d: burst %s at %s, %.2f s after first seen, moving %.0f cm/s (cooked); fuse can't be read, so the arc showed the full flight",n,bounced?"after landing":"in the air",v(rest).c_str(),burstAfter,burstSpeed);out.push_back(b);
+            if(burstOffPath>=0){std::snprintf(b,sizeof b,"Throw %d: the %s flight passes %.0f cm from the burst point at that time",n,mode==ThrowMode::Underhand?"underhand":"overhand",burstOffPath);out.push_back(b);}
+        }
+        else if(rested){std::snprintf(b,sizeof b,"Throw %d: came to rest at %s",n,v(rest).c_str());out.push_back(b);}
         return out;
     }
 };
@@ -101,6 +109,10 @@ constexpr double Window=.05;
 // samples; free flight turns it 1-2 degrees per tick. The direction from one
 // sample to the next doesn't depend on the samples' times.
 constexpr double BounceDeg=8,MinStepCm=5;
+// A grenade stopping dead from at least this speed before any bounce burst in
+// the air (seen live: cooked frags froze mid-flight at 1-2 s). A burst after
+// landing is not told apart from a rest.
+constexpr double BurstCmS=500;
 // Index k of the first sample after a bounce: the step into s[k] turns from
 // the step before it; the contact is about s[k-1]. s.size() if none.
 inline std::size_t FirstBounce(const std::vector<TrackSample>& s){
@@ -131,6 +143,10 @@ inline ThrowReport AnalyzeThrow(int n,const std::vector<AimSample>& aims,const s
     if(r.bounced){r.contact=s[bounce-1].p;r.contactSpread=(s[bounce].p-s[bounce-1].p).Length();}
     else r.contact=s.back().p;
     r.rested=rested;r.rest=s.back().p;
+    if(rested&&s.size()>=2){
+        const double dt=s.back().t-s[s.size()-2].t;const double sp=dt>0?(s.back().p-s[s.size()-2].p).Length()/dt:0;
+        if(sp>=BurstCmS&&!r.bounced){r.burst=true;r.burstSpeed=sp;r.burstAfter=s.back().t-s.front().t;}
+    }
     // Release: the aim sample and mode whose flight best follows the samples before the bounce.
     std::size_t bestAim=0;double bestOver=1e30,bestUnder=1e30;std::size_t aimOver=0,aimUnder=0;
     const std::size_t stride=std::max<std::size_t>(1,aims.size()/120);
@@ -153,6 +169,10 @@ inline ThrowReport AnalyzeThrow(int n,const std::vector<AimSample>& aims,const s
     r.fitted=r.mode==ThrowMode::Underhand?ComputeArc(a.cam,ParamsFor(ThrowMode::Underhand,a.cam.rotation.x,a.ownerVelocity),tiles,a.groundZ,-1):r.drawn;
     auto miss=[&](const Arc& arc,double& h,double& z){h=std::hypot(arc.end.x-r.contact.x,arc.end.y-r.contact.y);z=arc.end.z-r.contact.z;};
     miss(r.drawn,r.missH,r.missZ);miss(r.fitted,r.missFittedH,r.missFittedZ);
+    if(r.burst&&!r.bounced){
+        const auto path=FlightPath(a.cam,ParamsFor(r.mode,a.cam.rotation.x,a.ownerVelocity),s.back().t-a.t+Window+.05);
+        r.burstOffPath=PathDistance(path,a.t,Detail::SubStep,s.back().p,s.back().t,Window);
+    }
     // Launch: the fitted real flight where it passes closest to the predicted start point.
     const auto q=Quadratic::Fit(s,0,flight);
     if(q.ok){

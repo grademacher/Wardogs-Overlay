@@ -152,7 +152,7 @@ inline void SyntheticSceneEnds(){
 // release at t=1, the grenade first seen `late` s later, then read every
 // game tick (1/60 s) up to a tick late; one bounce on flat ground at z=0,
 // then it rests. Returns what the recorder reports.
-inline std::vector<ThrowReport> SimulateThrow(ThrowRecorder& rec,ThrowMode mode,double pitch,double late,Vector walk={},Vector seenOffset={}){
+inline std::vector<ThrowReport> SimulateThrow(ThrowRecorder& rec,ThrowMode mode,double pitch,double late,Vector walk={},Vector seenOffset={},double burstAt=-1){
     TileSet ts;ts.Add(FlatTile(0,0));
     const Vector start{100,3200,200};const double tick=1/60.;
     auto camAt=[&](double t){return Cam(pitch,0,start+walk*t);};
@@ -164,6 +164,8 @@ inline std::vector<ThrowReport> SimulateThrow(ThrowRecorder& rec,ThrowMode mode,
     const auto prm=ParamsFor(mode,pitch,walk);
     std::vector<Vector> ticks;bool bounced=false;
     for(int i=0;i<int(7/tick);i++){
+        // A cooked grenade bursts: it stays frozen where it burst, then is removed.
+        if(burstAt>0&&i*tick>=burstAt){if(i*tick>=burstAt+2)break;ticks.push_back(ticks.empty()?p:ticks.back());continue;}
         for(int k=0;k<8;k++){
             FlightStep(prm,p,v,tick/8);
             if(p.z<=0){if(!bounced){bounced=true;p.z=0;v={v.x*.4,v.y*.4,-v.z*.3};}else{p.z=0;v={};}}
@@ -186,7 +188,17 @@ inline void RecorderMatchesOverhand(){
     Expect(t.bounced&&t.missH<40&&std::fabs(t.missZ)<15,"drawn landing should match the first bounce");
     Expect(std::fabs(t.speed/t.speedPredicted-1)<.03&&std::fabs(t.pitch-t.pitchPredicted)<1.5,"fitted launch speed and pitch should match");
     Expect(t.startOff<15&&std::fabs(t.gravity-Tables::Gravity)<Tables::Gravity*.1,"start point and gravity should match");
-    Expect(t.rested&&t.Lines().size()>=5,"rest and log lines");
+    Expect(t.rested&&!t.burst&&t.Lines().size()>=5,"rest (not a burst) and log lines");
+}
+// A cooked grenade that bursts in the air is logged as a burst on its flight, not as a rest.
+inline void RecorderReportsAirBurst(){
+    ThrowRecorder rec;const auto r=SimulateThrow(rec,ThrowMode::Overhand,30,.05,{},{},1.2);
+    if(r.size()!=1||!r[0].analysed)throw std::runtime_error("air burst: one analysed report expected, got "+std::to_string(r.size()));
+    const auto& t=r[0];
+    Expect(t.burst&&!t.bounced&&t.burstSpeed>RecorderDetail::BurstCmS,"a grenade frozen mid-flight should be reported as an air burst");
+    Expect(t.burstOffPath>=0&&t.burstOffPath<40,"the burst point should lie on the overhand flight");
+    bool line=false;for(const auto& l:t.Lines())line=line||l.find("burst in the air")!=std::string::npos;
+    Expect(line,"the log should say the grenade burst in the air");
 }
 inline void RecorderMatchesUnderhandAndWalking(){
     ThrowRecorder a;const auto u=SimulateThrow(a,ThrowMode::Underhand,-20,.15);
@@ -254,7 +266,7 @@ inline void HeldGrenadePollRetriesEmptyName(){
 inline void ThrowArcChecks(){
     HeldGrenadePollDecodesOnChange();HeldGrenadePollFailureHidesArc();HeldGrenadePollRetriesEmptyName();
     ArcFlatGround();ArcHitsWall();ArcThroughWindow();ArcLandsOnRoof();ArcFuseEndsInAir();ArcFallsBackOnMissingTile();ArcVerticalAndNoHit();ArcDrag();
-    ParamsForMatchesGameCurves();ArcInheritsPlayerVelocity();ArcDampingMatchesClosedForm();OwnerVelocityFromPositions();SyntheticSceneEnds();RecorderMatchesOverhand();RecorderMatchesUnderhandAndWalking();RecorderIgnoresOtherGrenades();SurfaceUnderFeet();ArcBenchmark();
+    ParamsForMatchesGameCurves();ArcInheritsPlayerVelocity();ArcDampingMatchesClosedForm();OwnerVelocityFromPositions();SyntheticSceneEnds();RecorderMatchesOverhand();RecorderMatchesUnderhandAndWalking();RecorderIgnoresOtherGrenades();RecorderReportsAirBurst();SurfaceUnderFeet();ArcBenchmark();
     std::cout<<"PASS: throw arc checks\n";
 }
 }
