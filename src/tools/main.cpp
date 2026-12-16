@@ -30,6 +30,7 @@
 #include "core/ActorArray.h"
 #include "core/VehicleSurvey.h"
 #include "overlay/MotionReader.h"
+#include "overlay/ThrowArc.h"
 // Diagnostics capture everyone: no team filtering, 1000 m range.
 static Wardogs::DrawPolicy ToolPolicy(bool bones){Wardogs::DrawPolicy p;p.bones=bones;p.boneDistance=1000;p.teamCheck=false;p.showDowned=true;p.healthBars=true;return p;}
 // TLB hygiene for every mode (2026-12-09). VMM background refresh is off, so
@@ -7019,6 +7020,57 @@ static int WatchCookMode(int argc,char** argv){
     ThrowLog("done; full log in %s",logName);
     return 0;
 }
+// --find-throw-ability [--seconds=N]: run the overlay's throw ability search
+// (ThrowArc.h ThrowAbilityFinder, same pawn route and reads) against the live
+// game, logging its status as it changes, then the fuse and cook timer twice a
+// second once found. Read-only; hold a frag, no need to throw or cook.
+static int FindThrowAbilityMode(int argc,char** argv){
+    namespace O=Wardogs::Offsets;
+    using ull=unsigned long long;
+    int seconds=120;
+    for(int i=2;i<argc;++i){const std::string_view arg(argv[i]);
+        if(arg.starts_with("--seconds="))seconds=std::max(10,std::atoi(std::string(arg.substr(10)).c_str()));}
+    const std::uint64_t base=AttachGame();
+    if(!base)return 1;
+    VmmGuard guard;
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},[&](const auto& r){memory.Prefetch(r);});
+    reader.nameMissHold=1;
+    Wardogs::ThrowArc::ThrowAbilityFinder finder;
+    Wardogs::ThrowArc::CookTimer cook;
+    Log("Hold a frag (no need to throw or cook). Search status as it changes, for %d s; Ctrl+C ends. Read-only.",seconds);
+    std::string lastStatus,lastTag;std::uint64_t lastPawn=0;double lastLine=0;
+    const double t0=Seconds();
+    while(running&&Seconds()-t0<seconds){
+        memory.Clear();
+        const double now=Seconds();
+        const auto world=reader.Ptr(base+O::GWorld);
+        const auto instance=world?reader.Ptr(world+O::GameInstance):0;
+        std::uint64_t controller=0,pawn=0;
+        if(instance)for(auto local:reader.Pointers(instance+O::LocalPlayers,16))
+            if((controller=reader.Ptr(local+O::LocalPlayerController)))break;
+        for(auto off:{O::ControllerPawnCurrent,O::ControllerPawn,O::ControllerPawnAlt})
+            if(controller&&(pawn=reader.Ptr(controller+off)))break;
+        if(pawn!=lastPawn){Log("pawn 0x%llX",ull(pawn));lastPawn=pawn;}
+        const auto inventory=pawn?reader.Ptr(pawn+O::PlayerInventory):0;
+        const auto item=inventory?reader.Ptr(inventory+O::InventoryHeldItem):0;
+        std::uint32_t id=0;
+        const auto tag=item&&reader.Read(item+O::HeldItemId,id)&&id?reader.Name(id):std::string("(none)");
+        if(tag!=lastTag&&!tag.empty()){Log("held item: %s",tag.c_str());lastTag=tag;}
+        const auto ability=finder.Find(pawn,now,[&](std::uint64_t a,void* d,std::size_t n){return memory.Read(a,d,n);},
+            [&](std::uint64_t c){std::uint32_t nameId=0;return reader.Read(c+0x18,nameId)?reader.Name(nameId):std::string{};});
+        if(finder.status!=lastStatus){Log("search: %s",finder.status.c_str());lastStatus=finder.status;}
+        std::uint64_t handle=0;double fuse=0;
+        const bool ok=ability&&reader.Read(ability+O::ThrowAbilityCookTimer,handle)&&reader.Read(ability+O::ThrowAbilityFuse,fuse);
+        const float left=cook.Update(ok,handle,fuse,now);
+        if(ability&&now-lastLine>=0.5){
+            Log("ability 0x%llX: cook timer %016llX, fuse %.2f, fuse left if released now %.2f s",ull(ability),ull(handle),fuse,left);
+            lastLine=now;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    }
+    return 0;
+}
 // --watch-spectate: spectator-field discovery. Diffs GameState and the local
 // PlayerState slabs at 2 Hz and logs every u32 change; the operator presses
 // F8 when the partner starts spectating and F9 when they stop. Fields whose
@@ -8177,6 +8229,7 @@ static int Usage(){
         "--watch-projectiles grenade/mortar motion discovery [--seconds=N] [--classes: name every moving projectile, type histogram, shell target/velocity fields] [--track=<name,...>: follow named types from the moment they appear]",
         "--watch-throw       grenade throw capture: throw buttons, cook timer, release tracks, world name, build id, buildables [--seconds=N, default 600]",
         "--watch-cook        grenade cook time and fuse: throw ability and grenade fields from reflection, logged at 20 Hz [--seconds=N, default 600]",
+        "--find-throw-ability run the overlay's throw ability search live and log its status, fuse and cook [--seconds=N, default 120]",
         "--watch-spectate    spectator-field diff [--seconds=N]",
         "--dump-vehicles     vehicle survey: names, bones, live pose, seat fields [--seconds=N --radius=m]",
         "--bench-read        isolate per-execute DMA costs (hot/cold/invalid pages)",
@@ -8228,6 +8281,7 @@ int main(int argc,char** argv){
     if(argc>1&&std::string_view(argv[1])=="--watch-sound") return WatchSoundMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--watch-throw") return WatchThrowMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--watch-cook") return WatchCookMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--find-throw-ability") return FindThrowAbilityMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--probe-movement") return ProbeMovementMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--probe-weapon") return ProbeWeaponMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--probe-life") return ProbeLifeMode(argc,argv);

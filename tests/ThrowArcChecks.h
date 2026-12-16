@@ -278,9 +278,9 @@ inline void ThrowAbilityFinderFollowsComponent(){
     mem[comp+0x10]=compClass;mem[other+0x10]=otherClass;mem[ability+0x10]=abilityClass;
     mem[comp+0x730]=arr;mem[comp+0x738]=(std::uint64_t(4)<<32)|3; // TArray: 3 of 4
     mem[arr]=other;mem[arr+8]=0x1234;mem[arr+16]=ability;
-    int reads=0,names=0;
+    int reads=0,names=0;std::uint64_t badFrom=0,badTo=0; // an unreadable stretch
     auto read=[&](std::uint64_t a,void* d,std::size_t n){
-        ++reads;auto* out=static_cast<std::uint8_t*>(d);
+        ++reads;if(a<badTo&&a+n>badFrom)return false;auto* out=static_cast<std::uint8_t*>(d);
         for(std::size_t k=0;k<n;k+=8){const auto it=mem.find(a+k);const std::uint64_t w=it==mem.end()?0:it->second;std::memcpy(out+k,&w,std::min<std::size_t>(8,n-k));}
         return true;};
     auto className=[&](std::uint64_t c)->std::string{++names;
@@ -295,6 +295,11 @@ inline void ThrowAbilityFinderFollowsComponent(){
     mem[ability+0x10]=abilityClass;
     Expect(f.Find(pawn,2.2,read,className)==ability&&names==namesAfter,"found again a second later with class names cached");
     Expect(f.Find(0,2.3,read,className)==0,"no pawn, no ability");
+    ThrowAbilityFinder g;badFrom=comp+0x1400;badTo=comp+0x1600;
+    Expect(g.Find(pawn,5.,read,className)==ability,"an unreadable page past the component's end must not hide the ability");
+    Expect(g.status.starts_with("found"),"the status should say found");
+    mem[comp+0x730]=0;ThrowAbilityFinder h;
+    Expect(h.Find(pawn,6.,read,className)==0&&h.status.find("no throw ability")!=std::string::npos,"a missing ability should be reported in the status");
 }
 inline void HeldGrenadePollRetriesEmptyName(){
     HeldGrenadePoll poll;int calls=0;

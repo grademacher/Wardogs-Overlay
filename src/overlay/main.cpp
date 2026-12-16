@@ -341,7 +341,7 @@ static void KeyWorker(DWORD gamePid,std::uint64_t base,std::stop_token stop){
     Wardogs::ThrowArc::HeldGrenadePoll grenadePoll;
     Wardogs::ThrowArc::ThrowAbilityFinder abilityFinder;
     Wardogs::ThrowArc::CookTimer cookTimer;
-    std::uint64_t loggedAbility=0;
+    std::string loggedSearch="not searched";
     bool held=false,polling=false;
     while(running&&!stop.stop_requested()){
         const auto opts=GetSettings();
@@ -363,10 +363,9 @@ static void KeyWorker(DWORD gamePid,std::uint64_t base,std::stop_token stop){
             if(state.grenadeInHand){
                 const auto ability=abilityFinder.Find(pawn,now,[&](std::uint64_t a,void* d,std::size_t n){return memory.Read(a,d,n);},
                     [&](std::uint64_t c){std::uint32_t nameId=0;return reader.Read(c+0x18,nameId)?reader.Name(nameId):std::string{};});
-                if(ability&&ability!=loggedAbility){
-                    Log("Grenade path: throw ability found (action system at pawn+0x%zX, ability at component+0x%zX); cook timer on.",
-                        abilityFinder.componentAt,abilityFinder.abilityAt);
-                    loggedAbility=ability;
+                if(abilityFinder.status!=loggedSearch){ // each change of the search result, once
+                    Log("Grenade path: throw ability search: %s%s",abilityFinder.status.c_str(),ability?"; cook timer on":"");
+                    loggedSearch=abilityFinder.status;
                 }
                 namespace O=Wardogs::Offsets;
                 abilityOk=ability&&reader.Read(ability+O::ThrowAbilityCookTimer,cookHandle)&&reader.Read(ability+O::ThrowAbilityFuse,fuse);

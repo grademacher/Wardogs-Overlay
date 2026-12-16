@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -66,6 +67,7 @@ struct ThrowAbilityFinder{
     static constexpr const char* AbilityClass="B_Action_ThrowExplosive_C";
     std::uint64_t pawn=0,component=0,ability=0,abilityClass=0;
     std::size_t componentAt=0,abilityAt=0;double lastSearch=-100;
+    std::string status="not searched"; // what the last search found or where it stopped
     std::vector<std::pair<std::uint64_t,bool>> componentClasses,abilityClasses; // class pointer -> matches
     template<class Read,class ClassName> std::uint64_t Find(std::uint64_t p,double now,Read&& read,ClassName&& className){
         if(p!=pawn){const auto keepC=componentClasses;const auto keepA=abilityClasses;*this=ThrowAbilityFinder{};
@@ -84,21 +86,37 @@ struct ThrowAbilityFinder{
         auto isComponent=[](const std::string& n){constexpr std::string_view s="ActionSystemComponent";
             return n.size()>=s.size()&&n.compare(n.size()-s.size(),s.size(),s)==0;};
         auto isAbility=[](const std::string& n){return n==AbilityClass;};
-        if(ability){if(classOf(ability)==abilityClass)return ability;ability=0;}
+        if(ability){if(classOf(ability)==abilityClass)return ability;ability=0;status="ability gone";}
         if(now-lastSearch<1)return 0;
         lastSearch=now;
+        // Scan windows are read in 0x200-byte pieces: one unreadable page
+        // past the object's end must not hide the rest. Unread pieces stay 0.
+        auto readWords=[&](std::uint64_t at,std::vector<std::uint64_t>& words,int& missed){
+            missed=0;
+            for(std::size_t k=0;k<words.size();k+=0x40)
+                if(!read(at+k*8,words.data()+k,std::min<std::size_t>(0x40,words.size()-k)*8)){
+                    std::fill(words.begin()+std::ptrdiff_t(k),words.begin()+std::ptrdiff_t(std::min(words.size(),k+0x40)),0);++missed;}
+        };
+        char line[160];int missed=0;
         if(component&&!matches(componentClasses,classOf(component),isComponent))component=0;
         if(!component){
             std::vector<std::uint64_t> words(PawnScan/8);
-            if(!read(p,words.data(),PawnScan))return 0;
+            readWords(p,words,missed);
+            int pointers=0;
             for(std::size_t i=5;i<words.size()&&!component;++i)
-                if(Pointer(words[i])&&matches(componentClasses,classOf(words[i]),isComponent)){component=words[i];componentAt=i*8;}
-            if(!component)return 0;
+                if(Pointer(words[i])){++pointers;if(matches(componentClasses,classOf(words[i]),isComponent)){component=words[i];componentAt=i*8;}}
+            if(!component){
+                std::snprintf(line,sizeof line,"no action system component among %d pawn pointers (%d of %zu pieces unread, %zu classes named)",
+                    pointers,missed,PawnScan/0x200,componentClasses.size());
+                status=line;return 0;
+            }
         }
         std::vector<std::uint64_t> words(ComponentScan/8);
-        if(!read(component,words.data(),ComponentScan))return 0;
+        readWords(component,words,missed);
+        int candidates=0,arrays=0;
         auto consider=[&](std::uint64_t w,std::size_t at){
             if(ability||!Pointer(w))return;
+            ++candidates;
             const auto c=classOf(w);
             if(matches(abilityClasses,c,isAbility)){ability=w;abilityClass=c;abilityAt=at;}
         };
@@ -108,8 +126,13 @@ struct ThrowAbilityFinder{
             if(!Pointer(words[i])||count<=0||count>64||capacity<count)continue;
             std::array<std::uint64_t,64> items{};
             if(!read(words[i],items.data(),std::size_t(count)*8))continue;
+            ++arrays;
             for(int k=0;k<count&&!ability;++k)consider(items[k],i*8);
         }
+        if(ability)std::snprintf(line,sizeof line,"found: component at pawn+0x%zX, ability at component+0x%zX",componentAt,abilityAt);
+        else std::snprintf(line,sizeof line,"no throw ability among %d candidates in %d arrays of the component at pawn+0x%zX (%d of %zu pieces unread, %zu classes named)",
+            candidates,arrays,componentAt,missed,ComponentScan/0x200,abilityClasses.size());
+        status=line;
         return ability;
     }
 };
