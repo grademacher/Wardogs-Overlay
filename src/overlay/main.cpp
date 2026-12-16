@@ -339,6 +339,9 @@ static void KeyWorker(DWORD gamePid,std::uint64_t base,std::stop_token stop){
     Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},[&](const auto& r){memory.Prefetch(r);});
     reader.nameMissHold=1; // an unresolved held-item tag is retried within a second
     Wardogs::ThrowArc::HeldGrenadePoll grenadePoll;
+    Wardogs::ThrowArc::ThrowAbilityFinder abilityFinder;
+    Wardogs::ThrowArc::CookTimer cookTimer;
+    std::uint64_t loggedAbility=0;
     bool held=false,polling=false;
     while(running&&!stop.stop_requested()){
         const auto opts=GetSettings();
@@ -353,7 +356,22 @@ static void KeyWorker(DWORD gamePid,std::uint64_t base,std::stop_token stop){
                 const auto item=inventory?reader.Ptr(inventory+O::InventoryHeldItem):0;
                 ok=item&&reader.Read(item+O::HeldItemId,id);
             }
-            const auto state=grenadePoll.Update(ok,id,Seconds(),[&](std::uint32_t i){return reader.Name(i);});
+            const double now=Seconds();
+            auto state=grenadePoll.Update(ok,id,now,[&](std::uint32_t i){return reader.Name(i);});
+            // Fuse and cook from the throw ability, searched only while a grenade is in hand.
+            std::uint64_t cookHandle=0;double fuse=0;bool abilityOk=false;
+            if(state.grenadeInHand){
+                const auto ability=abilityFinder.Find(pawn,now,[&](std::uint64_t a,void* d,std::size_t n){return memory.Read(a,d,n);},
+                    [&](std::uint64_t c){std::uint32_t nameId=0;return reader.Read(c+0x18,nameId)?reader.Name(nameId):std::string{};});
+                if(ability&&ability!=loggedAbility){
+                    Log("Grenade path: throw ability found (action system at pawn+0x%zX, ability at component+0x%zX); cook timer on.",
+                        abilityFinder.componentAt,abilityFinder.abilityAt);
+                    loggedAbility=ability;
+                }
+                namespace O=Wardogs::Offsets;
+                abilityOk=ability&&reader.Read(ability+O::ThrowAbilityCookTimer,cookHandle)&&reader.Read(ability+O::ThrowAbilityFuse,fuse);
+            }
+            state.fuseLeft=cookTimer.Update(abilityOk,cookHandle,fuse,now);
             std::lock_guard lock(stateMutex);throwState=state;polling=true;
         }else if(polling){std::lock_guard lock(stateMutex);throwState={};polling=false;}
         const auto vk=opts.espToggleKey;

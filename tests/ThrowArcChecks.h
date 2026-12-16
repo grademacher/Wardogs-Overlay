@@ -4,6 +4,8 @@
 #include "../src/overlay/ThrowArcScene.h"
 #include "../src/overlay/ThrowRecorder.h"
 #include <chrono>
+#include <cstring>
+#include <map>
 #include <string>
 #include <iostream>
 #include <limits>
@@ -255,6 +257,45 @@ inline void HeldGrenadePollFailureHidesArc(){
     Expect(!ShouldDrawArc(s,1.18+0.5,true),"a stale poll must not draw");
     Expect(!ShouldDrawArc(s,1.2,false),"preview off must not draw");
 }
+// Fuse left from the throw ability: the last fuse seen between throws, the cook counting it down.
+inline void CookTimerCountsDown(){
+    CookTimer c;
+    Expect(c.Update(false,0,0,1.)<0,"no ability and no fuse seen: unknown");
+    Expect(std::fabs(c.Update(true,0,4.,2.)-4.1f)<1e-4,"held, not cooked: the full fuse from release");
+    Expect(std::fabs(c.Update(true,0,0,3.)-4.1f)<1e-4,"between throws the last fuse seen is used");
+    Expect(std::fabs(c.Update(true,0xB1,4.,10.)-4.15f)<1e-4,"cook start: fuse plus the measured 0.15 s");
+    Expect(std::fabs(c.Update(true,0xB1,4.,12.)-2.15f)<1e-4,"two seconds of cook take two seconds off");
+    Expect(c.Update(true,0xB1,4.,20.)==0.f,"a cook past the fuse clamps at zero");
+    Expect(std::fabs(c.Update(true,0x163,4.,30.)-4.15f)<1e-4,"a new cook timer handle restarts the count");
+    Expect(std::fabs(c.Update(false,0,0,31.)-4.1f)<1e-4,"a failed read falls back to the last fuse, not the cook");
+}
+// The throw ability through the pawn's action system component, over fake memory.
+inline void ThrowAbilityFinderFollowsComponent(){
+    std::map<std::uint64_t,std::uint64_t> mem; // 8-byte words
+    const std::uint64_t pawn=0x100000,comp=0x200000,ability=0x300000,arr=0x400000,other=0x500000;
+    const std::uint64_t compClass=0x600000,abilityClass=0x610000,otherClass=0x620000;
+    mem[pawn+0x3A8]=comp;mem[pawn+0x60]=other;
+    mem[comp+0x10]=compClass;mem[other+0x10]=otherClass;mem[ability+0x10]=abilityClass;
+    mem[comp+0x730]=arr;mem[comp+0x738]=(std::uint64_t(4)<<32)|3; // TArray: 3 of 4
+    mem[arr]=other;mem[arr+8]=0x1234;mem[arr+16]=ability;
+    int reads=0,names=0;
+    auto read=[&](std::uint64_t a,void* d,std::size_t n){
+        ++reads;auto* out=static_cast<std::uint8_t*>(d);
+        for(std::size_t k=0;k<n;k+=8){const auto it=mem.find(a+k);const std::uint64_t w=it==mem.end()?0:it->second;std::memcpy(out+k,&w,std::min<std::size_t>(8,n-k));}
+        return true;};
+    auto className=[&](std::uint64_t c)->std::string{++names;
+        return c==compClass?"BHActionSystemComponent":c==abilityClass?"B_Action_ThrowExplosive_C":"WDInventoryComponent";};
+    ThrowAbilityFinder f;
+    Expect(f.Find(pawn,1.,read,className)==ability&&f.componentAt==0x3A8&&f.abilityAt==0x730,"the ability is found through the component's array");
+    const int namesAfter=names;reads=0;
+    Expect(f.Find(pawn,1.06,read,className)==ability&&reads==1&&names==namesAfter,"a found ability costs one class read per poll, no names");
+    mem[ability+0x10]=0;
+    Expect(f.Find(pawn,1.12,read,className)==0,"a freed ability is dropped");
+    Expect(f.Find(pawn,1.5,read,className)==0,"the search repeats at most once a second");
+    mem[ability+0x10]=abilityClass;
+    Expect(f.Find(pawn,2.2,read,className)==ability&&names==namesAfter,"found again a second later with class names cached");
+    Expect(f.Find(0,2.3,read,className)==0,"no pawn, no ability");
+}
 inline void HeldGrenadePollRetriesEmptyName(){
     HeldGrenadePoll poll;int calls=0;
     auto name=[&](std::uint32_t){return ++calls<2?std::string():std::string("Id.Item.M67Grenade");};
@@ -264,7 +305,7 @@ inline void HeldGrenadePollRetriesEmptyName(){
     Expect(s.grenadeInHand&&calls==2,"an unresolved tag must be retried on the next poll");
 }
 inline void ThrowArcChecks(){
-    HeldGrenadePollDecodesOnChange();HeldGrenadePollFailureHidesArc();HeldGrenadePollRetriesEmptyName();
+    HeldGrenadePollDecodesOnChange();HeldGrenadePollFailureHidesArc();HeldGrenadePollRetriesEmptyName();CookTimerCountsDown();ThrowAbilityFinderFollowsComponent();
     ArcFlatGround();ArcHitsWall();ArcThroughWindow();ArcLandsOnRoof();ArcFuseEndsInAir();ArcFallsBackOnMissingTile();ArcVerticalAndNoHit();ArcDrag();
     ParamsForMatchesGameCurves();ArcInheritsPlayerVelocity();ArcDampingMatchesClosedForm();OwnerVelocityFromPositions();SyntheticSceneEnds();RecorderMatchesOverhand();RecorderMatchesUnderhandAndWalking();RecorderIgnoresOtherGrenades();RecorderReportsAirBurst();SurfaceUnderFeet();ArcBenchmark();
     std::cout<<"PASS: throw arc checks\n";

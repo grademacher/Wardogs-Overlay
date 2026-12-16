@@ -93,7 +93,7 @@ struct ThrowReport{
             speedPredicted>0?(speed/speedPredicted-1)*100:0.,pitch,pitchPredicted,startOff,extrapolated);out.push_back(b);
         std::snprintf(b,sizeof b,"Throw %d: flight fit over %.2f s: gravity %.0f cm/s2, damping %.3f /s%s",n,flightSpan,gravity,damping,flightSpan<.3?" (too short to trust)":"");out.push_back(b);
         if(burst){
-            std::snprintf(b,sizeof b,"Throw %d: burst %s at %s, %.2f s after first seen, moving %.0f cm/s (cooked); fuse can't be read, so the arc showed the full flight",n,bounced?"after landing":"in the air",v(rest).c_str(),burstAfter,burstSpeed);out.push_back(b);
+            std::snprintf(b,sizeof b,"Throw %d: burst %s at %s, %.2f s after first seen, moving %.0f cm/s (cooked)",n,bounced?"after landing":"in the air",v(rest).c_str(),burstAfter,burstSpeed);out.push_back(b);
             if(burstOffPath>=0){std::snprintf(b,sizeof b,"Throw %d: the %s flight passes %.0f cm from the burst point at that time",n,mode==ThrowMode::Underhand?"underhand":"overhand",burstOffPath);out.push_back(b);}
         }
         else if(rested){std::snprintf(b,sizeof b,"Throw %d: came to rest at %s",n,v(rest).c_str());out.push_back(b);}

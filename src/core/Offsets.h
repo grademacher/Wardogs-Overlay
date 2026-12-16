@@ -5,6 +5,12 @@ namespace Wardogs::Offsets {
     inline constexpr std::uint64_t PlayerInventory=0x758;
     inline constexpr std::uint64_t InventoryHeldItem=0x8E0;
     inline constexpr std::uint64_t HeldItemId=0x328; // ABHItem.ItemId, SDK 516586
+    // Throw ability (B_Action_ThrowExplosive_C), found through the pawn's
+    // BHActionSystemComponent; live 2026-12-15 via WardogsTools --watch-cook
+    // (reflection offsets). The cook timer handle is set when the cook starts;
+    // the fuse (double, 4.0 for the frag) is set from the press to the reset.
+    inline constexpr std::uint64_t ThrowAbilityCookTimer=0x1C8;
+    inline constexpr std::uint64_t ThrowAbilityFuse=0x1D0;
 
     // Replicated FString on AWDPlayerState, alongside OnRep_PublicName.
     inline constexpr std::uint64_t PlayerPublicName = 0x0430;

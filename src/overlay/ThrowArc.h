@@ -5,8 +5,12 @@
 #include "core/Reader.h"
 #include "overlay/ThrowTables.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace Wardogs::ThrowArc {
@@ -20,8 +24,8 @@ inline bool ShouldDrawArc(const ThrowState& s,double now,bool enabled){
 }
 // Grenade in hand, from the local player's held item id polled every 60 ms.
 // The tag is decoded only when the id changes (an unresolved tag is retried).
-// Hold, throw mode and the cook timer are not visible over DMA (2026-12-13),
-// so the arc shows whenever a lethal grenade is held: holdKnown=false, no fuse.
+// Hold and throw mode are not read, so the arc shows whenever a lethal grenade
+// is held: holdKnown=false. The fuse comes from the throw ability (CookTimer).
 struct HeldGrenadePoll{
     std::uint32_t lastId=0;bool lethal=false;
     template<class NameFn> ThrowState Update(bool readOk,std::uint32_t id,double now,NameFn&& name){
@@ -32,6 +36,81 @@ struct HeldGrenadePoll{
             lethal=IsLethalGrenadeTag(tag);lastId=tag.empty()?0:id;
         }
         s.grenadeInHand=lethal;return s;
+    }
+};
+// Fuse left if the grenade were released now, from the throw ability's fuse and
+// cook timer handle (Offsets::ThrowAbility*). Live 2026-12-15: two cooked frags
+// burst 4.15 s after the handle was first seen set (60 ms poll, video at
+// 10 fps); uncooked frags burst about 4.1 s after release. -1 = unknown: no
+// ability found yet and no fuse seen. Between throws the ability's fuse reads 0,
+// so the last fuse seen is used.
+namespace CookDetail{constexpr double CookedExtra=.15,ThrownExtra=.1;}
+struct CookTimer{
+    std::uint64_t handle=0;double start=0,lastFuse=0;
+    float Update(bool ok,std::uint64_t timerHandle,double fuse,double now){
+        if(ok&&fuse>0&&fuse<30)lastFuse=fuse;
+        if(!ok||!timerHandle||!(fuse>0)){handle=0;return lastFuse>0?float(lastFuse+CookDetail::ThrownExtra):-1.f;}
+        if(timerHandle!=handle){handle=timerHandle;start=now;}
+        return float(std::max(0.0,fuse+CookDetail::CookedExtra-(now-start)));
+    }
+};
+// The throw ability object, reached through the pawn's action system component:
+// the pawn's pointer fields lead to the component (class name ending in
+// ActionSystemComponent), whose pointer fields and pointer arrays lead to the
+// ability (class B_Action_ThrowExplosive_C). It exists from the pawn's first
+// throw on, so the search repeats at most once a second until it is found; the
+// result is kept while the pawn is the same and its class pointer still matches.
+// Class names are read once per class pointer (never in the motion loop).
+struct ThrowAbilityFinder{
+    static constexpr std::size_t PawnScan=0x800,ComponentScan=0x1600;
+    static constexpr const char* AbilityClass="B_Action_ThrowExplosive_C";
+    std::uint64_t pawn=0,component=0,ability=0,abilityClass=0;
+    std::size_t componentAt=0,abilityAt=0;double lastSearch=-100;
+    std::vector<std::pair<std::uint64_t,bool>> componentClasses,abilityClasses; // class pointer -> matches
+    template<class Read,class ClassName> std::uint64_t Find(std::uint64_t p,double now,Read&& read,ClassName&& className){
+        if(p!=pawn){const auto keepC=componentClasses;const auto keepA=abilityClasses;*this=ThrowAbilityFinder{};
+            componentClasses=keepC;abilityClasses=keepA;pawn=p;}
+        if(!Pointer(p))return 0;
+        auto classOf=[&](std::uint64_t o)->std::uint64_t{std::uint64_t c=0;return Pointer(o)&&read(o+0x10,&c,8)&&Pointer(c)?c:0;};
+        auto matches=[&](std::vector<std::pair<std::uint64_t,bool>>& cache,std::uint64_t c,auto&& test){
+            if(!c)return false;
+            for(const auto& [k,v]:cache)if(k==c)return v;
+            const auto name=className(c);
+            if(name.empty())return false; // unresolved: retried next search
+            const bool v=test(name);
+            if(cache.size()>512)cache.clear();
+            cache.push_back({c,v});return v;
+        };
+        auto isComponent=[](const std::string& n){constexpr std::string_view s="ActionSystemComponent";
+            return n.size()>=s.size()&&n.compare(n.size()-s.size(),s.size(),s)==0;};
+        auto isAbility=[](const std::string& n){return n==AbilityClass;};
+        if(ability){if(classOf(ability)==abilityClass)return ability;ability=0;}
+        if(now-lastSearch<1)return 0;
+        lastSearch=now;
+        if(component&&!matches(componentClasses,classOf(component),isComponent))component=0;
+        if(!component){
+            std::vector<std::uint64_t> words(PawnScan/8);
+            if(!read(p,words.data(),PawnScan))return 0;
+            for(std::size_t i=5;i<words.size()&&!component;++i)
+                if(Pointer(words[i])&&matches(componentClasses,classOf(words[i]),isComponent)){component=words[i];componentAt=i*8;}
+            if(!component)return 0;
+        }
+        std::vector<std::uint64_t> words(ComponentScan/8);
+        if(!read(component,words.data(),ComponentScan))return 0;
+        auto consider=[&](std::uint64_t w,std::size_t at){
+            if(ability||!Pointer(w))return;
+            const auto c=classOf(w);
+            if(matches(abilityClasses,c,isAbility)){ability=w;abilityClass=c;abilityAt=at;}
+        };
+        for(std::size_t i=5;i+1<words.size()&&!ability;++i){
+            consider(words[i],i*8);
+            const auto count=std::int32_t(words[i+1]&0xFFFFFFFF),capacity=std::int32_t(words[i+1]>>32);
+            if(!Pointer(words[i])||count<=0||count>64||capacity<count)continue;
+            std::array<std::uint64_t,64> items{};
+            if(!read(words[i],items.data(),std::size_t(count)*8))continue;
+            for(int k=0;k<count&&!ability;++k)consider(items[k],i*8);
+        }
+        return ability;
     }
 };
 // speed cm/s; gravity cm/s^2; drag as in ShellTracker (a=-g*z-drag*|v|*v); originCam = (forward,right,up) offset in camera axes.
