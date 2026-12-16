@@ -6797,13 +6797,15 @@ static int WatchCookMode(int argc,char** argv){
         for(const auto& m:dumpOf(gsClass).members){
             if(m.name=="ReplicatedWorldTimeSecondsDouble"){serverTimeOffset=m.offset;serverTimeDouble=true;}
             else if(m.name=="ReplicatedWorldTimeSeconds"&&!serverTimeOffset){serverTimeOffset=m.offset;serverTimeDouble=m.type=="DoubleProperty";}
+            // Obfuscated names: in stock GameStateBase the first double is ReplicatedWorldTimeSecondsDouble.
+            else if(m.owner=="GameStateBase"&&m.type=="DoubleProperty"&&!serverTimeOffset){serverTimeOffset=m.offset;serverTimeDouble=true;}
         }
         ThrowLog("server time: %s",serverTimeOffset?"GameState replicated world time":"not found (logged as 0)");
     };
 
     // ---- sampling ----
     const double t0=Seconds();
-    std::uint64_t lastWorld=0,pawn=0;double lastPawn=-100,lastScan=Seconds();
+    std::uint64_t lastWorld=0,pawn=0,actionPawn=0,actionComp=0;double lastPawn=-100,lastScan=Seconds(),lastCompFind=-100;
     std::unordered_map<std::uint64_t,std::uint64_t> actorClass;
     bool lmbHeld=false,rmbHeld=false;
     char stamp[96]{};
@@ -6879,6 +6881,47 @@ static int WatchCookMode(int argc,char** argv){
                 if(l!=lmbHeld)ThrowLog("%s LMB %s",stamp,l?"down":"up");
                 if(r!=rmbHeld)ThrowLog("%s RMB %s",stamp,r?"down":"up");
                 lmbHeld=l;rmbHeld=r;
+            }
+        }
+        // Throw ability instances live only while the action runs, too briefly for
+        // the object table scan: look for them in the pawn's action system
+        // component every pass (its pointer fields and pointer arrays).
+        if(pawn!=actionPawn||(!actionComp&&passStart-lastCompFind>1)){
+            lastCompFind=passStart;actionPawn=pawn;actionComp=0;
+            const auto pawnClass=pawn?reader.Ptr(pawn+R::ObjectClass):0;
+            std::vector<std::uint8_t> slab;
+            if(pawnClass&&readSlab(pawn,dumpOf(pawnClass).size,slab))
+                for(std::size_t o=0x28;o+8<=slab.size()&&!actionComp;o+=8){
+                    std::uint64_t q;std::memcpy(&q,slab.data()+o,8);
+                    if(Wardogs::Pointer(q)&&reflection.ClassName(q).find("ActionSystemComponent")!=std::string::npos){
+                        actionComp=q;
+                        ThrowLog("%s action system component at pawn+0x%zX: 0x%llX (%s)",stamp,o,ull(q),reflection.ClassName(q).c_str());
+                    }
+                }
+        }
+        if(actionComp){
+            const auto compClass=reader.Ptr(actionComp+R::ObjectClass);
+            std::vector<std::uint8_t> slab;
+            if(compClass&&readSlab(actionComp,dumpOf(compClass).size,slab)){
+                auto consider=[&](std::uint64_t e,const char* how,std::size_t o){
+                    if(!Wardogs::Pointer(e)||abilities.contains(e))return;
+                    const auto k=reader.Ptr(e+R::ObjectClass);
+                    if(!k||kindOf(k)!=Ability)return;
+                    Watched w;w.obj=e;w.klass=k;w.kind=Ability;w.id=++nextId;
+                    w.label=reflection.ObjectName(e);
+                    ThrowLog("%s ability #%d at 0x%llX: %s, %s component+0x%zX",stamp,w.id,ull(e),w.label.c_str(),how,o);
+                    dumpOf(k);
+                    abilities.emplace(e,std::move(w));
+                };
+                for(std::size_t o=0x28;o+16<=slab.size();o+=8){
+                    std::uint64_t data;std::int32_t count,capacity;
+                    std::memcpy(&data,slab.data()+o,8);std::memcpy(&count,slab.data()+o+8,4);std::memcpy(&capacity,slab.data()+o+12,4);
+                    consider(data,"pointer at",o);
+                    if(!Wardogs::Pointer(data)||count<=0||count>64||capacity<count)continue;
+                    std::array<std::uint64_t,64> items{};
+                    if(!memory.Read(data,items.data(),std::size_t(count)*8))continue;
+                    for(int k=0;k<count;++k)consider(items[k],"array at",o);
+                }
             }
         }
         // Throw ability instances.
@@ -6963,8 +7006,10 @@ static int WatchCookMode(int argc,char** argv){
                 ++it;
             }
         }
-        // New ability instances appear when the item is equipped: rescan while nothing is in flight.
-        if(Seconds()-lastScan>10&&grenades.empty()&&!lmbHeld&&!rmbHeld){scanObjects(false);lastScan=Seconds();}
+        // New ability instances appear when the item is equipped: rescan while nothing new is in flight
+        // (placed C4 and old grenades left on the map do not hold it off).
+        const bool fresh=std::any_of(grenades.begin(),grenades.end(),[&](const auto& g){return passStart-t0-g.second.bornT<8;});
+        if(Seconds()-lastScan>10&&!fresh&&!lmbHeld&&!rmbHeld){scanObjects(false);lastScan=Seconds();}
         const double spent=Seconds()-passStart;
         if(spent<0.05)std::this_thread::sleep_for(std::chrono::duration<double>(0.05-spent));
     }
