@@ -6629,6 +6629,351 @@ static int WatchThrowMode(int argc,char** argv){
     ThrowLog("==================== END SUMMARY ====================");
     return 0;
 }
+// --watch-cook [--seconds=N] [--objects=0x<rva>]: find where the grenade cook
+// time and the fuse live (2026-12-15). Read-only. The throw ability
+// (B_Action_ThrowExplosive_C, native base WDAction_Throw) keeps a double
+// CurrentCookTime, a cook timer handle and the spawned explosive; the thrown
+// grenade (WDExplosive) carries a WDThrowParams {float, Vector}. Field offsets
+// come from the classes' own reflection data, so nothing here is guessed.
+// At 20 Hz it logs every change in each throw ability instance (named fields
+// decoded, unnamed 8-byte words raw) and every explosive actor's fields and
+// position from spawn to removal, timed by the world clock (world+0x180) and
+// the replicated server time. Throw buttons on the game PC are logged as they
+// go down and up.
+static int WatchCookMode(int argc,char** argv){
+    namespace O=Wardogs::Offsets;
+    namespace R=Wardogs::Dump::Refl;
+    using Wardogs::Dump::ClassDump;
+    using Wardogs::Dump::MemberInfo;
+    using ull=unsigned long long;
+    int seconds=600;std::uint64_t objectsRva=MapDiagnostic::ObjectsRva;
+    for(int i=2;i<argc;++i){const std::string_view arg(argv[i]);
+        if(arg.starts_with("--seconds="))seconds=std::max(10,std::atoi(std::string(arg.substr(10)).c_str()));
+        else if(arg.starts_with("--objects=")){
+            const std::string value(arg.substr(10));char* end=nullptr;
+            const auto parsed=std::strtoull(value.c_str(),&end,16);
+            if(end&&*end=='\0')objectsRva=parsed;
+        }
+    }
+    char logName[96];
+    {SYSTEMTIME st;GetLocalTime(&st);
+        sprintf_s(logName,"WardogsTools-cook-%04u%02u%02u-%02u%02u%02u.log",st.wYear,st.wMonth,st.wDay,st.wHour,st.wMinute,st.wSecond);}
+    if(fopen_s(&throwLogFile,logName,"w")!=0)throwLogFile=nullptr;
+    struct LogCloser {~LogCloser(){if(throwLogFile){std::fclose(throwLogFile);throwLogFile=nullptr;}}} logCloser;
+    ThrowLog(throwLogFile?"full log -> %s (kept: the console log is wiped by the next launch)":"WARNING: could not open %s; this run is only in the console log.",logName);
+    ThrowLog("=== --watch-cook: grenade cook time and fuse (%d s) ===",seconds);
+    ThrowLog("PROTOCOL (overlay closed; a quiet spot, frag in hand):");
+    ThrowLog("  1. Three throws with no cook, onto open ground. Let each explode before the next.");
+    ThrowLog("  2. Cooked throws: hold the cook about 1 s, 2 s and 3 s, then throw. Let each explode.");
+    ThrowLog("  3. Start a cook and cancel it, if the game lets you.");
+    ThrowLog("  Leave a few seconds between steps. Ctrl+C ends early. This mode only reads game memory; it never writes.");
+    const std::uint64_t base=AttachGame();
+    if(!base)return 1;
+    VmmGuard guard;
+    Dma::FrameMemory memory;
+    Wardogs::Reader reader(base,[&](auto a,auto d,auto n){return memory.Read(a,d,n);},
+        [&](const auto& ranges){memory.Prefetch(ranges);});
+    {std::vector<std::string> build;ThrowWatch::LogBuildIdentity(reader,base,build);}
+    Wardogs::Dump::Reflection reflection(base,reader,[&](const auto& ranges){memory.Prefetch(ranges);});
+    const auto anchors=reflection.Verify(objectsRva);
+    if(!anchors.Ok()){
+        ThrowLog("FAIL: object table or name pool unusable (header %d, walk %d, names %d). Try --objects=0x... first.",
+            anchors.header,anchors.walk,anchors.names);
+        return 1;
+    }
+    TargetKeys keys;
+    const bool keysOk=keys.Init(Dma::pid);
+    if(!keysOk)ThrowLog("WARNING: game-PC key state unavailable: throw buttons are not logged.");
+
+    // ---- classes: what each class pointer is, and its reflected layout ----
+    enum Kind {Other=0,Ability=1,Explosive=2};
+    std::unordered_map<std::uint64_t,int> kinds;
+    auto structName=[&](std::uint64_t s){std::uint32_t id{};return reader.Read(s+R::ObjectName,id)?reader.Name(id):std::string{};};
+    auto kindOf=[&](std::uint64_t klass)->int{
+        if(auto it=kinds.find(klass);it!=kinds.end())return it->second;
+        int kind=Other;
+        auto current=klass;
+        for(int depth=0;depth<32&&Wardogs::Pointer(current);++depth){
+            const auto n=structName(current);
+            if(n=="WDAction_Throw"){kind=Ability;break;}
+            if(n=="WDExplosive"){kind=Explosive;break;}
+            if(n=="Object"||n=="Actor"||n.empty())break;
+            current=reader.Ptr(current+R::StructSuper);
+        }
+        return kinds[klass]=kind;
+    };
+    std::unordered_map<std::uint64_t,ClassDump> dumps;
+    std::map<std::string,ClassDump> structs; // script structs by name (WDThrowParams)
+    auto skipOwner=[](const std::string& owner){return owner=="Object"||owner=="Actor";};
+    auto dumpOf=[&](std::uint64_t klass)->const ClassDump&{
+        if(auto it=dumps.find(klass);it!=dumps.end())return it->second;
+        ClassDump d;reflection.DumpStruct(klass,d);
+        ThrowLog("class %s (0x%llX): size 0x%X, %zu fields%s; own and inherited fields below Actor:",d.name.c_str(),ull(klass),d.size,
+            d.members.size(),d.complete?"":" (chain incomplete)");
+        for(const auto& m:d.members)if(!skipOwner(m.owner))
+            ThrowLog("    +0x%04X %-6X %-22s %s.%s%s%s",m.offset,m.size*m.arrayDim,m.type.c_str(),m.owner.c_str(),m.name.c_str(),
+                m.target.empty()?"":" -> ",m.target.c_str());
+        return dumps[klass]=std::move(d);
+    };
+    std::string (*hexBytes)(const std::uint8_t*,std::size_t)=[](const std::uint8_t* p,std::size_t n){
+        std::string s;char b[4];
+        for(std::size_t i=0;i<n;++i){std::snprintf(b,sizeof(b),"%02X",p[i]);s+=b;if(i%8==7&&i+1<n)s+=' ';}
+        return s;
+    };
+    std::function<std::string(const MemberInfo&,const std::uint8_t*)> decode=[&](const MemberInfo& m,const std::uint8_t* p)->std::string{
+        char b[200];
+        const std::size_t size=std::size_t(m.size)*std::max(1,m.arrayDim);
+        if(m.type=="DoubleProperty"){double v;std::memcpy(&v,p,8);std::snprintf(b,sizeof(b),"%.4f",v);return b;}
+        if(m.type=="FloatProperty"){float v;std::memcpy(&v,p,4);std::snprintf(b,sizeof(b),"%.4f",v);return b;}
+        if(m.type=="IntProperty"){std::int32_t v;std::memcpy(&v,p,4);return std::to_string(v);}
+        if(m.type=="Int64Property"){std::int64_t v;std::memcpy(&v,p,8);return std::to_string(v);}
+        if(m.type=="ObjectProperty"||m.type=="ClassProperty"){
+            std::uint64_t q;std::memcpy(&q,p,8);
+            if(!q)return "null";
+            if(!Wardogs::Pointer(q)){std::snprintf(b,sizeof(b),"0x%llX",ull(q));return b;}
+            std::snprintf(b,sizeof(b),"0x%llX %s (%s)",ull(q),reflection.ObjectName(q).c_str(),reflection.ClassName(q).c_str());return b;
+        }
+        if(m.type=="StructProperty"&&m.target=="Vector"&&size>=24){
+            double v[3];std::memcpy(v,p,24);
+            std::snprintf(b,sizeof(b),"(%.2f, %.2f, %.2f) |%.2f|",v[0],v[1],v[2],std::sqrt(v[0]*v[0]+v[1]*v[1]+v[2]*v[2]));return b;
+        }
+        if(m.type=="StructProperty")
+            if(auto it=structs.find(m.target);it!=structs.end()&&!it->second.members.empty()){
+                std::string s="{";
+                for(const auto& inner:it->second.members)
+                    if(inner.offset+inner.size<=size)s+=(s.size()>1?", ":"")+inner.name+"="+decode(inner,p+inner.offset);
+                return s+"}";
+            }
+        return hexBytes(p,std::min<std::size_t>(size,32));
+    };
+
+    // Object table pass: script structs by name, and live throw ability instances.
+    struct Watched {std::uint64_t obj{},klass{};int kind{},id{};std::string label;std::vector<std::uint8_t> last;
+        std::vector<int> wordChanges;double bornT{},bornClock{},lastMoveClock{};Wardogs::Vector lastPos{};bool posOk{};
+        std::vector<std::pair<double,Wardogs::Vector>> early;bool velocityLogged{};std::string throwParams;};
+    std::unordered_map<std::uint64_t,Watched> abilities,grenades;
+    int nextId=0;
+    std::vector<std::string> summary;
+    std::unordered_map<std::uint64_t,std::string> metaNames;
+    auto scanObjects=[&](bool wantStructs){
+        const double start=Seconds();
+        std::vector<std::pair<std::uint64_t,std::uint64_t>> found;
+        reflection.ForEachObject([&](std::uint64_t object,std::uint64_t klass,std::uint32_t id){
+            auto it=metaNames.find(klass);
+            if(it==metaNames.end())it=metaNames.emplace(klass,structName(klass)).first;
+            if(wantStructs&&it->second=="ScriptStruct"){
+                const auto n=reader.Name(id);
+                if(n=="WDThrowParams"&&!structs.contains(n)){ClassDump d;reflection.DumpStruct(object,d);structs[n]=std::move(d);}
+                return;
+            }
+            if(Wardogs::Usmap::IsStructClass(it->second))return;
+            if(kindOf(klass)==Ability&&!abilities.contains(object)&&!reader.Name(id).starts_with("Default__"))found.push_back({object,klass});
+        });
+        memory.Clear();
+        for(const auto& [object,klass]:found){
+            Watched w;w.obj=object;w.klass=klass;w.kind=Ability;w.id=++nextId;
+            std::string chain=reflection.ObjectName(object);
+            auto outer=object;
+            for(int k=0;k<4;++k){outer=reader.Ptr(outer+0x20);if(!outer)break;chain+=" <- "+reflection.ObjectName(outer)+" ("+reflection.ClassName(outer)+")";}
+            w.label=chain;
+            ThrowLog("ability #%d at 0x%llX: %s",w.id,ull(object),chain.c_str());
+            dumpOf(klass);
+            abilities.emplace(object,std::move(w));
+        }
+        ThrowLog("object table scanned in %.1f s: %zu throw ability instance(s) known.",Seconds()-start,abilities.size());
+    };
+    scanObjects(true);
+    if(auto it=structs.find("WDThrowParams");it!=structs.end()){
+        ThrowLog("struct WDThrowParams: size 0x%X",it->second.size);
+        for(const auto& m:it->second.members)ThrowLog("    +0x%04X %-6X %-22s %s",m.offset,m.size,m.type.c_str(),m.name.c_str());
+    } else ThrowLog("WARNING: struct WDThrowParams not found; its field shows as raw bytes.");
+
+    // Server time: GameStateBase's replicated world time, offsets from reflection.
+    std::uint64_t gameStateOffset=O::WorldGameState,serverTimeOffset=0;bool serverTimeDouble=true;
+    auto findServerTime=[&](std::uint64_t world){
+        const auto gs=reader.Ptr(world+gameStateOffset);
+        const auto gsClass=gs?reader.Ptr(gs+R::ObjectClass):0;
+        if(!gsClass)return;
+        for(const auto& m:dumpOf(gsClass).members){
+            if(m.name=="ReplicatedWorldTimeSecondsDouble"){serverTimeOffset=m.offset;serverTimeDouble=true;}
+            else if(m.name=="ReplicatedWorldTimeSeconds"&&!serverTimeOffset){serverTimeOffset=m.offset;serverTimeDouble=m.type=="DoubleProperty";}
+        }
+        ThrowLog("server time: %s",serverTimeOffset?"GameState replicated world time":"not found (logged as 0)");
+    };
+
+    // ---- sampling ----
+    const double t0=Seconds();
+    std::uint64_t lastWorld=0,pawn=0;double lastPawn=-100,lastScan=Seconds();
+    std::unordered_map<std::uint64_t,std::uint64_t> actorClass;
+    bool lmbHeld=false,rmbHeld=false;
+    char stamp[96]{};
+    auto diff=[&](Watched& w,const std::vector<std::uint8_t>& now,const ClassDump& d){
+        if(w.last.size()!=now.size()){w.last=now;w.wordChanges.assign(now.size()/8+1,0);return;}
+        std::vector<bool> covered(now.size());
+        for(const auto& m:d.members){
+            const std::size_t size=std::size_t(m.size)*std::max(1,m.arrayDim);
+            if(m.offset+size>now.size()||skipOwner(m.owner))continue;
+            for(std::size_t k=0;k<size;++k)covered[m.offset+k]=true;
+            if(!std::memcmp(w.last.data()+m.offset,now.data()+m.offset,size))continue;
+            ThrowLog("%s %s #%d %s [+0x%X %s]: %s -> %s",stamp,w.kind==Ability?"ability":"grenade",w.id,m.name.c_str(),m.offset,m.type.c_str(),
+                decode(m,w.last.data()+m.offset).c_str(),decode(m,now.data()+m.offset).c_str());
+        }
+        for(std::size_t o=0x28;o+8<=now.size();o+=8){
+            bool any=false;for(std::size_t k=0;k<8;++k)any=any||covered[o+k];
+            if(any||!std::memcmp(w.last.data()+o,now.data()+o,8))continue;
+            int& n=w.wordChanges[o/8];
+            if(++n>20)continue;
+            std::uint64_t a,b;double da,db;float fb[2];
+            std::memcpy(&a,w.last.data()+o,8);std::memcpy(&b,now.data()+o,8);std::memcpy(&da,&a,8);std::memcpy(&db,&b,8);std::memcpy(fb,&b,8);
+            ThrowLog("%s %s #%d unnamed +0x%zX: %016llX -> %016llX (double %.4f -> %.4f; floats %.4f %.4f)%s",stamp,
+                w.kind==Ability?"ability":"grenade",w.id,o,ull(a),ull(b),da,db,fb[0],fb[1],n==20?"; changes too often, muted":"");
+        }
+        w.last=now;
+    };
+    auto readSlab=[&](std::uint64_t obj,std::uint32_t size,std::vector<std::uint8_t>& out)->bool{
+        out.resize(std::min<std::uint32_t>(std::max<std::uint32_t>(size,0x30),0x4000));
+        return memory.Read(obj,out.data(),out.size());
+    };
+    auto readPos=[&](std::uint64_t actor,Wardogs::Vector& p)->bool{
+        const auto root=reader.Ptr(actor+O::ActorRootComponent);
+        return root&&reader.Read(root+O::ProjectileWorldTransform+offsetof(Wardogs::Transform,translation),p);
+    };
+    auto distance=[](const Wardogs::Vector& a,const Wardogs::Vector& b){
+        return std::sqrt((a.x-b.x)*(a.x-b.x)+(a.y-b.y)*(a.y-b.y)+(a.z-b.z)*(a.z-b.z));};
+    ThrowLog("sampling at 20 Hz. Lines start [wall s since start | world clock | server time].");
+    while(running&&Seconds()-t0<seconds){
+        const double passStart=Seconds();
+        memory.Clear();
+        const auto world=reader.Ptr(base+O::GWorld);
+        if(world!=lastWorld){
+            ThrowLog("world 0x%llX%s",ull(world),world?"":" (none: menu or loading)");
+            lastWorld=world;grenades.clear();actorClass.clear();serverTimeOffset=0;
+            if(world)findServerTime(world);
+        }
+        double clock{},server{};
+        if(world){
+            reader.Read(world+O::WorldClock,clock);
+            const auto gs=reader.Ptr(world+gameStateOffset);
+            if(gs&&serverTimeOffset){
+                if(serverTimeDouble)reader.Read(gs+serverTimeOffset,server);
+                else {float f{};reader.Read(gs+serverTimeOffset,f);server=f;}
+            }
+        }
+        std::snprintf(stamp,sizeof(stamp),"[%8.3f | %10.3f | %10.3f]",passStart-t0,clock,server);
+        if(world&&passStart-lastPawn>1){
+            lastPawn=passStart;pawn=0;
+            const auto instance=reader.Ptr(world+O::GameInstance);
+            std::uint64_t controller=0;
+            if(instance)for(auto local:reader.Pointers(instance+O::LocalPlayers,16))
+                if((controller=reader.Ptr(local+O::LocalPlayerController)))break;
+            for(auto off:{O::ControllerPawnCurrent,O::ControllerPawn,O::ControllerPawnAlt})
+                if(controller&&(pawn=reader.Ptr(controller+off)))break;
+        }
+        Wardogs::Vector pawnPos{};
+        const auto pawnRoot=pawn?reader.Ptr(pawn+O::ActorRootComponent):0;
+        const bool pawnOk=pawnRoot&&reader.Read(pawnRoot+O::SceneRelativeLocation,pawnPos);
+        if(keysOk){
+            std::array<std::uint8_t,64> k{};
+            if(keys.Snapshot(k)){
+                const bool l=TargetKeys::Bit(k,0x01),r=TargetKeys::Bit(k,0x02);
+                if(l!=lmbHeld)ThrowLog("%s LMB %s",stamp,l?"down":"up");
+                if(r!=rmbHeld)ThrowLog("%s RMB %s",stamp,r?"down":"up");
+                lmbHeld=l;rmbHeld=r;
+            }
+        }
+        // Throw ability instances.
+        for(auto it=abilities.begin();it!=abilities.end();){
+            auto& w=it->second;std::vector<std::uint8_t> now;
+            std::uint64_t klass{};
+            if(!reader.Read(w.obj+R::ObjectClass,klass)||klass!=w.klass){
+                ThrowLog("%s ability #%d gone",stamp,w.id);it=abilities.erase(it);continue;}
+            const auto& d=dumpOf(w.klass);
+            if(readSlab(w.obj,d.size,now))diff(w,now,d);
+            ++it;
+        }
+        // Explosive actors in the persistent level.
+        if(world){
+            const auto level=reader.Ptr(world+O::WorldPersistentLevel);
+            struct {std::uint64_t data;std::int32_t count,capacity;} arr{};
+            std::vector<std::uint64_t> actors;
+            if(level&&reader.Read(level+O::LevelActors,arr)&&Wardogs::Pointer(arr.data)&&arr.count>0&&arr.count<200000){
+                actors.resize(std::size_t(arr.count));
+                if(!memory.Read(arr.data,actors.data(),actors.size()*8))actors.clear();
+            }
+            std::unordered_set<std::uint64_t> present;
+            for(const auto actor:actors){
+                if(!Wardogs::Pointer(actor))continue;
+                present.insert(actor);
+                auto ac=actorClass.find(actor);
+                if(ac==actorClass.end())ac=actorClass.emplace(actor,reader.Ptr(actor+R::ObjectClass)).first;
+                if(!ac->second||kindOf(ac->second)!=Explosive||grenades.contains(actor))continue;
+                Watched w;w.obj=actor;w.klass=ac->second;w.kind=Explosive;w.id=++nextId;w.bornT=passStart-t0;w.bornClock=clock;
+                const auto& d=dumpOf(w.klass);
+                w.posOk=readPos(actor,w.lastPos);w.lastMoveClock=clock;
+                ThrowLog("%s grenade #%d %s (%s) at 0x%llX, %.1f m from you",stamp,w.id,reflection.ObjectName(actor).c_str(),d.name.c_str(),ull(actor),
+                    w.posOk&&pawnOk?distance(w.lastPos,pawnPos)/100:-1.0);
+                std::vector<std::uint8_t> now;
+                if(readSlab(actor,d.size,now)){
+                    for(const auto& m:d.members){
+                        const std::size_t size=std::size_t(m.size)*std::max(1,m.arrayDim);
+                        if(skipOwner(m.owner)||m.offset+size>now.size())continue;
+                        const auto text=decode(m,now.data()+m.offset);
+                        ThrowLog("    %s.%s = %s",m.owner.c_str(),m.name.c_str(),text.c_str());
+                        if(m.target=="WDThrowParams")w.throwParams=text;
+                    }
+                    w.last=now;w.wordChanges.assign(now.size()/8+1,0);
+                }
+                if(w.posOk)w.early.push_back({clock,w.lastPos});
+                grenades.emplace(actor,std::move(w));
+            }
+            for(auto ac=actorClass.begin();ac!=actorClass.end();)ac=present.contains(ac->first)?std::next(ac):actorClass.erase(ac);
+            for(auto it=grenades.begin();it!=grenades.end();){
+                auto& w=it->second;
+                if(!present.contains(w.obj)){
+                    char line[400];
+                    std::snprintf(line,sizeof(line),"grenade #%d (%s): seen %.2f s (world clock), last moved %.2f s after first seen%s%s",
+                        w.id,dumps[w.klass].name.c_str(),clock-w.bornClock,w.lastMoveClock-w.bornClock,
+                        w.throwParams.empty()?"":"; throw params ",w.throwParams.c_str());
+                    ThrowLog("%s %s; removed",stamp,line);summary.push_back(line);
+                    it=grenades.erase(it);continue;
+                }
+                std::vector<std::uint8_t> now;
+                const auto& d=dumpOf(w.klass);
+                if(readSlab(w.obj,d.size,now))diff(w,now,d);
+                Wardogs::Vector p{};
+                if(readPos(w.obj,p)){
+                    if(distance(p,w.lastPos)>0.5)w.lastMoveClock=clock;
+                    w.lastPos=p;
+                    if(!w.velocityLogged){
+                        w.early.push_back({clock,p});
+                        const auto& [c0,p0]=w.early.front();
+                        if(clock-c0>=0.1&&w.early.size()>=3){
+                            // Velocity at first sight: two-step finite difference, gravity removed (1440 cm/s^2 measured).
+                            const auto& [c1,p1]=w.early[1];
+                            const double dt=c1-c0;
+                            if(dt>0){
+                                const Wardogs::Vector v{(p1.x-p0.x)/dt,(p1.y-p0.y)/dt,(p1.z-p0.z)/dt+0.5*1440*dt};
+                                ThrowLog("%s grenade #%d velocity at first sight (%.2f, %.2f, %.2f) |%.2f| cm/s over %.3f s",stamp,w.id,v.x,v.y,v.z,
+                                    std::sqrt(v.x*v.x+v.y*v.y+v.z*v.z),dt);
+                            }
+                            w.velocityLogged=true;
+                        }
+                    }
+                }
+                ++it;
+            }
+        }
+        // New ability instances appear when the item is equipped: rescan while nothing is in flight.
+        if(Seconds()-lastScan>10&&grenades.empty()&&!lmbHeld&&!rmbHeld){scanObjects(false);lastScan=Seconds();}
+        const double spent=Seconds()-passStart;
+        if(spent<0.05)std::this_thread::sleep_for(std::chrono::duration<double>(0.05-spent));
+    }
+    ThrowLog("== SUMMARY ==");
+    if(summary.empty())ThrowLog("no explosives seen.");
+    for(const auto& s:summary)ThrowLog("%s",s.c_str());
+    ThrowLog("done; full log in %s",logName);
+    return 0;
+}
 // --watch-spectate: spectator-field discovery. Diffs GameState and the local
 // PlayerState slabs at 2 Hz and logs every u32 change; the operator presses
 // F8 when the partner starts spectating and F9 when they stop. Fields whose
@@ -7786,6 +8131,7 @@ static int Usage(){
         "--find-actors       standalone level actor array discovery",
         "--watch-projectiles grenade/mortar motion discovery [--seconds=N] [--classes: name every moving projectile, type histogram, shell target/velocity fields] [--track=<name,...>: follow named types from the moment they appear]",
         "--watch-throw       grenade throw capture: throw buttons, cook timer, release tracks, world name, build id, buildables [--seconds=N, default 600]",
+        "--watch-cook        grenade cook time and fuse: throw ability and grenade fields from reflection, logged at 20 Hz [--seconds=N, default 600]",
         "--watch-spectate    spectator-field diff [--seconds=N]",
         "--dump-vehicles     vehicle survey: names, bones, live pose, seat fields [--seconds=N --radius=m]",
         "--bench-read        isolate per-execute DMA costs (hot/cold/invalid pages)",
@@ -7836,6 +8182,7 @@ int main(int argc,char** argv){
     if(argc>1&&std::string_view(argv[1])=="--watch-visible") return WatchVisibleMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--watch-sound") return WatchSoundMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--watch-throw") return WatchThrowMode(argc,argv);
+    if(argc>1&&std::string_view(argv[1])=="--watch-cook") return WatchCookMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--probe-movement") return ProbeMovementMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--probe-weapon") return ProbeWeaponMode(argc,argv);
     if(argc>1&&std::string_view(argv[1])=="--probe-life") return ProbeLifeMode(argc,argv);
