@@ -19,8 +19,14 @@ namespace MapBake;
 //   velocity = direction * speed + (pawn velocity xy) * min(horizontal influence, 1) + (pawn velocity z) * min(vertical influence, 1)
 //   origin = eye location + SpawnOffset in eye axes (forward, right, up)
 // The thrown actor is a simulated physics body; its linear damping comes from the
-// grenade Blueprint's mesh body. Gravity is the engine default (no override in
-// DefaultEngine.ini or the worlds' WorldSettings, 2026-12-14).
+// grenade Blueprint's mesh body. There is no gravity override in DefaultEngine.ini
+// or the worlds' WorldSettings (2026-12-14), yet live frags fall faster than the
+// engine's 980 cm/s^2: 14 throws on Europe (2026-12-15) fitted a median of
+// 1438 cm/s^2 with launch speed and pitch matching the tables. Gravity below is that
+// measurement. A likely source is WDExplosive's float _aaabbiemlabdifginajbn = -250
+// on the frag (a downward force of 250 on its 0.5 kg body adds 500 cm/s^2), but that
+// member's meaning is not confirmed. Re-measure after a game update (the overlay's
+// throw log reports fitted gravity per throw).
 //
 // The settings struct's member names are obfuscated in the .usmap, so they are
 // listed below for this build. After a game update, if this fails, re-dump the item
@@ -36,7 +42,7 @@ internal static class Throw
     const string ThrowableClass = "_aaaaobiganopenlhkfomj", SettingsMap = "_aaaamelabfnkpiokmddcj";
     // FBodyInstance linear damping on the thrown actor's mesh (UE default 0.01; the frag has 0.02).
     const string LinearDamping = "_aaaanonbhklcbahghbpoi";
-    const double Gravity = 980;
+    const double Gravity = 1440; // measured live, see above
 
     record Mode(string Tag, string Name, bool Consistent, double Velocity, float[] Pitch, float[] Speed, double[] Spawn, double Influence);
 

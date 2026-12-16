@@ -100,7 +100,7 @@ inline bool Near(double a,double b,double tol=.01){return std::fabs(a-b)<=tol;}
 inline void ParamsForMatchesGameCurves(){
     auto o=ParamsFor(ThrowMode::Overhand,0);
     Expect(Near(o.speed,2200)&&Near(o.pitchOffsetDeg,5),"overhand at eye pitch 0: 2200 cm/s, 5 deg up");
-    Expect(Near(o.gravity,980)&&Near(o.damping,.02,1e-6)&&o.drag==0,"gravity 980, linear damping 0.02, no drag");
+    Expect(Near(o.gravity,1440)&&Near(o.damping,.02,1e-6)&&o.drag==0,"gravity 1440 (measured live), linear damping 0.02, no drag");
     Expect(o.originCam.x==40&&o.originCam.y==0&&o.originCam.z==0,"overhand leaves 40 cm ahead of the eye");
     Expect(Near(ParamsFor(ThrowMode::Overhand,45).speed,2750),"overhand at 45: 2750 cm/s");
     Expect(Near(ParamsFor(ThrowMode::Overhand,15).pitchOffsetDeg,12.5),"overhand at 15: thrown at 27.5");
@@ -185,7 +185,7 @@ inline void RecorderMatchesOverhand(){
     Expect(t.mode==ThrowMode::Overhand&&t.rmsOver<10&&t.rmsUnder>t.rmsOver*3,"overhand should fit overhand, clearly better than underhand");
     Expect(t.bounced&&t.missH<40&&std::fabs(t.missZ)<15,"drawn landing should match the first bounce");
     Expect(std::fabs(t.speed/t.speedPredicted-1)<.03&&std::fabs(t.pitch-t.pitchPredicted)<1.5,"fitted launch speed and pitch should match");
-    Expect(t.startOff<15&&std::fabs(t.gravity-980)<980*.1,"start point and gravity should match");
+    Expect(t.startOff<15&&std::fabs(t.gravity-Tables::Gravity)<Tables::Gravity*.1,"start point and gravity should match");
     Expect(t.rested&&t.Lines().size()>=5,"rest and log lines");
 }
 inline void RecorderMatchesUnderhandAndWalking(){
